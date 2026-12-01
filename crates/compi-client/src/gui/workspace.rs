@@ -5414,6 +5414,7 @@ impl CompiApp {
             window.on_next_frame(move |_, cx| cx.notify(view_id));
         }
         self.sync_editor_theme(cx);
+        controls::set_spinner_style(self.config.spinner);
         self.prepare_views(window, cx);
         self.prepare_content(window, cx);
         self.prepare_settings(window, cx);

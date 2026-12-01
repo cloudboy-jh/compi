@@ -153,6 +153,8 @@ pub(super) enum SettingsAction {
     Density,
     /// Focus indicator.
     FocusIndicator,
+    /// Spinner style.
+    Spinner,
     ToggleChatAgentsBar,
     /// Copies how to install an agent installed nowhere.
     CopyInstallCommand(ChatHarness),
@@ -1110,6 +1112,18 @@ static ROWS: &[Row] = &[
             "marker outline dim focused pane",
             |_| vec![SettingsAction::FocusIndicator],
             |app, row, cx| app.render_focus_indicator_row(row, cx),
+        ),
+    ),
+    grouped(
+        "Motion",
+        row(
+            "spinner",
+            SettingsSection::Appearance,
+            "Spinner",
+            "How running work shows in chats, tool calls and busy buttons.",
+            "loading busy working animation spokes arc grid braille",
+            |_| vec![SettingsAction::Spinner],
+            |app, row, cx| app.render_spinner_row(row, cx),
         ),
     ),
     // Keyboard.
@@ -3130,7 +3144,8 @@ impl CompiApp {
             | SettingsAction::Shell
             | SettingsAction::DevServer
             | SettingsAction::Density
-            | SettingsAction::FocusIndicator => {
+            | SettingsAction::FocusIndicator
+            | SettingsAction::Spinner => {
                 self.step_choice(action, true, true, window, cx);
             }
             SettingsAction::CopyInstallCommand(agent) => {
@@ -3378,6 +3393,15 @@ impl CompiApp {
                 if let Err(error) = self.config.save_focus_indicator(indicator) {
                     self.global_error = Some(error);
                 }
+            }
+            SettingsAction::Spinner => {
+                let style = next(
+                    &crate::theme::SpinnerStyle::ALL,
+                    self.config.spinner,
+                    forward,
+                    wrap,
+                );
+                self.set_spinner(style, cx);
             }
             _ => return false,
         }
@@ -5874,6 +5898,47 @@ impl CompiApp {
             }),
             cx,
         )
+    }
+
+    /// Spinner: each style as a tile, animating.
+    fn render_spinner_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
+        use crate::theme::SpinnerStyle;
+        let tint = color(self.colors().foreground);
+        let tiles = SpinnerStyle::ALL.map(|style| Tile {
+            label: style.label().into(),
+            preview: div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(controls::spinner_at(style, tint, 18.0)),
+            picked: self.config.spinner == style,
+            unavailable: None,
+        });
+        self.render_tile_row(
+            row,
+            SettingsAction::Spinner,
+            match self.config.spinner {
+                SpinnerStyle::Spokes => "Eight spokes with a sweeping, fading trail.",
+                SpinnerStyle::Arc => "A bright arc turning on a faint ring.",
+                SpinnerStyle::Grid => "A small grid with a diagonal shimmer.",
+                SpinnerStyle::Braille => "Braille dots, as terminal tools spin.",
+            }
+            .into(),
+            tiles,
+            Rc::new(|this, index, _, cx| this.set_spinner(SpinnerStyle::ALL[index], cx)),
+            cx,
+        )
+    }
+
+    /// Saves the spinner style and gives it to every window.
+    fn set_spinner(&mut self, style: crate::theme::SpinnerStyle, cx: &mut Context<Self>) {
+        if let Err(error) = self.config.save_spinner(style) {
+            self.global_error = Some(error);
+            return;
+        }
+        controls::set_spinner_style(style);
+        share_config_change(cx, move |config| config.spinner = style);
     }
 
     /// A size with −, + and Reset, which send `action` with Zoom out, in and reset.

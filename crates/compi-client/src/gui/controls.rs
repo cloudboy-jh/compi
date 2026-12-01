@@ -45,7 +45,7 @@ use super::{
     UI_MICRO_TEXT_SIZE, UI_SMALL_TEXT_SIZE, blend_rgb, color, composite_rgb, ui_rems,
     ui_text_color, ui_text_color_for,
 };
-use crate::theme::ThemeColors;
+use crate::theme::{SpinnerStyle, ThemeColors};
 use compi_protocol::chat::{AgentMark, ChatHarness};
 use gpui::{
     Anchor, AnyElement, AnyView, App, AssetSource, ClickEvent, Context, DismissEvent, Div,
@@ -59,7 +59,6 @@ use gpui_component::checkbox::Checkbox;
 use gpui_component::kbd::Kbd;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::popover::Popover;
-use gpui_component::spinner::Spinner;
 use gpui_component::switch::Switch;
 use gpui_component::tag::Tag;
 use gpui_component::theme::Theme;
@@ -596,9 +595,18 @@ impl RenderOnce for Control {
             Variant::Primary => button.primary(),
             Variant::Danger => button.danger(),
         };
+        // Compi's own spinner, in the label's colour, instead of Kit's: Kit's animates
+        // every frame and ignores the chosen style.
+        let spinner_tint = color(match self.variant {
+            Variant::Ghost if self.quiet => palette.quiet_text,
+            Variant::Ghost => palette.ghost_text,
+            Variant::Outline => palette.outline_text,
+            Variant::Primary => palette.primary_text,
+            Variant::Danger => palette.danger_text,
+        });
         match (self.icon, self.loading) {
-            (Some(icon), _) => button = button.icon(icon),
-            (None, true) => button = button.icon(Spinner::new()),
+            (_, true) => button = button.child(spinner(spinner_tint)),
+            (Some(icon), false) => button = button.icon(icon),
             (None, false) => {}
         }
         if let Some(label) = &self.label {
@@ -933,55 +941,224 @@ pub(super) fn glyph(icon: IconName, tint: gpui::Hsla) -> Icon {
     Icon::new(icon).with_size(Size::XSmall).text_color(tint)
 }
 
-/// How long a working spinner shows each of its eight spokes in front.
-const SPINNER_STEP: std::time::Duration = std::time::Duration::from_millis(100);
+/// The spinner style every working indicator draws (Settings → Appearance → Spinner),
+/// as `SpinnerStyle::ALL`'s index; set by each window before it draws.
+static SPINNER_STYLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static SPINNER_EPOCH: std::sync::LazyLock<std::time::Instant> =
     std::sync::LazyLock::new(std::time::Instant::now);
 thread_local! {
-    /// Views with a spinner step already scheduled.
-    static SPINNER_STEPS: std::cell::RefCell<std::collections::HashSet<gpui::EntityId>> =
+    /// Views with a spinner step already scheduled, by step length.
+    static SPINNER_STEPS: std::cell::RefCell<std::collections::HashSet<(gpui::EntityId, u64)>> =
         Default::default();
 }
+/// A spinner's box, in pixels: a glyph's.
+const SPINNER_SIZE: f32 = 12.0;
 
-/// A working spinner, `tint`, that turns one spoke every `SPINNER_STEP`. Kit's spinner
-/// animates every frame, and every frame redraws the whole window, so one running tool
-/// kept the window drawing at the display's rate and made scrolling beside it lag. This
-/// one has its view drawn again once per step, and only while it is painted.
-pub(super) fn spinner(tint: gpui::Hsla) -> AnyElement {
-    let elapsed = SPINNER_EPOCH.elapsed();
-    let step = (elapsed.as_millis() / SPINNER_STEP.as_millis()) % 8;
-    div()
-        .relative()
-        .child(
-            glyph(IconName::Loader, tint).transform(gpui::Transformation::rotate(gpui::radians(
-                step as f32 * std::f32::consts::FRAC_PI_4,
-            ))),
-        )
-        .child(
-            gpui::canvas(
-                |_, _, _| {},
-                |_, _, window, cx| next_spinner_step(window, cx),
-            )
-            .absolute()
-            .size_0(),
-        )
-        .into_any_element()
+pub(super) fn set_spinner_style(style: SpinnerStyle) {
+    SPINNER_STYLE.store(style as u8, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Draws the painting view again when the spinners' next spoke comes up.
-fn next_spinner_step(window: &mut Window, cx: &mut App) {
+fn spinner_style() -> SpinnerStyle {
+    let index = SPINNER_STYLE.load(std::sync::atomic::Ordering::Relaxed);
+    SpinnerStyle::ALL
+        .get(usize::from(index))
+        .copied()
+        .unwrap_or_default()
+}
+
+/// How long each style shows one frame. Kit's spinner animates every frame, and every
+/// frame redraws the whole window, so one running tool kept the window drawing at the
+/// display's rate and made scrolling beside it lag; these step a few times a second.
+fn spinner_step(style: SpinnerStyle) -> u64 {
+    match style {
+        SpinnerStyle::Spokes => 100,
+        SpinnerStyle::Arc => 75,
+        SpinnerStyle::Grid => 110,
+        SpinnerStyle::Braille => 80,
+    }
+}
+
+/// A working spinner in `tint`, in the chosen style. Its view is drawn again once per
+/// step, and only while the spinner is painted.
+pub(super) fn spinner(tint: gpui::Hsla) -> AnyElement {
+    spinner_at(spinner_style(), tint, SPINNER_SIZE)
+}
+
+/// A spinner of `style`, `size` pixels square: Settings' previews.
+pub(super) fn spinner_at(style: SpinnerStyle, tint: gpui::Hsla, size: f32) -> AnyElement {
+    let step = spinner_step(style);
+    let frame = (SPINNER_EPOCH.elapsed().as_millis() / u128::from(step)) as usize;
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, cx| {
+            paint_spinner(style, frame, tint, bounds, window);
+            next_spinner_step(step, window, cx);
+        },
+    )
+    .flex_none()
+    .size(px(size))
+    .into_any_element()
+}
+
+/// Paints `style`'s frame `frame` into `bounds`, drawn on a 12-unit square.
+fn paint_spinner(
+    style: SpinnerStyle,
+    frame: usize,
+    tint: gpui::Hsla,
+    bounds: gpui::Bounds<Pixels>,
+    window: &mut Window,
+) {
+    use std::f32::consts::{FRAC_PI_4, PI, TAU};
+    let scale = f32::from(bounds.size.width.min(bounds.size.height)) / SPINNER_SIZE;
+    let (left, top) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+    let at = |x: f32, y: f32| gpui::point(px(left + x * scale), px(top + y * scale));
+    let fill = |points: Vec<Point<Pixels>>, tint: gpui::Hsla, window: &mut Window| {
+        let mut path = gpui::PathBuilder::fill();
+        path.add_polygon(&points, true);
+        if let Ok(path) = path.build() {
+            window.paint_path(path, tint);
+        }
+    };
+    let dot = |x: f32, y: f32, side: f32, radius: f32, tint: gpui::Hsla, window: &mut Window| {
+        window.paint_quad(
+            gpui::fill(
+                gpui::Bounds::new(at(x, y), gpui::size(px(side * scale), px(side * scale))),
+                tint,
+            )
+            .corner_radii(px(radius * scale)),
+        );
+    };
+    // Clockwise from twelve o'clock: the outward direction at `angle`.
+    let outward = |angle: f32| (angle.sin(), -angle.cos());
+    match style {
+        SpinnerStyle::Spokes => {
+            let head = frame % 8;
+            for spoke in 0..8 {
+                let behind = (head + 8 - spoke) % 8;
+                let alpha = (1.0 - behind as f32 * 0.13).max(0.16);
+                let (dx, dy) = outward(spoke as f32 * FRAC_PI_4);
+                let from = (6.0 + 2.4 * dx, 6.0 + 2.4 * dy);
+                let to = (6.0 + 5.1 * dx, 6.0 + 5.1 * dy);
+                let points = capsule(from, to, 0.8)
+                    .into_iter()
+                    .map(|(x, y)| at(x, y))
+                    .collect();
+                fill(points, tint.opacity(alpha), window);
+            }
+        }
+        SpinnerStyle::Arc => {
+            let ring: Vec<_> = thick_arc(4.6, 0.75, 0.0, TAU, false)
+                .into_iter()
+                .map(|(x, y)| at(x, y))
+                .collect();
+            fill(ring, tint.opacity(0.18), window);
+            let start = (frame % 16) as f32 * TAU / 16.0;
+            let arc = thick_arc(4.6, 0.75, start, PI * 0.6, true)
+                .into_iter()
+                .map(|(x, y)| at(x, y))
+                .collect();
+            fill(arc, tint, window);
+        }
+        SpinnerStyle::Grid => {
+            // A wave crosses the diagonals, then rests for two frames.
+            let wave = (frame % 7) as i32;
+            for row in 0..3 {
+                for column in 0..3 {
+                    let alpha = match (wave - (row + column)).abs() {
+                        0 => 1.0,
+                        1 => 0.5,
+                        _ => 0.18,
+                    };
+                    let (x, y) = (1.0 + column as f32 * 3.7, 1.0 + row as f32 * 3.7);
+                    dot(x, y, 2.6, 0.7, tint.opacity(alpha), window);
+                }
+            }
+        }
+        SpinnerStyle::Braille => {
+            const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+            let lit = FRAMES[frame % FRAMES.len()] as u32 - 0x2800;
+            // Dots 1–3 down the left column, 4–6 down the right.
+            for dot_index in 0..6 {
+                let (column, row) = (dot_index / 3, dot_index % 3);
+                let alpha = if lit & (1 << dot_index) != 0 { 1.0 } else { 0.16 };
+                let (x, y) = (3.1 + column as f32 * 3.5, 1.6 + row as f32 * 3.25);
+                dot(x, y, 2.3, 1.15, tint.opacity(alpha), window);
+            }
+        }
+    }
+}
+
+/// The outline of a round-ended stroke from `from` to `to`, `radius` either side.
+fn capsule(from: (f32, f32), to: (f32, f32), radius: f32) -> Vec<(f32, f32)> {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let length = dx.hypot(dy).max(f32::EPSILON);
+    let (dx, dy) = (dx / length, dy / length);
+    let (nx, ny) = (-dy, dx);
+    const CAP: usize = 6;
+    let mut points = Vec::with_capacity(2 * (CAP + 1));
+    for (end, sign) in [(to, 1.0), (from, -1.0)] {
+        for step in 0..=CAP {
+            let phi = step as f32 / CAP as f32 * std::f32::consts::PI;
+            let (cos, sin) = (phi.cos(), phi.sin());
+            points.push((
+                end.0 + sign * radius * (nx * cos + dx * sin),
+                end.1 + sign * radius * (ny * cos + dy * sin),
+            ));
+        }
+    }
+    points
+}
+
+/// The outline of a ring segment around the 12-unit square's centre, `radius` out and
+/// `half_width` either side, clockwise from `start` (radians from twelve o'clock) for
+/// `sweep`; `round` ends it with round caps, else it is a closed ring.
+fn thick_arc(radius: f32, half_width: f32, start: f32, sweep: f32, round: bool) -> Vec<(f32, f32)> {
+    const SEGMENTS: usize = 32;
+    let along = |angle: f32, distance: f32| (6.0 + distance * angle.sin(), 6.0 - distance * angle.cos());
+    let count = ((sweep / std::f32::consts::TAU) * SEGMENTS as f32).ceil().max(2.0) as usize;
+    let angle = |step: usize| start + sweep * step as f32 / count as f32;
+    let mut points: Vec<(f32, f32)> = (0..=count)
+        .map(|step| along(angle(step), radius + half_width))
+        .collect();
+    if !round {
+        // A full ring: outer circle, then the inner one the other way round.
+        points.extend((0..=count).rev().map(|step| along(angle(step), radius - half_width)));
+        return points;
+    }
+    let cap = |centre_angle: f32, forward: bool, points: &mut Vec<(f32, f32)>| {
+        let (cx, cy) = along(centre_angle, radius);
+        let (ox, oy) = (centre_angle.sin(), -centre_angle.cos());
+        let (tx, ty) = (centre_angle.cos(), centre_angle.sin());
+        let sign = if forward { 1.0 } else { -1.0 };
+        for step in 1..6 {
+            let phi = step as f32 / 6.0 * std::f32::consts::PI;
+            let (cos, sin) = (phi.cos(), phi.sin());
+            points.push((
+                cx + half_width * (sign * ox * cos + sign * tx * sin),
+                cy + half_width * (sign * oy * cos + sign * ty * sin),
+            ));
+        }
+    };
+    cap(angle(count), true, &mut points);
+    points.extend((0..=count).rev().map(|step| along(angle(step), radius - half_width)));
+    cap(angle(0), false, &mut points);
+    points
+}
+
+/// Draws the painting view again when the next frame of a `step`-millisecond spinner
+/// comes up.
+fn next_spinner_step(step: u64, window: &mut Window, cx: &mut App) {
     let view = window.current_view();
-    if !SPINNER_STEPS.with_borrow_mut(|steps| steps.insert(view)) {
+    if !SPINNER_STEPS.with_borrow_mut(|steps| steps.insert((view, step))) {
         return;
     }
-    let step = SPINNER_STEP.as_millis();
-    let wait = step - SPINNER_EPOCH.elapsed().as_millis() % step;
+    let wait = step - (SPINNER_EPOCH.elapsed().as_millis() % u128::from(step)) as u64;
     window
         .spawn(cx, async move |cx| {
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(wait as u64))
+                .timer(std::time::Duration::from_millis(wait))
                 .await;
-            SPINNER_STEPS.with_borrow_mut(|steps| steps.remove(&view));
+            SPINNER_STEPS.with_borrow_mut(|steps| steps.remove(&(view, step)));
             let _ = cx.update(|_, cx| cx.notify(view));
         })
         .detach();

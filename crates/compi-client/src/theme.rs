@@ -125,6 +125,48 @@ impl FocusIndicator {
     }
 }
 
+/// How working indicators spin: chat turns, tool calls and busy buttons
+/// (Settings → Appearance → Spinner, `[workspace] spinner`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpinnerStyle {
+    /// Eight spokes, the brightest one sweeping round with a fading trail.
+    #[default]
+    Spokes,
+    /// A bright arc turning on a faint ring.
+    Arc,
+    /// A 3×3 grid with a diagonal shimmer.
+    Grid,
+    /// Six braille dots cycling as a terminal spinner does.
+    Braille,
+}
+
+impl SpinnerStyle {
+    pub const ALL: [Self; 4] = [Self::Spokes, Self::Arc, Self::Grid, Self::Braille];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Spokes => "spokes",
+            Self::Arc => "arc",
+            Self::Grid => "grid",
+            Self::Braille => "braille",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Spokes => "Spokes",
+            Self::Arc => "Arc",
+            Self::Grid => "Grid",
+            Self::Braille => "Braille",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|style| style.id() == value)
+    }
+}
+
 /// Packed theme colors use `0xTTRRGGBB`, where `TT` is inverse alpha (`255 - alpha`).
 /// Existing `0xRRGGBB` constants are therefore fully opaque.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

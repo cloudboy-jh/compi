@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     arrangement::{MAX_NAMED_PRESETS, Shape, valid_preset_name},
     font_catalog::{TerminalFontPreset, UiFontPreset},
-    theme::{BackgroundEffect, FocusIndicator, ThemeId, WorkspaceDensity},
+    theme::{BackgroundEffect, FocusIndicator, SpinnerStyle, ThemeId, WorkspaceDensity},
 };
 
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 280.0;
@@ -924,6 +924,9 @@ pub struct LoadedConfig {
     /// How the focused pane is marked when several are visible.
     #[serde(default)]
     pub focus_indicator: FocusIndicator,
+    /// How working indicators spin; see [`SpinnerStyle`].
+    #[serde(default)]
+    pub spinner: SpinnerStyle,
     /// When the workspace tab bar is visible.
     #[serde(default)]
     pub tab_bar_visibility: TabBarVisibility,
@@ -995,6 +998,7 @@ impl Default for LoadedConfig {
             notifications: NotificationSettings::default(),
             confirm_close: false,
             focus_indicator: FocusIndicator::default(),
+            spinner: SpinnerStyle::default(),
             tab_bar_visibility: TabBarVisibility::default(),
             chat_text_size: DEFAULT_CHAT_TEXT_SIZE,
             file_text_size: None,
@@ -1120,6 +1124,18 @@ impl LoadedConfig {
             set_table_value(table, "focus_indicator", indicator.id().into());
         })?;
         self.focus_indicator = indicator;
+        Ok(())
+    }
+
+    /// Persist the spinner style; Spokes, the default, removes it.
+    pub fn save_spinner(&mut self, style: SpinnerStyle) -> Result<(), String> {
+        update_table(&self.path, "workspace", |table| match style {
+            SpinnerStyle::Spokes => {
+                table.remove("spinner");
+            }
+            style => set_table_value(table, "spinner", style.id().into()),
+        })?;
+        self.spinner = style;
         Ok(())
     }
 
@@ -2895,6 +2911,17 @@ fn apply_source(source: &str, loaded: &mut LoadedConfig) {
                 ),
             }
         }
+        if let Some(value) = workspace.get("spinner") {
+            match value.as_str().and_then(SpinnerStyle::parse) {
+                Some(style) => loaded.spinner = style,
+                None => invalid(
+                    loaded,
+                    "workspace.spinner",
+                    "\"spokes\", \"arc\", \"grid\" or \"braille\"",
+                    "configuration",
+                ),
+            }
+        }
         if let Some(value) = workspace.get("tab_bar_visibility") {
             match value.as_str().and_then(TabBarVisibility::parse) {
                 Some(visibility) => loaded.tab_bar_visibility = visibility,
@@ -4086,6 +4113,44 @@ mod tests {
             NotificationSound::Off
         );
         assert!(!NotificationSound::choices().contains(&other));
+    }
+
+    #[test]
+    fn spinner_defaults_to_spokes_round_trips_and_rejects_unknown_values() {
+        let root = std::env::temp_dir().join(format!(
+            "compi-spinner-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.toml");
+        fs::write(&path, "version = 1\n[workspace]\nconfirm_close = true\n").unwrap();
+
+        let mut loaded = load(Some(&path), FontOverrides::default());
+        assert_eq!(loaded.spinner, SpinnerStyle::Spokes);
+        loaded.save_spinner(SpinnerStyle::Braille).unwrap();
+        let reloaded = load(Some(&path), FontOverrides::default());
+        assert_eq!(reloaded.spinner, SpinnerStyle::Braille);
+        assert!(reloaded.confirm_close);
+        // Spokes, the default, leaves no key behind.
+        loaded.save_spinner(SpinnerStyle::Spokes).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("spinner"));
+
+        let invalid = parse(
+            "version = 1\n[workspace]\nspinner = 'dots'",
+            FontOverrides::default(),
+        );
+        assert_eq!(invalid.spinner, SpinnerStyle::Spokes);
+        assert!(
+            invalid
+                .diagnostics
+                .iter()
+                .any(|message| message.contains("workspace.spinner"))
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
