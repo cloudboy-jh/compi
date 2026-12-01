@@ -291,6 +291,62 @@ impl CompiApp {
             .map(|tab| tab.id.clone())
     }
 
+    /// The WSL distribution a `/` path typed into pane `pane_id`'s address is in: that
+    /// of the pane's own terminal (a Browser shown as a terminal's view), else of the
+    /// first WSL terminal in its tab.
+    pub(super) fn browser_distribution(&self, pane_id: &PaneId) -> Option<String> {
+        let workspace = self.workspace.as_ref()?;
+        let tab = workspace
+            .sessions
+            .iter()
+            .flat_map(|session| &session.tabs)
+            .find(|tab| holds(&tab.layout, pane_id))?;
+        let mut leaves = Vec::new();
+        collect_leaves(&tab.layout, &mut leaves);
+        leaves.sort_by_key(|(leaf, _)| leaf != pane_id);
+        leaves
+            .iter()
+            .filter_map(|(_, surface)| workspace.surface(surface.as_ref()?))
+            .find_map(|surface| surface.wsl_distribution().map(str::to_owned))
+    }
+
+    /// Asks for a file of this computer, then shows it in browser pane `pane_id`.
+    fn browse_file(&mut self, pane_id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open".into()),
+        });
+        let pane_id = pane_id.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match picker.await {
+                Ok(Ok(Some(files))) => match files.into_iter().next() {
+                    Some(file) => Ok(crate::content_path::file_url(
+                        &file.to_string_lossy(),
+                        cfg!(windows),
+                    )),
+                    None => return,
+                },
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => Err(format!("Could not open the file dialog: {error}")),
+                Err(_) => {
+                    Err("The file dialog is unavailable. Type the file's path instead.".into())
+                }
+            };
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(url) => this.browser_go(&pane_id, url, window, cx),
+                Err(error) => {
+                    if let Some(pane) = this.browser.panes.get_mut(&pane_id) {
+                        pane.address_error = Some(error);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// The running terminals of `here`'s workspace with where they are, `here`'s first
     /// ("This tab"), then the other tabs in order, hidden ones included, by name.
     fn home_surfaces(&self, here: &TabId) -> Vec<(SurfaceInfo, String)> {
@@ -355,12 +411,9 @@ impl CompiApp {
                 .text_color(color(colors.muted))
                 .child(title)
         };
-        let row = |index: usize, icon: IconName, url: &str, detail: Option<&str>| {
-            let (pane, target) = (pane_id.clone(), url.to_owned());
+        let frame = |id: String| {
             div()
-                .id(SharedString::from(format!(
-                    "browser-home-{index}-{pane_id}"
-                )))
+                .id(SharedString::from(id))
                 .w_full()
                 .h(px(30.0))
                 .px_2()
@@ -370,11 +423,16 @@ impl CompiApp {
                 .rounded(px(controls::CONTROL_RADIUS))
                 .cursor_pointer()
                 .hover(|style| style.bg(color(colors.surface_hover)))
-                .child(
-                    gpui_component::Icon::new(icon)
-                        .size(px(14.0))
-                        .text_color(color(colors.muted)),
-                )
+        };
+        let icon = |icon: IconName| {
+            gpui_component::Icon::new(icon)
+                .size(px(14.0))
+                .text_color(color(colors.muted))
+        };
+        let row = |index: usize, kind: IconName, url: &str, detail: Option<&str>| {
+            let (pane, target) = (pane_id.clone(), url.to_owned());
+            frame(format!("browser-home-{index}-{pane_id}"))
+                .child(icon(kind))
                 .child(
                     div()
                         .min_w_0()
@@ -401,6 +459,16 @@ impl CompiApp {
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.focus_pane(pane.clone());
                     this.browser_go(&pane, target.clone(), window, cx);
+                }))
+        };
+        let open_file = {
+            let pane = pane_id.clone();
+            frame(format!("browser-home-file-{pane_id}"))
+                .child(icon(IconName::FolderOpen))
+                .child(div().flex_1().min_w_0().truncate().child("Open a file…"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.focus_pane(pane.clone());
+                    this.browse_file(&pane, window, cx);
                 }))
         };
         let mut lists = div().w_full().flex().flex_col().gap_4();
@@ -468,12 +536,13 @@ impl CompiApp {
                                         .text_size(px(UI_SMALL_TEXT_SIZE))
                                         .text_color(color(colors.muted))
                                         .child(
-                                            "Type an address above. Servers your terminals \
-                                             start show up here.",
+                                            "Type an address or a file path above. Servers \
+                                             your terminals start show up here.",
                                         ),
                                 )
                             })
-                            .when(!empty, |column| column.child(lists)),
+                            .when(!empty, |column| column.child(lists))
+                            .child(div().w_full().child(open_file)),
                     ),
             )
             .into_any_element()

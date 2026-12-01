@@ -15,7 +15,8 @@
 //! loads; history, cookies and scroll position are the webview's, with one persistent
 //! web profile per instance under its data directory. The address field shows where the
 //! page is going while it loads and where it is otherwise; Enter goes to what was typed
-//! (`BrowserContent::from_typed`), Escape puts the address back. A blank page shows
+//! (a file path as its `file:` URL, `content_path::typed_file_url`, else
+//! `BrowserContent::from_typed`), Escape puts the address back. A blank page shows
 //! Compi's home page instead (`browser_home.rs`), and focus arriving at it puts the
 //! keyboard in its address. On Windows, clicking
 //! into a page focuses its pane, Ctrl+L and F6 select the address, Compi's own chords
@@ -671,14 +672,20 @@ impl CompiApp {
 
     /// Goes where the address field says, or says why not.
     fn submit_address(&mut self, pane_id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pane) = self.browser.panes.get_mut(pane_id) else {
+        let Some(pane) = self.browser.panes.get(pane_id) else {
             return;
         };
         let typed = pane.address.read(cx).value().to_string();
-        match BrowserContent::from_typed(&typed) {
-            Ok(content) => self.browser_go(pane_id, content.url, window, cx),
+        let distribution = self.browser_distribution(pane_id);
+        let url =
+            crate::content_path::typed_file_url(&typed, cfg!(windows), distribution.as_deref())
+                .unwrap_or_else(|| BrowserContent::from_typed(&typed).map(|content| content.url));
+        match url {
+            Ok(url) => self.browser_go(pane_id, url, window, cx),
             Err(error) => {
-                pane.address_error = Some(error);
+                if let Some(pane) = self.browser.panes.get_mut(pane_id) {
+                    pane.address_error = Some(error);
+                }
                 cx.notify();
             }
         }
