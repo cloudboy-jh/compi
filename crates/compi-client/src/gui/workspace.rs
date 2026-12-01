@@ -449,6 +449,12 @@ pub(super) enum Overlay {
         project: compi_protocol::Project,
         threads: Vec<String>,
     },
+    /// Force-remove a thread's Git worktree (and branch) after a dirty/unmerged check.
+    ConfirmRemoveWorktree {
+        chat: compi_protocol::chat::ChatContent,
+        close: Option<WorkspaceMutation>,
+        reason: String,
+    },
 }
 
 /// The popup open on a control, at most one: a select's list, a menu or a popover
@@ -1930,6 +1936,23 @@ impl CompiApp {
             return;
         };
         let project = self.new_tab_project();
+        if let Some(compi_protocol::PaneContent::Chat(chat)) = self.focused_pane_content()
+            && chat.worktree.is_some()
+        {
+            // A new terminal from a worktree thread opens inside that worktree; a new
+            // thread tab starts fresh in the parent project so parallel worktrees stay
+            // independent.
+            let place = if harness.is_none() {
+                compi_protocol::Project {
+                    environment: chat.environment.clone(),
+                    root: chat.folder.clone(),
+                }
+            } else {
+                project
+            };
+            self.new_project_tab(session, place, harness);
+            return;
+        }
         let Some(folder) = self.focused_tab_folder() else {
             self.new_project_tab(session, project, harness);
             return;
@@ -4030,6 +4053,7 @@ impl CompiApp {
                     | Overlay::ConfirmDiscard { .. }
                     | Overlay::ConfirmQuitProcess { .. }
                     | Overlay::ConfirmRemoveProject { .. }
+                    | Overlay::ConfirmRemoveWorktree { .. }
                     | Overlay::Unsaved { .. }
                     | Overlay::Diagnostics
                     | Overlay::ChooseNewTab
@@ -4782,6 +4806,10 @@ impl CompiApp {
             Overlay::ConfirmRemoveProject { project, threads } => {
                 self.dismiss_overlay();
                 self.remove_project(project, threads, cx);
+            }
+            Overlay::ConfirmRemoveWorktree { chat, close, .. } => {
+                self.dismiss_overlay();
+                self.remove_worktree_flow(chat, close, true, cx);
             }
             Overlay::ConfirmDaemonRestart {
                 revision, consent, ..

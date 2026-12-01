@@ -1080,7 +1080,7 @@ fn apply_mutation(
                 .ok_or_else(|| invalid(format!("session {session_id} was not found")))?;
             session.tabs.push(WorkspaceTab {
                 id: tab_id.clone(),
-                label: thread_label(&chat.folder),
+                label: thread_label(chat.project_folder()),
                 layout,
                 previous_layout: None,
                 merge: None,
@@ -2105,7 +2105,7 @@ fn tab_folders(
         match leaf {
             LayoutNode::Content { content, .. } => match content {
                 PaneContent::Files(folder) => add(&folder.environment, &folder.root),
-                PaneContent::Chat(chat) => add(&chat.environment, &chat.folder),
+                PaneContent::Chat(chat) => add(&chat.environment, chat.project_folder()),
                 PaneContent::Settings(_) | PaneContent::Monitor(_) | PaneContent::Browser(_) => {}
             },
             LayoutNode::Pane {
@@ -2116,7 +2116,7 @@ fn tab_folders(
                     ..
                 }) = view
                 {
-                    add(&chat.environment, &chat.folder);
+                    add(&chat.environment, chat.project_folder());
                     continue;
                 }
                 let Some(surface) = workspace
@@ -7516,6 +7516,7 @@ mod tests {
             folder: host_folder(&[]).root,
             prefer: None,
             session: None,
+            worktree: None,
         }
     }
 

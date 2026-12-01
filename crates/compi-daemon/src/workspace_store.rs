@@ -1577,6 +1577,7 @@ mod tests {
                 folder: "/home/me/project".into(),
                 prefer: None,
                 session: Some("01a1bc23-56d5".into()),
+                worktree: None,
             }),
         };
         let terminal = LayoutNode::terminal(PaneId::new("pane-1"), SurfaceId::new("surface-1"));

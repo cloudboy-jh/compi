@@ -2593,6 +2593,9 @@ impl CompiApp {
                         }
                     }
                 }
+                Ok(
+                    GitWriteResult::WorktreeCreated { .. } | GitWriteResult::WorktreeDirty { .. },
+                ) => {}
                 Err(error) => {
                     if kind == WriteKind::LastMessage
                         && let Some(commit) = status.commit.as_mut().filter(|commit| commit.amend)

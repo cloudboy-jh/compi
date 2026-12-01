@@ -14,11 +14,11 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 /// How long one write may run.
-const TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
 /// A commit or a switch runs hooks.
-const HOOK_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const HOOK_TIMEOUT: Duration = Duration::from_secs(120);
 /// Standard output kept of a write; the rest is drained.
-const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+pub(super) const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 /// Characters of git's output kept in an error; hook output can be long, and its end
 /// holds the verdict.
 const MAX_ERROR_CHARS: usize = 4000;
@@ -31,8 +31,8 @@ pub fn write(
     repo: &str,
     action: GitAction,
 ) -> Result<GitWriteResult, Failure> {
-    let repo = content_files::resolve(environment, repo)?.shell;
-    let site = Site::of(environment, &repo);
+    let site_request_repo = content_files::resolve(environment, repo)?.shell;
+    let site = Site::of(environment, &site_request_repo);
     let paths: Vec<&str> = match &action {
         GitAction::Stage { paths } | GitAction::Unstage { paths } => {
             paths.iter().map(String::as_str).collect()
@@ -44,7 +44,9 @@ pub fn write(
         GitAction::Commit { .. }
         | GitAction::LastMessage
         | GitAction::SwitchBranch { .. }
-        | GitAction::CreateBranch { .. } => Vec::new(),
+        | GitAction::CreateBranch { .. }
+        | GitAction::CreateWorktree { .. }
+        | GitAction::RemoveWorktree { .. } => Vec::new(),
     };
     for path in &paths {
         check_path(&site.environment, path)?;
@@ -128,6 +130,28 @@ pub fn write(
         GitAction::CreateBranch { name } => {
             repo.checked(&["switch", "-c", &name], None, HOOK_TIMEOUT)?;
         }
+        GitAction::CreateWorktree { base, hint } => {
+            return super::worktree::create(
+                environment,
+                &site_request_repo,
+                &repo,
+                base.as_deref(),
+                hint.as_deref(),
+            );
+        }
+        GitAction::RemoveWorktree {
+            path,
+            branch,
+            force,
+        } => {
+            return super::worktree::remove(
+                environment,
+                &repo,
+                &path,
+                branch.as_deref(),
+                force,
+            );
+        }
     }
     Ok(GitWriteResult::Done)
 }
@@ -149,14 +173,14 @@ fn repo_lock(site: &Site) -> Arc<Mutex<()>> {
 }
 
 /// Where the writes run.
-struct Repo<'a> {
-    environment: &'a ContentEnvironment,
-    folder: &'a str,
+pub(super) struct Repo<'a> {
+    pub(super) environment: &'a ContentEnvironment,
+    pub(super) folder: &'a str,
 }
 
 impl Repo<'_> {
     /// A read that must succeed in full.
-    fn read(&self, args: &[&str], limit: usize) -> Result<Run, Failure> {
+    pub(super) fn read(&self, args: &[&str], limit: usize) -> Result<Run, Failure> {
         let read = git(self.environment, self.folder, args, limit)?;
         if read.success {
             Ok(read)
@@ -171,7 +195,7 @@ impl Repo<'_> {
     }
 
     /// A write that must succeed.
-    fn checked(
+    pub(super) fn checked(
         &self,
         args: &[&str],
         input: Option<&[u8]>,
@@ -218,7 +242,7 @@ impl Repo<'_> {
     }
 
     /// Whether the repository has no commit yet.
-    fn unborn(&self) -> Result<bool, Failure> {
+    pub(super) fn unborn(&self) -> Result<bool, Failure> {
         let head = git(
             self.environment,
             self.folder,
@@ -234,7 +258,7 @@ impl Repo<'_> {
     }
 
     /// Whether the ref `full_name` (`refs/heads/main`) exists.
-    fn has_ref(&self, full_name: &str) -> Result<bool, Failure> {
+    pub(super) fn has_ref(&self, full_name: &str) -> Result<bool, Failure> {
         let shown = git(
             self.environment,
             self.folder,
@@ -251,7 +275,7 @@ impl Repo<'_> {
 
     /// Rejects `name` unless git takes it as a branch name as it stands: not an option,
     /// and not shorthand such as `@{-1}` that git would expand to another name.
-    fn check_branch_name(&self, name: &str) -> Result<(), Failure> {
+    pub(super) fn check_branch_name(&self, name: &str) -> Result<(), Failure> {
         let invalid = || {
             Err((
                 ErrorCode::InvalidRequest,
@@ -395,7 +419,7 @@ fn line_start(text: &[u8], line: u32) -> Option<usize> {
 }
 
 /// Git's output as the error: what it printed, the end kept when long.
-fn failed(run: &Run) -> Failure {
+pub(super) fn failed(run: &Run) -> Failure {
     let stdout = String::from_utf8_lossy(&run.stdout);
     let parts: Vec<&str> = [stdout.trim(), run.stderr.trim()]
         .into_iter()

@@ -16,7 +16,7 @@ use super::settings::{
     settings_group_label, share_config_change,
 };
 use super::*;
-use crate::config::{ProjectSettings, project_folder_key, project_from_key};
+use crate::config::{ChatWorktreeMode, ProjectSettings, project_folder_key, project_from_key};
 use crate::gui::controls::{ChipTone, IconName};
 use compi_protocol::chat::{ChatHarness, ChatPicks};
 use compi_protocol::{ContentEnvironment, Project, SettingsSection};
@@ -53,6 +53,7 @@ pub(super) enum ProjectControl {
     /// Left and Right step through the agents; Enter moves to the next.
     Agent,
     Model,
+    Worktree,
     Archive,
     Remove,
 }
@@ -81,6 +82,13 @@ const AGENT_CHOICES: [Option<ChatHarness>; ChatHarness::ALL.len() + 1] = {
     }
     choices
 };
+
+/// New threads' checkout choices: Default (Settings → Chat's), Local, or Worktree.
+const WORKTREE_CHOICES: [Option<ChatWorktreeMode>; 3] = [
+    None,
+    Some(ChatWorktreeMode::Local),
+    Some(ChatWorktreeMode::Worktree),
+];
 
 /// The saved projects and `home`, which is listed even unsaved (pinned then) and is
 /// never archived. Archived projects come last and pinned projects first; within each
@@ -533,7 +541,7 @@ impl CompiApp {
                 &[Control::Archive, Control::Remove][..]
             };
             stops.extend(
-                [Control::Pin, Control::Agent, Control::Model]
+                [Control::Pin, Control::Agent, Control::Model, Control::Worktree]
                     .iter()
                     .chain(removable)
                     .copied()
@@ -586,6 +594,10 @@ impl CompiApp {
             }
             Control::Agent => {
                 self.step_project_agent(true, true, cx);
+                return;
+            }
+            Control::Worktree => {
+                self.step_project_worktree(true, true, cx);
                 return;
             }
             _ => {}
@@ -698,6 +710,50 @@ impl CompiApp {
             },
             cx,
         );
+    }
+
+    /// New threads' checkout mode from the keyboard.
+    pub(super) fn step_project_worktree(
+        &mut self,
+        forward: bool,
+        wrap: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.settings.project_selected.as_ref() else {
+            return;
+        };
+        let current = self
+            .project_settings(project)
+            .and_then(|settings| settings.worktree);
+        let at = WORKTREE_CHOICES
+            .iter()
+            .position(|choice| *choice == current)
+            .unwrap_or(0);
+        let next = choice_index(at, WORKTREE_CHOICES.len(), forward, wrap);
+        if next != at {
+            let project = project.clone();
+            self.set_project_worktree(&project, WORKTREE_CHOICES[next], cx);
+        }
+    }
+
+    fn set_project_worktree(
+        &mut self,
+        project: &Project,
+        worktree: Option<ChatWorktreeMode>,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_project(project, |settings| settings.worktree = worktree, cx);
+    }
+
+    /// Effective default checkout mode for new threads in `project`.
+    pub(in crate::gui::workspace) fn new_thread_worktree(
+        &self,
+        project: Option<&Project>,
+    ) -> ChatWorktreeMode {
+        project
+            .and_then(|project| self.project_settings(project))
+            .and_then(|settings| settings.worktree)
+            .unwrap_or(self.config.chat_worktree)
     }
 
     /// Opens Settings → Projects at `project`'s detail: a sidebar project header's
@@ -1472,6 +1528,45 @@ impl CompiApp {
                 agent_now.name()
             ),
         };
+        let default_worktree = self.config.chat_worktree;
+        let worktree_action = action(Control::Worktree);
+        let worktree_focused = self.settings_focused(row, worktree_action);
+        let worktree_row = row.clone();
+        let worktree_project = project.clone();
+        let worktree_options = WORKTREE_CHOICES.into_iter().enumerate().map(|(index, choice)| {
+            let label = match choice {
+                None => format!("Default ({})", default_worktree.label()),
+                Some(mode) => mode.label().to_owned(),
+            };
+            let worktree_row = worktree_row.clone();
+            let worktree_project = worktree_project.clone();
+            controls::text_button(("project-worktree-choice", index), label)
+                .selected(settings.worktree == choice)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.focus_settings_control(&worktree_row, worktree_action);
+                    this.set_project_worktree(&worktree_project, choice, cx);
+                    cx.notify();
+                }))
+        });
+        let worktree_switch = controls::highlight(
+            worktree_focused,
+            controls::segmented("project-worktree", worktree_options),
+            cx,
+        )
+        .child(self.settings_focus_anchor(worktree_focused, cx))
+        .into_any_element();
+        let worktree_detail = match settings.worktree {
+            None => format!(
+                "Follows Settings → Chat (currently {}).",
+                default_worktree.label()
+            ),
+            Some(ChatWorktreeMode::Local) => {
+                "New threads in this project default to the main checkout.".to_owned()
+            }
+            Some(ChatWorktreeMode::Worktree) => {
+                "New threads in this project default to a linked worktree.".to_owned()
+            }
+        };
 
         // Archive, and Remove from Compi.
         let archive = self.settings_control(
@@ -1540,6 +1635,12 @@ impl CompiApp {
                 "New threads' model",
                 model_detail,
                 model,
+                row.compact,
+            )))
+            .child(line(self.settings_row(
+                "New threads' checkout",
+                worktree_detail,
+                worktree_switch,
                 row.compact,
             )))
             // Home holds every tab outside a saved project: it stays.

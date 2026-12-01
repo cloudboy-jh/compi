@@ -127,6 +127,8 @@ struct SidebarCard {
     chat: Option<ChatHarness>,
     /// The selected model, for a single chat pane.
     model: Option<ChatChoice>,
+    /// The branch name when this card's thread runs in a linked Git worktree.
+    worktree: Option<String>,
     /// Its chat is a draft: nothing sent yet, so no thread is kept.
     draft: bool,
     /// What its programs most need the user for; nothing while idle.
@@ -171,7 +173,12 @@ impl SidebarCard {
         let project = self.project.name();
         matches_query(
             query,
-            &[&self.title, self.folder.as_deref().unwrap_or(""), project],
+            &[
+                &self.title,
+                self.folder.as_deref().unwrap_or(""),
+                self.worktree.as_deref().unwrap_or(""),
+                project,
+            ],
         )
     }
 }
@@ -356,6 +363,8 @@ enum CardAction {
     Rename,
     CopyPath,
     CopyThreadId,
+    NewThreadInWorktree,
+    RemoveWorktree,
     MoveToWorkspace,
     AddToTabGroup,
     RemoveFromTabGroup,
@@ -371,6 +380,8 @@ impl CardAction {
             Self::Rename => "Rename…",
             Self::CopyPath => "Copy path",
             Self::CopyThreadId => "Copy thread ID",
+            Self::NewThreadInWorktree => "New thread in this worktree",
+            Self::RemoveWorktree => "Remove worktree…",
             Self::MoveToWorkspace => "Move to workspace",
             Self::AddToTabGroup => "Add to tab group",
             Self::RemoveFromTabGroup => "Remove from tab group",
@@ -413,6 +424,7 @@ fn card_menu_rows(
     path_known: bool,
     chat: bool,
     grouped: bool,
+    worktree: bool,
 ) -> MenuRows<CardAction> {
     let pin = if pinned {
         CardAction::Unpin
@@ -431,6 +443,9 @@ fn card_menu_rows(
     if chat {
         rows.push(Some((CardAction::CopyThreadId, None)));
     }
+    if worktree {
+        rows.push(Some((CardAction::NewThreadInWorktree, None)));
+    }
     rows.extend([
         None,
         Some((CardAction::MoveToWorkspace, None)),
@@ -444,6 +459,9 @@ fn card_menu_rows(
         None,
         Some((CardAction::Close, None)),
     ]);
+    if worktree {
+        rows.push(Some((CardAction::RemoveWorktree, None)));
+    }
     rows
 }
 
@@ -555,6 +573,9 @@ impl CompiApp {
             project,
             chat: chat.map(|chat| chat.harness),
             model,
+            worktree: chat
+                .and_then(|chat| chat.worktree.as_ref())
+                .map(|wt| wt.branch.clone()),
             draft,
             state,
             changed_ms: self
@@ -1139,14 +1160,17 @@ impl CompiApp {
     ) {
         let tab = self.tab_by_id(&id);
         let path = tab.and_then(|tab| self.tab_path(tab));
-        let chat = tab
-            .and_then(|tab| self.tab_chat_content(tab))
-            .map(|chat| chat.id.clone());
+        let chat_content = tab.and_then(|tab| self.tab_chat_content(tab)).cloned();
+        let chat = chat_content.as_ref().map(|chat| chat.id.clone());
+        let has_worktree = chat_content
+            .as_ref()
+            .is_some_and(|chat| chat.worktree.is_some());
         let rows = card_menu_rows(
             self.state.pinned_tabs.contains(&id),
             path.is_some(),
             chat.is_some(),
             self.tab_group(&id).is_some(),
+            has_worktree,
         );
         let entries = menu_entries(rows, |action, reason| match action {
             CardAction::CopyPath => copy_entry(action.label(), path.clone(), reason),
@@ -1160,6 +1184,7 @@ impl CompiApp {
             }
             _ => {
                 let id = id.clone();
+                let chat_content = chat_content.clone();
                 menu_item(
                     action.label(),
                     cx.listener(move |this, _, window, cx| {
@@ -1172,6 +1197,21 @@ impl CompiApp {
                             CardAction::RemoveFromTabGroup => this.join_group(id.clone(), None),
                             CardAction::MoveToNewWindow => {
                                 this.transfer_tabs(vec![id.clone()], None, window, cx);
+                            }
+                            CardAction::NewThreadInWorktree => {
+                                if let Some(chat) = &chat_content {
+                                    this.new_thread_in_worktree(chat);
+                                }
+                            }
+                            CardAction::RemoveWorktree => {
+                                if let Some(chat) = chat_content.clone() {
+                                    this.remove_worktree_flow(
+                                        chat,
+                                        Some(WorkspaceMutation::RemoveTab { tab_id: id.clone() }),
+                                        false,
+                                        cx,
+                                    );
+                                }
                             }
                             CardAction::Close => this.close_work(
                                 WorkspaceMutation::RemoveTab { tab_id: id.clone() },
@@ -2020,6 +2060,9 @@ impl CompiApp {
             self.project_name(&card.project),
             card.folder.as_deref().unwrap_or(&card.project.root)
         )];
+        if let Some(branch) = &card.worktree {
+            detail.insert(0, format!("Worktree · {branch}"));
+        }
         if card.pinned {
             detail.push("Pinned".to_owned());
         }
@@ -2162,6 +2205,24 @@ impl CompiApp {
                                     .text_ellipsis()
                                     .child(model.name.clone()),
                             )
+                    }))
+                    .children(card.worktree.as_ref().map(|branch| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .text_size(px(UI_MICRO_TEXT_SIZE))
+                            .text_color(muted)
+                            .child(controls::glyph(IconName::GitBranch, muted))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(branch.clone()),
+                            )
                     })),
             )
             .children(card.count.clone().map(|count| {
@@ -2226,6 +2287,7 @@ mod tests {
             project: project.clone(),
             chat: None,
             model: None,
+            worktree: None,
             draft: false,
             state: None,
             changed_ms: None,
@@ -2317,7 +2379,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            labels(card_menu_rows(false, true, false, false)),
+            labels(card_menu_rows(false, true, false, false, false)),
             [
                 "Pin",
                 "Rename…",
@@ -2333,7 +2395,7 @@ mod tests {
         );
         // A pinned, grouped chat's card copies its thread's ID and leaves its group.
         assert_eq!(
-            labels(card_menu_rows(true, true, true, true)),
+            labels(card_menu_rows(true, true, true, true, false)),
             [
                 "Unpin",
                 "Rename…",
@@ -2350,13 +2412,22 @@ mod tests {
             ]
         );
         // Only Copy path waits for a folder.
-        let disabled: Vec<CardAction> = card_menu_rows(false, false, true, false)
+        let disabled: Vec<CardAction> = card_menu_rows(false, false, true, false, false)
             .into_iter()
             .flatten()
             .filter(|(_, reason)| reason.is_some())
             .map(|(action, _)| action)
             .collect();
         assert_eq!(disabled, [CardAction::CopyPath]);
+        // A worktree card adds New thread in this worktree and Remove worktree….
+        let wt_labels = labels(card_menu_rows(false, true, true, false, true));
+        assert!(wt_labels.contains(&"New thread in this worktree"));
+        assert!(wt_labels.contains(&"Remove worktree…"));
+        // Sidebar search matches a card's worktree branch name.
+        let mut wt_card = tab_card("t-wt", &home());
+        wt_card.title = "Fix auth".into();
+        wt_card.worktree = Some("compi/oauth-refresh-12ab34".into());
+        assert!(wt_card.matches("oauth-refresh"));
     }
 
     #[test]

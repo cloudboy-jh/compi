@@ -208,15 +208,15 @@ impl CompiApp {
         axis: SplitAxis,
         source: &ChatContent,
     ) {
-        let draft = crate::chat::new_chat(
+        let mut draft = crate::chat::new_chat(
             source.harness,
             source.environment.clone(),
             source.folder.clone(),
             source.prefer,
         );
+        draft.worktree = source.worktree.clone();
         self.open_content_split(beside, axis, PaneContent::Chat(draft));
     }
-
     /// A draft pane, on one centre line: the project's icon and name with its branch,
     /// changes and folder under them, the message box in the middle, then what else the
     /// pane can be.
@@ -347,6 +347,7 @@ impl CompiApp {
                             .w_full()
                             .child(self.render_chat_footer(chat, model, true, cx)),
                     )
+                    .children(self.render_draft_worktree_bar(pane_id, chat, model, cx))
                     .child(
                         div()
                             .mt_4()
@@ -428,7 +429,7 @@ impl CompiApp {
     }
 
     /// Draft `chat`'s pane and chat, and whether it is a terminal's view.
-    fn draft_place(&self, chat: &str) -> Option<(PaneId, ChatContent, bool)> {
+    pub(super) fn draft_place(&self, chat: &str) -> Option<(PaneId, ChatContent, bool)> {
         let (pane_id, content) = self.chat_pane(chat)?;
         let view = self
             .workspace
@@ -436,6 +437,357 @@ impl CompiApp {
             .and_then(|workspace| content::find_leaf(workspace, &pane_id))
             .is_some_and(|leaf| leaf.surface_id().is_some());
         Some((pane_id, content, view))
+    }
+
+    /// Whether a new-thread draft in `pane_id` will create a worktree on first send.
+    pub(super) fn draft_uses_worktree(&self, pane_id: &PaneId, model: &ChatModel) -> bool {
+        if let Some(chosen) = model.draft_worktree {
+            return chosen;
+        }
+        let repo_project = match &model.repo {
+            Repo::At { top, .. } => self.pane_chat_content(pane_id).map(|chat| Project {
+                environment: chat.environment.clone(),
+                root: top.clone(),
+            }),
+            Repo::Reading | Repo::None => None,
+        };
+        let project = self.pane_project(pane_id).or(repo_project.as_ref());
+        self.new_thread_worktree(project) == crate::config::ChatWorktreeMode::Worktree
+    }
+
+    /// The Local · Worktree switch and base-branch picker under a draft's composer,
+    /// shown when the draft sits in a Git repository.
+    fn render_draft_worktree_bar(
+        &self,
+        pane_id: &PaneId,
+        chat: &ChatContent,
+        model: &ChatModel,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let colors = *self.colors();
+        let muted = color(modal_text_color(colors.muted, &colors));
+        if let Some(worktree) = &chat.worktree {
+            return Some(
+                div()
+                    .mt_2()
+                    .w_full()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                    .text_color(muted)
+                    .child(controls::glyph(IconName::GitBranch, muted))
+                    .child(format!("In worktree · {}", worktree.branch))
+                    .into_any_element(),
+            );
+        }
+        let Repo::At { top, branch, .. } = &model.repo else {
+            return None;
+        };
+        let uses_worktree = self.draft_uses_worktree(pane_id, model);
+        let local_id = chat.id.clone();
+        let worktree_id = chat.id.clone();
+        let worktree_repo = top.clone();
+        let switch = controls::segmented(
+            SharedString::from(format!("draft-worktree-{}", chat.id)),
+            [
+                controls::text_button("draft-mode-local", "Local")
+                    .selected(!uses_worktree)
+                    .disabled_because(model.worktree_creating.then_some("Creating worktree…"))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(model) = this.chat.chats.get_mut(&local_id) {
+                            model.draft_worktree = Some(false);
+                        }
+                        cx.notify();
+                    })),
+                controls::text_button("draft-mode-worktree", "Worktree")
+                    .icon(IconName::GitBranch)
+                    .selected(uses_worktree)
+                    .disabled_because(model.worktree_creating.then_some("Creating worktree…"))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(model) = this.chat.chats.get_mut(&worktree_id) {
+                            model.draft_worktree = Some(true);
+                        }
+                        this.load_draft_branches(&worktree_id, worktree_repo.clone(), cx);
+                        cx.notify();
+                    })),
+            ],
+        );
+        let base_label = model
+            .draft_base_branch
+            .as_deref()
+            .or(branch.as_deref())
+            .unwrap_or("HEAD");
+        let branch_chat = chat.id.clone();
+        let branch_repo = top.clone();
+        let branch_button = uses_worktree.then(|| {
+            controls::text_button("draft-base-branch", format!("from {base_label}"))
+                .header()
+                .icon(IconName::GitBranch)
+                .tooltip("Base branch for the new worktree")
+                .disabled_because(model.worktree_creating.then_some("Creating worktree…"))
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    this.open_draft_branch_menu(
+                        &branch_chat,
+                        branch_repo.clone(),
+                        event.position(),
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }))
+        });
+        Some(
+            div()
+                .mt_2()
+                .w_full()
+                .px_3()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(switch)
+                .children(branch_button)
+                .when(model.worktree_creating, |row| {
+                    row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                            .text_color(muted)
+                            .child(controls::spinner(muted))
+                            .child("Creating worktree…"),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// Fetches the repo's branches for a draft's base-branch picker once.
+    fn load_draft_branches(&mut self, chat: &str, repo: String, cx: &mut Context<Self>) {
+        let Some((_, content, _)) = self.draft_place(chat) else {
+            return;
+        };
+        let Some(model) = self.chat.chats.get_mut(chat) else {
+            return;
+        };
+        if model.draft_branches.is_some() || model.draft_branches_loading {
+            return;
+        }
+        model.draft_branches_loading = true;
+        let target = self.target.clone();
+        let id = chat.to_owned();
+        let environment = content.environment;
+        cx.spawn(async move |this, cx| {
+            let branches = cx
+                .background_executor()
+                .spawn(async move {
+                    target
+                        .connect()
+                        .and_then(|mut client| client.read_git_branches(environment, repo))
+                        .ok()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(model) = this.chat.chats.get_mut(&id) {
+                    model.draft_branches_loading = false;
+                    model.draft_branches = branches;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Opens the base-branch picker menu for a worktree draft.
+    fn open_draft_branch_menu(
+        &mut self,
+        chat: &str,
+        repo: String,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self.chat.chats.get(chat) else {
+            return;
+        };
+        let selected = model.draft_base_branch.clone();
+        let current_branch = match &model.repo {
+            Repo::At { branch, .. } => branch.clone(),
+            _ => None,
+        };
+        let branches = model.draft_branches.clone();
+        if branches.is_none() {
+            self.load_draft_branches(chat, repo, cx);
+        }
+        let mut entries = Vec::new();
+        let current_label = match &current_branch {
+            Some(name) => format!("{name} (current)"),
+            None => "HEAD (current)".to_owned(),
+        };
+        let reset_chat = chat.to_owned();
+        entries.push(
+            menu_item(
+                current_label,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(model) = this.chat.chats.get_mut(&reset_chat) {
+                        model.draft_base_branch = None;
+                    }
+                    cx.notify();
+                }),
+            )
+            .checked(selected.is_none())
+            .into(),
+        );
+        if let Some(branches) = branches {
+            let mut local = Vec::new();
+            let mut remote = Vec::new();
+            for branch in branches.branches {
+                if current_branch.as_deref() == Some(branch.name.as_str()) && !branch.remote {
+                    continue;
+                }
+                if branch.remote {
+                    remote.push(branch.name);
+                } else {
+                    local.push(branch.name);
+                }
+            }
+            if !local.is_empty() {
+                entries.push(controls::MenuEntry::Separator);
+                for name in local {
+                    let checked = selected.as_deref() == Some(name.as_str());
+                    let pick_chat = chat.to_owned();
+                    let pick_name = name.clone();
+                    entries.push(
+                        menu_item(
+                            name,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(model) = this.chat.chats.get_mut(&pick_chat) {
+                                    model.draft_base_branch = Some(pick_name.clone());
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .checked(checked)
+                        .into(),
+                    );
+                }
+            }
+            if !remote.is_empty() {
+                entries.push(controls::MenuEntry::Separator);
+                for name in remote {
+                    let checked = selected.as_deref() == Some(name.as_str());
+                    let pick_chat = chat.to_owned();
+                    let pick_name = name.clone();
+                    entries.push(
+                        menu_item(
+                            name,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(model) = this.chat.chats.get_mut(&pick_chat) {
+                                    model.draft_base_branch = Some(pick_name.clone());
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .checked(checked)
+                        .into(),
+                    );
+                }
+            }
+        }
+        self.open_menu(position, Anchor::TopLeft, entries, window, cx);
+    }
+
+    /// Creates a linked Git worktree for a draft on first send, replaces the draft pane
+    /// with a chat running inside that worktree, and dispatches the first prompt once its
+    /// watcher connects.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn send_chat_in_worktree(
+        &mut self,
+        pane_id: PaneId,
+        content: ChatContent,
+        view: bool,
+        repo_top: String,
+        text: String,
+        files: Vec<String>,
+        images: Vec<compi_protocol::chat::ChatImage>,
+        draft: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self.chat.chats.get_mut(&content.id) else {
+            return;
+        };
+        let approval = model.chosen_approval();
+        let base = model.draft_base_branch.clone();
+        model.worktree_creating = true;
+        model.error = None;
+
+        let target = self.target.clone();
+        let old_id = content.id.clone();
+        let environment = content.environment.clone();
+        let hint = (!text.is_empty()).then(|| text.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let created = cx
+                .background_executor()
+                .spawn(async move {
+                    target
+                        .connect()
+                        .and_then(|mut client| {
+                            client.git_write(
+                                environment,
+                                repo_top,
+                                compi_protocol::GitAction::CreateWorktree { base, hint },
+                            )
+                        })
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                match created {
+                    Ok(compi_protocol::GitWriteResult::WorktreeCreated { repo, path, branch }) => {
+                        if let Some(model) = this.chat.chats.get_mut(&old_id) {
+                            model.worktree_creating = false;
+                            model.clear_sent(&draft, window, cx);
+                        }
+                        let mut next = crate::chat::new_chat(
+                            content.harness,
+                            content.environment,
+                            path,
+                            content.prefer,
+                        );
+                        next.worktree = Some(compi_protocol::chat::ChatWorktree { repo, branch });
+                        this.chat.pending_sends.insert(
+                            next.id.clone(),
+                            PendingSend {
+                                text,
+                                files,
+                                images,
+                                approval,
+                            },
+                        );
+                        this.put_in_draft_place(&pane_id, view, PaneContent::Chat(next), window, cx);
+                    }
+                    Ok(_) => {
+                        if let Some(model) = this.chat.chats.get_mut(&old_id) {
+                            model.worktree_creating = false;
+                            model.error = Some("Unexpected response creating worktree.".into());
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(model) = this.chat.chats.get_mut(&old_id) {
+                            model.worktree_creating = false;
+                            model.error = Some(error);
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Puts `choice` in the place of draft `chat`, in its folder; the draft goes. A draft
@@ -1169,6 +1521,7 @@ mod tests {
             folder: "/work".into(),
             prefer: None,
             session: None,
+            worktree: None,
         }
     }
 

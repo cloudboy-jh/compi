@@ -29,6 +29,7 @@ pub fn new_chat(
         folder,
         prefer,
         session: None,
+        worktree: None,
     }
 }
 

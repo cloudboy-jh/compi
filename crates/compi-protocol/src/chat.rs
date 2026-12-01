@@ -349,9 +349,19 @@ pub struct ChatChange {
     pub to: String,
 }
 
-/// A content pane chatting with `harness` in `folder`. The transcript lives in the
-/// daemon under `id`; `session` is the harness's own session, kept so the chat can be
-/// resumed once the daemon restarts.
+/// The Git worktree a chat runs in, when created for the thread. `ChatContent::folder` is
+/// the worktree itself; `repo` is the parent repository root so the thread stays grouped
+/// under its parent project.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatWorktree {
+    /// Parent repository top-level path in the chat's environment.
+    pub repo: String,
+    /// Branch created for this worktree.
+    pub branch: String,
+}
+
+/// A chat pane's persisted identity: the agent, its folder and environment, and once the
+/// harness made one, its session, kept so the chat can be resumed once the daemon restarts.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatContent {
     pub id: String,
@@ -368,9 +378,20 @@ pub struct ChatContent {
     pub prefer: Option<AgentSide>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The Git worktree created for this thread, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<ChatWorktree>,
 }
 
 impl ChatContent {
+    /// The folder that names this chat's project: the parent repository when it runs in a
+    /// thread worktree, else its own folder.
+    pub fn project_folder(&self) -> &str {
+        self.worktree
+            .as_ref()
+            .map_or(self.folder.as_str(), |worktree| worktree.repo.as_str())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.id.is_empty()
             || self.id.len() > MAX_CHAT_ID_BYTES
@@ -386,6 +407,17 @@ impl ChatContent {
         }
         if self.folder.is_empty() || self.folder.len() > crate::MAX_DIRECTORY_PATH_BYTES {
             return Err("chat folder is empty or too long".into());
+        }
+        if let Some(worktree) = &self.worktree {
+            if worktree.repo.is_empty() || worktree.repo.len() > crate::MAX_DIRECTORY_PATH_BYTES {
+                return Err("worktree repo is empty or too long".into());
+            }
+            if worktree.branch.is_empty()
+                || worktree.branch.len() > crate::MAX_GIT_REVISION_BYTES
+                || worktree.branch.starts_with('-')
+            {
+                return Err("worktree branch is empty or invalid".into());
+            }
         }
         validate_session(self.session.as_deref())
     }
@@ -1313,6 +1345,7 @@ mod tests {
             folder: "/work".into(),
             prefer: None,
             session: None,
+            worktree: None,
         };
         assert!(chat("chat-01ab").validate().is_ok());
         assert!(chat("").validate().is_err());

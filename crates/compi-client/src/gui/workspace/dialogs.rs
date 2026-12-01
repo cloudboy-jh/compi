@@ -370,6 +370,19 @@ impl CompiApp {
                 ),
                 "Remove",
             ),
+            Some(Overlay::ConfirmRemoveWorktree { chat, reason, .. }) => {
+                let branch = chat
+                    .worktree
+                    .as_ref()
+                    .map_or("", |worktree| worktree.branch.as_str());
+                (
+                    "Remove worktree",
+                    format!(
+                        "{reason} Remove worktree ({branch}) and delete its thread anyway?"
+                    ),
+                    "Remove anyway",
+                )
+            }
             _ => ("", String::new(), ""),
         };
         self.render_centered_scrim(
@@ -1232,6 +1245,7 @@ impl CompiApp {
                     | Overlay::ConfirmDiscard { .. }
                     | Overlay::ConfirmQuitProcess { .. }
                     | Overlay::ConfirmRemoveProject { .. }
+                    | Overlay::ConfirmRemoveWorktree { .. }
             )
         ) {
             match key.key.as_str() {
@@ -1321,6 +1335,7 @@ impl CompiApp {
                     | Overlay::ConfirmDaemonRestart { .. }
                     | Overlay::ConfirmQuitProcess { .. }
                     | Overlay::ConfirmRemoveProject { .. }
+                    | Overlay::ConfirmRemoveWorktree { .. }
             )
         ) {
             self.render_confirmation_dialog(window, cx)

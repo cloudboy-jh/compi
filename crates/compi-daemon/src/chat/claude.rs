@@ -2087,6 +2087,7 @@ mod tests {
                 folder: "/w".into(),
                 prefer: None,
                 session: None,
+                worktree: None,
             },
             instance: None,
             inner: std::sync::Mutex::new(Inner::default()),

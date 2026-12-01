@@ -275,6 +275,24 @@ struct ChatModel {
     update_seen: Option<compi_protocol::chat::ChatAgentUpdate>,
     /// A draft's column width, from its pane's width as last drawn; zero until then.
     draft_width: Rc<std::cell::Cell<Pixels>>,
+    /// Draft worktree toggle override: `None` follows project/global default.
+    draft_worktree: Option<bool>,
+    /// Chosen base branch for a new worktree draft; `None` uses the current branch (`HEAD`).
+    draft_base_branch: Option<String>,
+    /// Branches listed for the base-branch picker (local, then remote).
+    draft_branches: Option<compi_protocol::GitBranches>,
+    /// Whether `draft_branches` is currently being fetched.
+    draft_branches_loading: bool,
+    /// True while `CreateWorktree` is in flight on first send.
+    worktree_creating: bool,
+}
+
+/// A first prompt waiting for a newly created worktree chat's watcher to connect.
+struct PendingSend {
+    text: String,
+    files: Vec<String>,
+    images: Vec<compi_protocol::chat::ChatImage>,
+    approval: Option<ChatApproval>,
 }
 
 /// The chats of this window.
@@ -288,6 +306,8 @@ pub(in crate::gui) struct ChatUi {
     /// Text for each chat's draft (terminal text sent to it), until the chat has client
     /// state.
     pending: HashMap<String, String>,
+    /// First prompts waiting for newly created worktree chats to finish opening.
+    pending_sends: HashMap<String, PendingSend>,
     /// A draft with typed text that a close on its way to the daemon throws away.
     discarding: Option<(MutationId, Discarded)>,
     /// "Draft discarded · Undo", while it shows.
@@ -1197,6 +1217,11 @@ impl CompiApp {
             },
         );
         self.read_chat_repo(chat, cx);
+        let pending_approval = self
+            .chat
+            .pending_sends
+            .get(&chat.id)
+            .and_then(|pending| pending.approval);
         ChatModel {
             watched: Arc::new(Mutex::new(chat.clone())),
             slot: WatchSlot::default(),
@@ -1228,11 +1253,16 @@ impl CompiApp {
             error: None,
             session_sent: None,
             picker_anchor: Rc::default(),
-            approval: Arc::default(),
+            approval: Arc::new(Mutex::new(pending_approval)),
             start: Arc::default(),
             providers_open: false,
             update_seen: None,
             draft_width: Rc::default(),
+            draft_worktree: None,
+            draft_base_branch: None,
+            draft_branches: None,
+            draft_branches_loading: false,
+            worktree_creating: false,
         }
     }
 
@@ -1306,13 +1336,18 @@ impl CompiApp {
             ),
             ChatWatchEvent::Failed(_) => false,
         };
+        let mut watched = false;
         match update.event {
             ChatWatchEvent::Watching(state) => {
                 model.link = Link::Live;
                 model.adopt(*state, cx);
+                watched = true;
             }
             ChatWatchEvent::Changed(event) => model.apply(event, cx),
             ChatWatchEvent::Failed(error) => model.link = Link::Reconnecting(error),
+        }
+        if watched && let Some(pending) = self.chat.pending_sends.remove(&*update.chat) {
+            self.dispatch_pending_send(&update.chat, pending, cx);
         }
         if lists_models {
             self.keep_listed_models(&update.chat, cx);
@@ -1411,6 +1446,214 @@ impl CompiApp {
         .detach();
     }
 
+    /// Dispatches a stashed first prompt once a newly created worktree chat's watcher
+    /// connects, queueing it so it runs immediately once the harness is ready.
+    fn dispatch_pending_send(
+        &mut self,
+        chat: &str,
+        pending: PendingSend,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self.chat.chats.get_mut(chat) else {
+            return;
+        };
+        model.requests += 1;
+        model.error = None;
+        let target = self.target.clone();
+        let id = chat.to_owned();
+        let message = ClientMessage::SendChat {
+            chat: id.clone(),
+            text: pending.text,
+            files: pending.files,
+            images: pending.images,
+            delivery: ChatDelivery::Queue,
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    (|| -> crate::Result<()> {
+                        target.connect()?.chat_request(message)?;
+                        Ok(())
+                    })()
+                    .map_err(|error| error.to_string())
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(model) = this.chat.chats.get_mut(&id) {
+                    model.requests = model.requests.saturating_sub(1);
+                    if let Err(error) = result {
+                        model.error = Some(error);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Opens a new thread draft in the same worktree as `chat`, in a new tab of the
+    /// selected workspace.
+    pub(super) fn new_thread_in_worktree(&mut self, source: &ChatContent) {
+        let Some(session_id) = self
+            .workspace
+            .as_ref()
+            .and_then(|workspace| self.state.selected_session(workspace))
+            .map(|session| session.id.clone())
+        else {
+            self.global_error = Some("Select a workspace first".into());
+            return;
+        };
+        let mut draft = crate::chat::new_chat(
+            source.harness,
+            source.environment.clone(),
+            source.folder.clone(),
+            source.prefer,
+        );
+        draft.worktree = source.worktree.clone();
+        self.mutate(
+            WorkspaceMutation::CreateContentTab {
+                session_id,
+                label: String::new(),
+                content: PaneContent::Chat(draft),
+            },
+            true,
+        );
+    }
+
+    /// Starts removing `chat`'s worktree (and its branch and saved thread). When `force`
+    /// is false and `close` is `Some`, checks uncommitted changes before closing the open
+    /// pane/tab; otherwise closes the pane/tab first (so the agent releases the directory
+    /// handle), then runs `GitAction::RemoveWorktree`. If the worktree has uncommitted
+    /// edits or unmerged commits, opens `Overlay::ConfirmRemoveWorktree`.
+    pub(super) fn remove_worktree_flow(
+        &mut self,
+        chat: ChatContent,
+        close: Option<WorkspaceMutation>,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if chat.worktree.is_none() {
+            return;
+        }
+        if !force && close.is_some() {
+            let target = self.target.clone();
+            let env = chat.environment.clone();
+            let folder = chat.folder.clone();
+            cx.spawn(async move |this, cx| {
+                let dirty = cx
+                    .background_executor()
+                    .spawn(async move {
+                        target
+                            .connect()
+                            .and_then(|mut client| client.read_git_changes(env, folder))
+                            .ok()
+                            .flatten()
+                            .is_some_and(|listing| changed_files(&listing) > 0)
+                    })
+                    .await;
+                this.update(cx, |this, cx| {
+                    if dirty {
+                        this.open_overlay(
+                            Overlay::ConfirmRemoveWorktree {
+                                chat,
+                                close,
+                                reason: "This worktree has uncommitted changes.".into(),
+                            },
+                            "",
+                        );
+                        this.overlay_focus = 0;
+                        cx.notify();
+                        return;
+                    }
+                    this.execute_remove_worktree(chat, close, false, cx);
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
+        self.execute_remove_worktree(chat, close, force, cx);
+    }
+
+    /// Closes `close` (if open) so the daemon stops the agent process, waits briefly for
+    /// directory handles to close, then removes the worktree and deletes the saved thread.
+    fn execute_remove_worktree(
+        &mut self,
+        chat: ChatContent,
+        close: Option<WorkspaceMutation>,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(worktree) = chat.worktree.clone() else {
+            return;
+        };
+        let had_close = close.is_some();
+        if let Some(op) = close {
+            self.mutate(op, true);
+        }
+        let target = self.target.clone();
+        let env = chat.environment.clone();
+        let repo = worktree.repo.clone();
+        let path = chat.folder.clone();
+        let branch = Some(worktree.branch.clone());
+        let chat_id = chat.id.clone();
+        cx.spawn(async move |this, cx| {
+            if had_close {
+                cx.background_executor()
+                    .timer(Duration::from_millis(450))
+                    .await;
+            }
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut client = target.connect().map_err(|error| error.to_string())?;
+                    let result = client
+                        .git_write(
+                            env,
+                            repo,
+                            compi_protocol::GitAction::RemoveWorktree {
+                                path,
+                                branch,
+                                force,
+                            },
+                        )
+                        .map_err(|error| error.to_string())?;
+                    if matches!(result, compi_protocol::GitWriteResult::Done) {
+                        let _ = client.delete_thread(&chat_id);
+                    }
+                    Ok::<_, String>(result)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(compi_protocol::GitWriteResult::Done) => {
+                        this.finish_thread_deleted(&chat.id, cx);
+                    }
+                    Ok(compi_protocol::GitWriteResult::WorktreeDirty { reason }) => {
+                        this.open_overlay(
+                            Overlay::ConfirmRemoveWorktree {
+                                chat,
+                                close: None,
+                                reason,
+                            },
+                            "",
+                        );
+                        this.overlay_focus = 0;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        this.global_error = Some(format!("Cannot remove worktree: {error}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// A request that only needs `ChatAccepted`.
     fn chat_action(
         &mut self,
@@ -1493,22 +1736,52 @@ impl CompiApp {
             self.run_compi_command(chat, command, argument, window, cx);
             return;
         }
-        let delivery = model.delivery(secondary, self.config.chat_enter);
-        if model.send_refusal(delivery).is_some() {
+        if model.worktree_creating {
             return;
         }
+        let delivery = model.delivery(secondary, self.config.chat_enter);
         if text.is_empty() && model.attachments.is_empty() && model.images.is_empty() {
+            return;
+        }
+        let text_owned = text.to_owned();
+        let files = model.attachments.clone();
+        let images: Vec<_> = model
+            .images
+            .iter()
+            .map(|draft| draft.image.clone())
+            .collect();
+        if let Some((pane_id, content, view)) = self.draft_place(chat)
+            && content.worktree.is_none()
+            && model.draft(&content)
+            && self.draft_uses_worktree(&pane_id, model)
+            && let Repo::At { top, .. } = &model.repo
+        {
+            if model.requests > 0 {
+                return;
+            }
+            let repo_top = top.clone();
+            self.send_chat_in_worktree(
+                pane_id,
+                content,
+                view,
+                repo_top,
+                text_owned,
+                files,
+                images,
+                draft,
+                window,
+                cx,
+            );
+            return;
+        }
+        if model.send_refusal(delivery).is_some() {
             return;
         }
         let message = ClientMessage::SendChat {
             chat: chat.to_owned(),
-            text: text.to_owned(),
-            files: model.attachments.clone(),
-            images: model
-                .images
-                .iter()
-                .map(|draft| draft.image.clone())
-                .collect(),
+            text: text_owned,
+            files,
+            images,
             delivery,
         };
         self.chat_request(chat, message, Some(draft), window, cx);
@@ -2301,19 +2574,52 @@ impl CompiApp {
                         .child(title),
                 )
             })
-            .child(
-                div()
-                    .id("chat-folder")
-                    .flex_none()
-                    .max_w(ui_rems(200.0))
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                    .text_color(muted)
-                    .child(model.folder_label.clone())
-                    .tooltip(controls::tooltip(chat.folder.clone(), None, None)),
-            )
+            .when_some(chat.worktree.as_ref(), |header, worktree| {
+                header.child(
+                    div()
+                        .id("chat-worktree-badge")
+                        .flex_none()
+                        .max_w(ui_rems(200.0))
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(ui_rems(4.0))
+                        .bg(color(blend_rgb(colors.surface, colors.foreground, 0.06)))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                        .text_color(muted)
+                        .child(controls::glyph(IconName::GitBranch, muted))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(worktree.branch.clone()),
+                        )
+                        .tooltip(controls::tooltip(
+                            format!("Worktree: {}", worktree.branch),
+                            Some(chat.folder.clone().into()),
+                            None,
+                        )),
+                )
+            })
+            .when(chat.worktree.is_none(), |header| {
+                header.child(
+                    div()
+                        .id("chat-folder")
+                        .flex_none()
+                        .max_w(ui_rems(200.0))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                        .text_color(muted)
+                        .child(model.folder_label.clone())
+                        .tooltip(controls::tooltip(chat.folder.clone(), None, None)),
+                )
+            })
             .child(div().flex_1())
             .when_some(reconnecting, |header, error| {
                 header.child(

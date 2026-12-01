@@ -399,7 +399,7 @@ impl ChatHub {
                 ThreadInfo {
                     project: crate::project::project_of(
                         &stored.chat.environment,
-                        &stored.chat.folder,
+                        stored.chat.project_folder(),
                     )
                     .map(|found| found.project),
                     open: held.contains_key(&id),
@@ -2767,6 +2767,7 @@ mod tests {
                 folder: "/work".into(),
                 prefer: None,
                 session: None,
+                worktree: None,
             })
         };
         let layout = LayoutNode::Split {
@@ -3649,6 +3650,7 @@ mod tests {
                 folder: "/w".into(),
                 prefer: None,
                 session: None,
+                worktree: None,
             },
             instance: None,
             inner: Mutex::new(Inner {
@@ -3815,6 +3817,7 @@ mod tests {
             folder: "/work".into(),
             prefer: None,
             session: Some("s1".into()),
+            worktree: None,
         }
     }
 

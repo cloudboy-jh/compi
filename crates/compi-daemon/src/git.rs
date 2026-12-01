@@ -4,6 +4,7 @@
 
 mod commit;
 mod write;
+mod worktree;
 
 pub use commit::read_commit;
 pub use write::write;

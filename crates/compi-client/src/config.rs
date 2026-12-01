@@ -273,6 +273,40 @@ impl ChatOpen {
     }
 }
 
+/// Whether a new thread in a Git repository starts in the main checkout or a linked
+/// worktree, `[chat] worktree` (and `[projects."<key>"] worktree`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatWorktreeMode {
+    /// Work directly in the repository's current checkout.
+    #[default]
+    Local,
+    /// Create a linked Git worktree under `~/.compi/worktrees` on first send.
+    Worktree,
+}
+
+impl ChatWorktreeMode {
+    pub const ALL: [Self; 2] = [Self::Local, Self::Worktree];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Worktree => "worktree",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::Worktree => "Worktree",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.id() == value)
+    }
+}
+
 /// What a new tab (the tab strip's +, Ctrl+T) opens with, `[chat] new_tab`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -329,6 +363,8 @@ pub struct ProjectSettings {
     pub agent: Option<ChatHarness>,
     /// The model new threads in the project start on (the agent's own model id).
     pub model: Option<String>,
+    /// Whether new threads in a Git project default to Local or Worktree.
+    pub worktree: Option<ChatWorktreeMode>,
 }
 
 /// A project's chosen icon. `color` is an index into the theme's terminal palette
@@ -907,6 +943,9 @@ pub struct LoadedConfig {
     /// Where a new chat opens; see [`ChatOpen`].
     #[serde(default)]
     pub chat_open: ChatOpen,
+    /// Whether new threads in Git repositories default to Local or Worktree; see [`ChatWorktreeMode`].
+    #[serde(default)]
+    pub chat_worktree: ChatWorktreeMode,
     /// What a new tab opens with, `[chat] new_tab`; unset until chosen on first launch.
     #[serde(default)]
     pub new_tab: Option<NewTab>,
@@ -962,6 +1001,7 @@ impl Default for LoadedConfig {
             chat_approval: ChatApproval::Harness,
             chat_enter: ChatEnter::Steer,
             chat_open: ChatOpen::InPlace,
+            chat_worktree: ChatWorktreeMode::Local,
             new_tab: None,
             chat_agent: ChatHarness::default(),
             projects: HashMap::new(),
@@ -1370,6 +1410,18 @@ impl LoadedConfig {
             open => set_table_value(table, "open", open.id().into()),
         })?;
         self.chat_open = open;
+        Ok(())
+    }
+
+    /// Persist default checkout mode for new threads in Git repositories; Local removes it.
+    pub fn save_chat_worktree(&mut self, mode: ChatWorktreeMode) -> Result<(), String> {
+        update_table(&self.path, "chat", |table| match mode {
+            ChatWorktreeMode::Local => {
+                table.remove("worktree");
+            }
+            mode => set_table_value(table, "worktree", mode.id().into()),
+        })?;
+        self.chat_worktree = mode;
         Ok(())
     }
 
@@ -2413,6 +2465,7 @@ fn write_project_table(projects: &mut toml_edit::Table, key: &str, settings: &Pr
     set("order", settings.order.map(|order| i64::from(order).into()));
     set("agent", settings.agent.map(|agent| agent.program().into()));
     set("model", settings.model.as_deref().map(Into::into));
+    set("worktree", settings.worktree.map(|mode| mode.id().into()));
 }
 
 fn update_appearance(
@@ -2709,6 +2762,17 @@ fn apply_source(source: &str, loaded: &mut LoadedConfig) {
                     loaded,
                     "chat.open",
                     "\"in_place\" or \"beside\"",
+                    "configuration",
+                ),
+            }
+        }
+        if let Some(value) = chat.get("worktree") {
+            match value.as_str().and_then(ChatWorktreeMode::parse) {
+                Some(mode) => loaded.chat_worktree = mode,
+                None => invalid(
+                    loaded,
+                    "chat.worktree",
+                    "\"local\" or \"worktree\"",
                     "configuration",
                 ),
             }
@@ -3232,6 +3296,17 @@ fn apply_projects(document: &toml::Table, loaded: &mut LoadedConfig) {
                     loaded,
                     &format!("{field}.agent"),
                     &crate::chat::agent_list(|agent| format!("\"{}\"", agent.program)),
+                    "configuration",
+                ),
+            }
+        }
+        if let Some(value) = table.get("worktree") {
+            match value.as_str().and_then(ChatWorktreeMode::parse) {
+                Some(mode) => settings.worktree = Some(mode),
+                None => invalid(
+                    loaded,
+                    &format!("{field}.worktree"),
+                    "\"local\" or \"worktree\"",
                     "configuration",
                 ),
             }
@@ -4292,6 +4367,7 @@ mod tests {
             order: Some(3),
             agent: Some(ChatHarness::Omp),
             model: Some("anthropic/claude-opus-5-5".into()),
+            worktree: Some(ChatWorktreeMode::Worktree),
         };
         loaded
             .save_project_settings(&key, settings.clone())
@@ -4578,6 +4654,47 @@ mod tests {
             message.contains("chat.agent")
                 && message.contains("\"omp\", \"claude\", \"codex\" or \"opencode\"")
         }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn chat_worktree_defaults_to_local_round_trips_and_rejects_invalid_values() {
+        let root = std::env::temp_dir().join(format!(
+            "compi-chat-worktree-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.toml");
+        fs::write(&path, "version = 1\n[chat]\n").unwrap();
+
+        let mut loaded = load(Some(&path), FontOverrides::default());
+        assert_eq!(loaded.chat_worktree, ChatWorktreeMode::Local);
+        loaded.save_chat_worktree(ChatWorktreeMode::Worktree).unwrap();
+        let reloaded = load(Some(&path), FontOverrides::default());
+        assert_eq!(reloaded.chat_worktree, ChatWorktreeMode::Worktree);
+        assert!(fs::read_to_string(&path).unwrap().contains("worktree = \"worktree\""));
+
+        // Local, the default, removes the key.
+        loaded.save_chat_worktree(ChatWorktreeMode::Local).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("worktree ="));
+        assert_eq!(
+            load(Some(&path), FontOverrides::default()).chat_worktree,
+            ChatWorktreeMode::Local
+        );
+
+        fs::write(&path, "version = 1\n[chat]\nworktree = \"bogus\"\n").unwrap();
+        let invalid = load(Some(&path), FontOverrides::default());
+        assert_eq!(invalid.chat_worktree, ChatWorktreeMode::Local);
+        assert!(
+            invalid
+                .diagnostics
+                .iter()
+                .any(|message| message.contains("chat.worktree"))
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

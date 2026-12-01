@@ -573,29 +573,69 @@ impl CompiApp {
                 )
             };
         let id = chat.id.clone();
-        controls::menu(
-            "chat-menu",
-            trigger,
-            open,
-            [
-                item("New session", |this, chat, window, cx| {
-                    this.resume_chat(chat, None, window, cx);
-                }),
-                item("Resume…", |this, chat, window, cx| {
-                    this.open_chat_sessions(chat, "", window, cx);
-                }),
-                item("Restart", |this, chat, window, cx| {
-                    this.set_chat_menu(chat, ChatMenu::Header, false);
-                    this.restart_chat(chat, window, cx);
-                }),
-            ],
-        )
-        .anchor(Anchor::TopRight)
-        .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
-            this.set_chat_menu(&id, ChatMenu::Header, *open);
-            cx.notify();
-        }))
-        .into_any_element()
+        let mut entries: Vec<controls::MenuEntry> = vec![
+            item("New session", |this, chat, window, cx| {
+                this.resume_chat(chat, None, window, cx);
+            })
+            .into(),
+            item("Resume…", |this, chat, window, cx| {
+                this.open_chat_sessions(chat, "", window, cx);
+            })
+            .into(),
+            item("Restart", |this, chat, window, cx| {
+                this.set_chat_menu(chat, ChatMenu::Header, false);
+                this.restart_chat(chat, window, cx);
+            })
+            .into(),
+        ];
+        if chat.worktree.is_some() {
+            let new_chat = chat.clone();
+            let remove_chat = chat.clone();
+            let menu_id_new = chat.id.clone();
+            let menu_id_rm = chat.id.clone();
+            entries.push(controls::MenuEntry::Separator);
+            entries.push(
+                controls::menu_item(
+                    "New thread in this worktree",
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.set_chat_menu(&menu_id_new, ChatMenu::Header, false);
+                        this.new_thread_in_worktree(&new_chat);
+                        cx.notify();
+                    }),
+                )
+                .into(),
+            );
+            entries.push(
+                controls::menu_item(
+                    "Remove worktree…",
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.set_chat_menu(&menu_id_rm, ChatMenu::Header, false);
+                        let close = this.chat_pane(&remove_chat.id).map(|(pane_id, _)| {
+                            let view = this
+                                .workspace
+                                .as_ref()
+                                .and_then(|workspace| content::find_leaf(workspace, &pane_id))
+                                .is_some_and(|leaf| leaf.surface_id().is_some());
+                            if view {
+                                WorkspaceMutation::CloseView { pane_id }
+                            } else {
+                                WorkspaceMutation::RemovePane { pane_id }
+                            }
+                        });
+                        this.remove_worktree_flow(remove_chat.clone(), close, false, cx);
+                        cx.notify();
+                    }),
+                )
+                .into(),
+            );
+        }
+        controls::menu("chat-menu", trigger, open, entries)
+            .anchor(Anchor::TopRight)
+            .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
+                this.set_chat_menu(&id, ChatMenu::Header, *open);
+                cx.notify();
+            }))
+            .into_any_element()
     }
 
     /// The session picker over chat `chat`'s pane: a dimmed backdrop, a click on which

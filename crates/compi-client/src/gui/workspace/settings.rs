@@ -19,7 +19,7 @@ use super::catalog::{CatalogTarget, GridStep};
 use super::chat::SECONDARY_KEY;
 use super::project_settings::{PROJECTS_ROW, ProjectControl, ProjectFields};
 use super::*;
-use crate::config::{ChatEnter, ChatOpen, DevServer, NewTab, TabBarVisibility};
+use crate::config::{ChatEnter, ChatOpen, ChatWorktreeMode, DevServer, NewTab, TabBarVisibility};
 use crate::gui::controls::IconName;
 use compi_protocol::chat::{
     AgentInstall, AgentInstalls, AgentProgram, AgentSide, AgentUpdated, ChatApproval, ChatHarness,
@@ -137,6 +137,8 @@ pub(super) enum SettingsAction {
     ChatEnter,
     /// Opening a chat: in place or beside.
     ChatOpen,
+    /// New threads in Git repos: Local or Worktree.
+    ChatWorktree,
     /// Default agent, passing agents not installed where new chats open.
     ChatAgent,
     /// New tabs: Chat first or Terminal first.
@@ -778,6 +780,18 @@ static ROWS: &[Row] = &[
             "split pane beside in place shell view palette agent",
             |_| vec![SettingsAction::ChatOpen],
             |app, row, cx| app.render_chat_open_row(row, cx),
+        ),
+    ),
+    grouped(
+        "Worktrees",
+        row(
+            "chat-worktree",
+            SettingsSection::Chat,
+            "New threads in Git repos",
+            "Whether new threads default to the main checkout or a linked worktree under ~/.compi/worktrees.",
+            "worktree branch isolate parallel checkout local git thread",
+            |_| vec![SettingsAction::ChatWorktree],
+            |app, row, cx| app.render_chat_worktree_row(row, cx),
         ),
     ),
     // Agents: every agent and where it is installed, then how they ask, then each one's
@@ -2981,6 +2995,16 @@ impl CompiApp {
                 self.step_project_agent(key.key == "right", false, cx);
                 current
             }
+            (
+                "left" | "right",
+                Some(Stop::Control {
+                    action: SettingsAction::Project(ProjectControl::Worktree),
+                    ..
+                }),
+            ) => {
+                self.step_project_worktree(key.key == "right", false, cx);
+                current
+            }
             ("tab", _) => step(&order, current, !modifiers.shift),
             ("left" | "right", Some(Stop::Section(section))) => {
                 let index = SettingsSection::ALL
@@ -3099,6 +3123,7 @@ impl CompiApp {
             }
             SettingsAction::ChatEnter
             | SettingsAction::ChatOpen
+            | SettingsAction::ChatWorktree
             | SettingsAction::ChatAgent
             | SettingsAction::NewTab
             | SettingsAction::TabBarVisibility
@@ -3306,6 +3331,15 @@ impl CompiApp {
             SettingsAction::ChatOpen => {
                 let open = next(&ChatOpen::ALL, self.config.chat_open, forward, wrap);
                 self.set_chat_open(open, cx);
+            }
+            SettingsAction::ChatWorktree => {
+                let mode = next(
+                    &ChatWorktreeMode::ALL,
+                    self.config.chat_worktree,
+                    forward,
+                    wrap,
+                );
+                self.set_chat_worktree(mode, cx);
             }
             SettingsAction::ChatAgent => self.step_chat_agent(forward, wrap, cx),
             SettingsAction::NewTab => {
@@ -4455,6 +4489,36 @@ impl CompiApp {
         )
     }
 
+    /// Default checkout for new threads in Git repositories: Local or Worktree.
+    fn render_chat_worktree_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
+        let current = self.config.chat_worktree;
+        let detail = match current {
+            ChatWorktreeMode::Local => {
+                "New threads start in the main project folder; switch to Worktree on any draft."
+            }
+            ChatWorktreeMode::Worktree => {
+                "New threads in Git repos default to a linked worktree under ~/.compi/worktrees."
+            }
+        };
+        self.render_choice_row(
+            row,
+            SettingsAction::ChatWorktree,
+            ChatWorktreeMode::ALL.map(|mode| {
+                (
+                    mode.label(),
+                    match mode {
+                        ChatWorktreeMode::Local => "Work in the main checkout",
+                        ChatWorktreeMode::Worktree => "Create a linked worktree on first send",
+                    },
+                    mode == current,
+                )
+            }),
+            |app, index, cx| app.set_chat_worktree(ChatWorktreeMode::ALL[index], cx),
+            detail.to_owned(),
+            cx,
+        )
+    }
+
     fn render_tab_bar_visibility_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
         let current = self.config.tab_bar_visibility;
         let detail = match current {
@@ -5261,6 +5325,15 @@ impl CompiApp {
             return;
         }
         share_config_change(cx, move |config| config.chat_open = open);
+    }
+
+    /// Saves the default checkout mode for new threads and shares it with every window.
+    fn set_chat_worktree(&mut self, mode: ChatWorktreeMode, cx: &mut Context<Self>) {
+        if let Err(error) = self.config.save_chat_worktree(mode) {
+            self.global_error = Some(error);
+            return;
+        }
+        share_config_change(cx, move |config| config.chat_worktree = mode);
     }
 
     /// Saves the agent new threads start with and gives it to every window.

@@ -109,7 +109,10 @@ use std::fmt;
 // Version 44 lets a chat prefer the agent's Linux or Windows program
 // (`ChatContent::prefer`): one install for every folder; and names a thread for good
 // (`RenameThread`).
-pub const PROTOCOL_VERSION: u32 = 44;
+// Version 45 adds Git worktree creation and removal (`GitAction::CreateWorktree`,
+// `GitAction::RemoveWorktree`, `GitWriteResult::WorktreeCreated`,
+// `GitWriteResult::WorktreeDirty`) and worktree metadata on `ChatContent`.
+pub const PROTOCOL_VERSION: u32 = 45;
 pub const CONTROL_FRAME: u8 = 1;
 pub const SCREEN_FRAME: u8 = 2;
 /// A content file of `MAX_CONTENT_FILE_BYTES` stays within this even if JSON escapes every
@@ -1291,6 +1294,24 @@ pub enum GitAction {
     /// `git switch -c <name>`: a new branch at `HEAD`, checked out. The name must be a valid
     /// branch name (`git check-ref-format --branch`) not starting with `-`.
     CreateBranch { name: String },
+    /// `git worktree add -b <branch> <path> [base]`: creates a linked worktree under
+    /// `~/.compi/worktrees/<repo>/<name>` in the repository's environment on a new branch.
+    CreateWorktree {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+    },
+    /// `git worktree remove [--force] -- <path>` and deletes `branch` when given.
+    /// Without `force`, uncommitted changes or unmerged commits return
+    /// `GitWriteResult::WorktreeDirty` without modifying disk.
+    RemoveWorktree {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default)]
+        force: bool,
+    },
 }
 
 /// What a Git write did.
@@ -1309,6 +1330,17 @@ pub enum GitWriteResult {
     },
     /// The index text changed since the client read it; nothing was written.
     Stale,
+    /// A new linked worktree created by `CreateWorktree`.
+    WorktreeCreated {
+        repo: String,
+        path: String,
+        branch: String,
+    },
+    /// `RemoveWorktree` without `force` stopped because the worktree has uncommitted
+    /// changes or unmerged commits.
+    WorktreeDirty {
+        reason: String,
+    },
 }
 
 /// Whether `path` names a file relative to a repository top level: `/`-separated, not

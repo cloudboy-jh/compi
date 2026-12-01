@@ -425,6 +425,7 @@ mod smoke {
                     folder: path,
                     prefer: None,
                     session: None,
+                    worktree: None,
                 };
                 in_tab(&mut control, chat, &folder, &args)
             }

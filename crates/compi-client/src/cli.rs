@@ -2617,6 +2617,7 @@ mod tests {
             folder: "/work".into(),
             prefer: None,
             session: None,
+            worktree: None,
         });
         let row = content_row(&session, &tab, &PaneId::new("chat"), &chat);
         assert_eq!(row["type"], "chat");
