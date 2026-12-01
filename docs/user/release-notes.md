@@ -1,36 +1,25 @@
-# 0.9.5
+# 0.9.6
 
-- Pick a provider from a list with `/login` and `/logout`
-- A return arrow takes an "Open here" pick back to a new thread
-- Sidebar thread cards show the model each thread is on
-- The tab bar can show always, on hover, or not at all
+- A new thread can run in its own Git worktree, so two agents can edit one repository at once
+- Worktree threads show their branch in the sidebar and the chat header
+- Spinners turn again, and Settings → Appearance offers four styles
 - Updating restarts the local daemon and ends running shells and chats
 
-## Chat
+## Worktrees
 
-- `/login` and `/logout` open a list of the chat's providers, with their accounts, filtered as you type; Enter or a click signs in or out. The chat's own provider comes first. `/login <name>` still works directly.
-- Picking `/providers` or `/model` from the `/` list runs it at once.
-- When two providers list a model of the same name (Claude Opus 5 on your subscription and on OpenRouter), the model button and picker say which provider it is.
-- A new thread's model picker shows only its own agent; the chevron beside it lists the others.
+- A new thread in a Git repository shows **Local · Worktree** under its message box. **Worktree** creates a linked worktree in `~/.compi/worktrees/<repository>/<name>` on a new `compi/<name>` branch when you send the first message; **from …** picks the branch it starts from.
+- The thread stays under its project in the sidebar, with its branch on the card and in the chat's header. Files, Changes, splits and terminals opened from it work in the worktree, so its edits, diffs and commits stay apart from the main checkout and from other threads.
+- **New thread in this worktree** (the card's menu or the chat's ⋯ menu) starts another thread in the same worktree.
+- **Remove worktree…** removes the folder, its branch and the thread. If the worktree has uncommitted changes, or the branch has commits no other branch holds, Compi asks first. Deleting the thread from the palette does the same. Closing the tab keeps the worktree.
+- **Settings → Chat → New threads in Git repos** sets the default, Local or Worktree; **Settings → Projects** can set it per project. Local is the default.
 
-## New threads
+## Spinners
 
-- The message box of a new thread shows its blinking cursor again.
-- After picking Terminal, Files, Changes, Browser or Monitor under **Open here**, a return arrow (↵) brings a new thread back in the same folder with the same agent: at the top left of the pane, or on a terminal in its top right corner while the pointer is there. A terminal's shell keeps running underneath.
-
-## Sidebar and tabs
-
-- A thread's card shows the model it is on.
-- **Settings → General → Tab bar**: **Always**, **On hover** or **Sidebar only**.
-
-## Fixes
-
-- Scrolling beside a chat that is working no longer lags.
-- Cmd+V (Ctrl+V) after clicking in a chat pastes into its message box.
-- A tab change that crossed another change no longer fails with "outcome is unconfirmed"; it is retried.
+- Working spinners in chats, tool calls and busy buttons visibly turn again.
+- **Settings → Appearance → Spinner**: **Spokes** (the default), **Arc**, **Grid** or **Braille**.
 
 ## Updating
 
-- **Save your work first.** The update restarts the local daemon after you consent, ending its running shells and chats. It does not restart remote daemons. Daemon protocol stays 44.
-- **From 0.8.0 or 0.8.1 on Windows, use [Compi 0.9.5 Setup](https://github.com/cloudboy-jh/compi/releases/download/v0.9.5/Compi-0.9.5-Setup.exe).** Those versions' in-app updater can hang and roll back. From 0.3.0 or earlier, use Setup once to replace the old update helper.
+- **Save your work first.** The daemon protocol changes from 44 to 45, so the update restarts the local daemon after you consent, ending its running shells and chats. It does not restart remote daemons.
+- **From 0.8.0 or 0.8.1 on Windows, use [Compi 0.9.6 Setup](https://github.com/cloudboy-jh/compi/releases/download/v0.9.6/Compi-0.9.6-Setup.exe).** Those versions' in-app updater can hang and roll back. From 0.3.0 or earlier, use Setup once to replace the old update helper.
 - Windows packages are not publisher-signed. The macOS app may be ad-hoc signed and not notarized. Signed update metadata does not replace operating-system publisher signing.

@@ -17,6 +17,7 @@ Latest public release: [0.9.4](https://github.com/cloudboy-jh/compi/releases/tag
 - Not seen natively: the macOS app, providers and project dragging on macOS.
 - Not seen natively: the macOS app, sidebar dragging on macOS.
 - 0.9.5, not seen yet: the `/login` and `/logout` provider lists in a live chat; the return arrow on Windows; returning from Changes and Browser picks (Files, Terminal and Monitor were checked through a hook on macOS).
+- 0.9.6, not seen yet: two agents working at once in worktree threads of one repository; Remove worktree with the chat open on Windows; worktrees of a WSL-native repository; a spinner during a live chat turn.
 
 ## 0.7.4: not seen yet
 
