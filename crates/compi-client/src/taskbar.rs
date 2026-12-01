@@ -256,8 +256,16 @@ fn known_folder(id: &GUID) -> Option<PathBuf> {
 }
 
 fn repair_link(root: &Path, path: &Path) -> windows::core::Result<()> {
-    let (link, found) = open_link(path)?;
-    let Some(repair) = plan_repair(root, &found) else {
+    let (link, mut found) = open_link(path)?;
+    // A shortcut can hold a short (8.3) name of the same folder (`RUNNER~1`).
+    for path in [
+        &mut found.target,
+        &mut found.working_directory,
+        &mut found.icon,
+    ] {
+        *path = long_path(path);
+    }
+    let Some(repair) = plan_repair(&long_path(root), &found) else {
         return Ok(());
     };
     // SAFETY: COM is initialized on this thread; every string outlives its call.
@@ -433,6 +441,12 @@ fn plain(path: &Path) -> PathBuf {
         }
     }
     plain
+}
+
+/// `path` with short (8.3) names expanded when it exists, so a folder written either way
+/// compares equal.
+fn long_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).map_or_else(|_| path.to_owned(), |long| plain(&long))
 }
 
 /// `path` as Windows compares it: plain, case-insensitive, no trailing separator.
@@ -641,6 +655,8 @@ mod tests {
             }
             (read, written.unwrap() == unchanged.unwrap())
         };
+        // The temporary folder may be a short (8.3) name, as on CI (`RUNNER~1`).
+        let root = long_path(&root);
         let _ = std::fs::remove_dir_all(&folder);
         let read = read.unwrap();
         assert!(same_path(&read.target, &root.join(LAUNCHER)), "{read:?}");
