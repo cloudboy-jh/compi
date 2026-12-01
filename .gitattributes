@@ -1,2 +1,3 @@
 assets/compi-shell.sh text eol=lf
 tools/test-compi-shell.py text eol=lf
+crates/compi-daemon/src/chat/pi/probe.jsonl text eol=lf
