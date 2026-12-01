@@ -401,8 +401,12 @@ fn to_site_path(
     ))
 }
 
+/// Whether `a` and `b` name the same folder. Host paths are compared resolved, since
+/// git lists worktrees by their real path (`/private/var` for macOS's `/var`, long
+/// names for Windows' 8.3 ones) while requests may name them another way.
 fn same_path(environment: &ContentEnvironment, a: &str, b: &str) -> bool {
     let norm = |path: &str| {
+        let path = real_path(environment, path);
         let trimmed = path.trim_end_matches(['/', '\\']);
         if cfg!(windows) && *environment == ContentEnvironment::Host {
             trimmed.replace('\\', "/").to_ascii_lowercase()
@@ -411,6 +415,20 @@ fn same_path(environment: &ContentEnvironment, a: &str, b: &str) -> bool {
         }
     };
     norm(a) == norm(b)
+}
+
+/// `path` with links and short names resolved, when it is a host folder that exists.
+fn real_path(environment: &ContentEnvironment, path: &str) -> String {
+    if *environment == ContentEnvironment::Host
+        && let Ok(real) = std::fs::canonicalize(path)
+    {
+        let real = real.to_string_lossy().into_owned();
+        return match real.strip_prefix(r"\\?\") {
+            Some(plain) if !plain.starts_with("UNC\\") => plain.to_owned(),
+            _ => real,
+        };
+    }
+    path.to_owned()
 }
 
 fn file_name(path: &str) -> &str {
@@ -469,6 +487,9 @@ mod tests {
     struct TempRepo {
         dir: PathBuf,
         worktrees: Vec<PathBuf>,
+        /// A link to `dir` the test names the repository by, as macOS's `/var` is
+        /// one: git lists worktrees by their real path.
+        link: Option<PathBuf>,
     }
 
     impl TempRepo {
@@ -491,9 +512,18 @@ mod tests {
                 let _ = fs::remove_dir_all(&dir);
                 return None;
             }
+            #[cfg(unix)]
+            let link = {
+                let link = dir.with_extension("link");
+                let _ = fs::remove_file(&link);
+                std::os::unix::fs::symlink(&dir, &link).ok().map(|()| link)
+            };
+            #[cfg(not(unix))]
+            let link = None;
             let repo = Self {
                 dir,
                 worktrees: Vec::new(),
+                link,
             };
             repo.git(&["config", "user.name", "Test"]);
             repo.git(&["config", "user.email", "test@example.com"]);
@@ -504,7 +534,11 @@ mod tests {
         }
 
         fn root(&self) -> String {
-            self.dir.to_string_lossy().into_owned()
+            self.link
+                .as_ref()
+                .unwrap_or(&self.dir)
+                .to_string_lossy()
+                .into_owned()
         }
 
         fn write(&self, rel: &str, text: &str) {
@@ -541,6 +575,9 @@ mod tests {
                 }
             }
             let _ = fs::remove_dir_all(&self.dir);
+            if let Some(link) = &self.link {
+                let _ = fs::remove_file(link);
+            }
         }
     }
 
