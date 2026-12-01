@@ -1712,26 +1712,31 @@ impl Chat {
             .name("compi-chat-providers".into())
             .spawn(move || {
                 let harness = chat.content.harness;
-                let args: Vec<Arg> = login::status_args(harness)
-                    .iter()
-                    .map(|arg| Arg::word(*arg))
-                    .collect();
-                let Ok((mut command, _)) =
-                    launch::command(&chat.content, &[], &args, &launch::programs(&chat.content))
-                else {
+                let prepared = launch::programs(&chat.content);
+                let status = |args: &[&str]| {
+                    let args: Vec<_> = args.iter().map(|arg| Arg::word(*arg)).collect();
+                    let (mut command, _) =
+                        launch::command(&chat.content, &[], &args, &prepared).ok()?;
+                    let output = command.stdin(Stdio::null()).output().ok()?;
+                    // Codex writes its status to stderr. OMP writes JSON to stdout
+                    // and may also print unrelated extension warnings to stderr.
+                    let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
+                    if harness == ChatHarness::Codex {
+                        said.push('\n');
+                        said.push_str(&String::from_utf8_lossy(&output.stderr));
+                    }
+                    Some(said)
+                };
+                let Some(said) = status(login::status_args(harness)) else {
                     return;
                 };
-                let Ok(output) = command.stdin(Stdio::null()).output() else {
-                    return;
-                };
-                // Codex says it on standard error.
-                let said = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
                 let model_providers = chat.lock().model_providers();
-                if let Some(providers) = login::providers(harness, &said, &model_providers) {
+                if let Some(mut providers) = login::providers(harness, &said, &model_providers) {
+                    if harness == ChatHarness::Omp {
+                        login::check_unreported_accounts(&mut providers, |id| {
+                            status(&["usage", "--json", "--provider", id])
+                        });
+                    }
                     chat.show_providers(providers);
                 }
             });

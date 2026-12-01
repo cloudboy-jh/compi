@@ -275,6 +275,35 @@ fn json(said: &str) -> Option<Value> {
     serde_json::from_str(&said[said.find('{')?..]).ok()
 }
 
+/// OMP omits providers without usage endpoints from its general report. Naming
+/// one explicitly returns its stored accounts, without exposing any keys.
+pub(super) fn check_unreported_accounts(
+    providers: &mut [ChatProvider],
+    mut status: impl FnMut(&str) -> Option<String>,
+) {
+    for provider in providers {
+        if provider
+            .accounts
+            .iter()
+            .any(|account| account.expired.is_none())
+        {
+            continue;
+        }
+        if let Some(usage) = status(&provider.id).and_then(|said| json(&said))
+            && let Some(scoped) = omp_providers(&usage, &[])
+                .into_iter()
+                .find(|scoped| scoped.id == provider.id)
+        {
+            provider.accounts.extend(
+                scoped
+                    .accounts
+                    .into_iter()
+                    .filter(|account| account.expired.is_none()),
+            );
+        }
+    }
+}
+
 /// OMP's providers: the accounts `omp usage --json` reports and the ones it disabled
 /// (`disabledCredentials`), then the providers of its models no account is for.
 fn omp_providers(usage: &Value, model_providers: &[String]) -> Vec<ChatProvider> {
@@ -312,6 +341,26 @@ fn omp_providers(usage: &Value, model_providers: &[String]) -> Vec<ChatProvider>
                 label: metadata["email"].as_str().map(str::to_owned),
                 plan,
                 expired: None,
+            }),
+        );
+    }
+    for account in usage["accountsWithoutUsage"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let Some(id) = account["provider"].as_str() else {
+            continue;
+        };
+        add(
+            id,
+            Some(ChatAccount {
+                label: account["email"]
+                    .as_str()
+                    .or_else(|| account["accountId"].as_str())
+                    .map(str::to_owned),
+                plan: (account["type"] == "api_key").then(|| "API key".to_owned()),
+                ..ChatAccount::default()
             }),
         );
     }
@@ -615,6 +664,49 @@ mod tests {
             providers
                 .iter()
                 .all(|provider| provider.adds_accounts && !provider.sign_out)
+        );
+    }
+
+    #[test]
+    fn omp_finds_stored_keys_without_usage_and_preserves_known_accounts() {
+        let mut listed = omp_providers(
+            &serde_json::json!({
+                "reports": [{"provider": "anthropic", "metadata": {"email": "work"}}],
+                "disabledCredentials": [{"provider": "openrouter", "cause": "revoked"}],
+                "accountsWithoutUsage": [{"provider": "moonshot", "type": "api_key"}]
+            }),
+            &["openrouter".into(), "missing".into()],
+        );
+        check_unreported_accounts(&mut listed, |id| match id {
+            "openrouter" => Some(
+                serde_json::json!({
+                    "accountsWithoutUsage": [
+                        {"provider": "openrouter", "type": "api_key"},
+                        {"provider": "openrouter", "type": "oauth", "email": "personal"}
+                    ],
+                    "disabledCredentials": [{"provider": "openrouter", "cause": "revoked"}]
+                })
+                .to_string(),
+            ),
+            "missing" => Some(r#"{"accountsWithoutUsage":[]}"#.into()),
+            _ => panic!("already has an active account: {id}"),
+        });
+        let accounts = &listed
+            .iter()
+            .find(|p| p.id == "openrouter")
+            .unwrap()
+            .accounts;
+        assert_eq!(accounts.len(), 3);
+        assert_eq!(accounts[0].expired.as_deref(), Some("revoked"));
+        assert_eq!(accounts[1].plan.as_deref(), Some("API key"));
+        assert_eq!(accounts[2].label.as_deref(), Some("personal"));
+        assert!(
+            listed
+                .iter()
+                .find(|p| p.id == "missing")
+                .unwrap()
+                .accounts
+                .is_empty()
         );
     }
 
