@@ -1,0 +1,227 @@
+<!doctype html>
+<!-- PR view mock-up. Open with #dispatch or #running. Rendered to docs/dev/pr-view-mock-*.png
+     by docs/dev/mocks/render.sh. Icons are copied from crates/compi-client/assets; colours are the Dark Glass theme. -->
+<html><head><meta charset="utf-8"><title>PR view mock</title><style>
+:root{
+  --bg:#151719; --surface:#1d2023; --raised:#24282b; --hover:#2b2f33; --border:#42474c; --line:rgba(255,255,255,.075);
+  --text:#ecefee; --muted:#a5aeaf; --dim:#788287; --accent:#dffb35;
+  --red:#f17c85; --green:#a5ce82; --yellow:#e8c985; --blue:#80b9ee; --magenta:#c89de8; --cyan:#7dcbd0;
+  --ui:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif; --mono:"Cascadia Mono","JetBrains Mono",Consolas,monospace;
+}
+*{box-sizing:border-box;margin:0}
+html,body{background:transparent}
+body{font:13px/1.45 var(--ui);color:var(--text);width:1100px;-webkit-font-smoothing:antialiased}
+main{display:none} main.on{display:block}
+.pane{background:var(--bg);border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.i{width:14px;height:14px;flex:none;color:var(--muted)} .i.s{width:12px;height:12px}
+.mark{width:15px;height:15px;flex:none} .m-claude{color:#D97757} .m-codex{color:#10A37F}
+.mono{font-family:var(--mono);font-size:12px}
+.muted{color:var(--muted)} .dim{color:var(--dim)} .add{color:var(--green)} .del{color:var(--red)} .warn{color:var(--yellow)} .bad{color:var(--red)}
+.row{display:flex;align-items:center;gap:8px}
+.grow{flex:1;min-width:0}
+.sep{color:var(--dim);margin:0 2px}
+
+.top{height:46px;padding:0 14px 0 16px;border-bottom:1px solid var(--line)}
+.top h1{font-size:15px;font-weight:600}
+.btn{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border:1px solid var(--border);border-radius:4px;color:var(--text);font-size:12.5px;background:transparent;white-space:nowrap}
+.btn .i{width:13px;height:13px}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#151719;font-weight:600}
+.btn.primary .i{color:#151719}
+.btn.quiet{border-color:transparent;color:var(--muted)}
+.summary{padding:12px 16px 10px;color:var(--muted);font-size:12.5px}
+.list{padding:0 12px 4px;display:flex;flex-direction:column;gap:8px}
+
+.card{background:var(--surface);border:1px solid var(--line);border-radius:8px}
+.card .head{padding:10px 12px 10px 10px}
+.pic{width:18px;height:18px;border-radius:4px;flex:none}
+.tile{width:18px;height:18px;border-radius:4px;display:grid;place-items:center;font-weight:600;font-size:11px;flex:none}
+.name{font-weight:600;font-size:14px}
+.num{color:var(--muted)}
+.title{font-size:13.5px}
+.sub{padding-left:48px;margin-top:3px;color:var(--muted);font-size:12px;gap:6px}
+.marks{display:flex;gap:5px;align-items:center}
+.chip{display:inline-flex;align-items:center;gap:4px;height:19px;padding:0 7px;border-radius:4px;font-size:11.5px;font-weight:500;white-space:nowrap}
+.chip .i{width:11px;height:11px;color:currentColor}
+.c-work{color:var(--yellow);background:rgba(232,201,133,.12)}
+.c-bad{color:var(--red);background:rgba(241,124,133,.13)}
+.c-ok{color:var(--green);background:rgba(165,206,130,.12)}
+.c-plan{color:var(--blue);background:rgba(128,185,238,.13)}
+.c-land{color:var(--magenta);background:rgba(200,157,232,.13)}
+.area{font-family:var(--mono);font-size:11px;color:var(--muted);background:rgba(255,255,255,.06);height:18px;padding:0 6px;border-radius:4px;display:inline-flex;align-items:center}
+.you{font-size:11px;color:var(--accent);border:1px solid rgba(223,251,53,.35);height:18px;padding:0 6px;border-radius:4px;display:inline-flex;align-items:center}
+
+.headbox{margin:0 10px 10px;background:var(--raised);border:1px solid var(--line);border-radius:6px}
+.hb-top{padding:9px 12px 0}
+.hb-top b{font-weight:600}
+.plan{padding:6px 12px 10px 35px;color:var(--muted);font-size:12.5px}
+.bar{display:flex;gap:3px;height:6px;margin:9px 12px 0 35px}
+.bar span{flex:1;border-radius:2px}
+.legend{padding:7px 12px 10px 35px;font-size:12px;color:var(--muted);gap:14px}
+.dot{width:7px;height:7px;border-radius:2px;display:inline-block;margin-right:5px;vertical-align:1px}
+
+.kids{position:relative;padding:0 0 4px 0;border-top:1px solid var(--line)}
+.kid::after{content:"";position:absolute;left:23px;top:0;bottom:0;border-left:1px solid rgba(255,255,255,.12)}
+.kid:last-child::after{bottom:auto;height:17px}
+.kid{position:relative;display:grid;grid-template-columns:16px 16px 1fr auto 52px;column-gap:9px;align-items:center;padding:8px 14px 8px 40px;border-bottom:1px solid var(--line)}
+.kid:last-child{border-bottom:none}
+.kid::before{content:"";position:absolute;left:23px;top:17px;width:11px;border-top:1px solid rgba(255,255,255,.12)}
+.kid .t{display:flex;align-items:center;gap:8px;min-width:0}
+.kid .t .title{white-space:nowrap}
+.kid .r{grid-column:3 / 6;color:var(--muted);font-size:12px;margin-top:2px;display:flex;gap:10px;align-items:center}
+.kid .age{color:var(--dim);font-size:12px;text-align:right}
+.kid .diff{font-size:12px;white-space:nowrap}
+.ok{color:var(--green)} .i.ok{color:var(--green)} .i.bad{color:var(--red)} .i.spin{color:var(--yellow)}
+.kid.blocked{background:rgba(241,124,133,.045)}
+.esc{grid-column:3 / 6;margin-top:8px;border-left:2px solid var(--red);background:rgba(241,124,133,.08);border-radius:0 4px 4px 0;padding:8px 10px;display:flex;align-items:center;gap:10px}
+.esc p{flex:1;color:var(--text);font-size:12.5px}
+
+.prop{display:grid;grid-template-columns:14px 18px 1fr auto;column-gap:9px;align-items:center;padding:7px 14px 7px 16px;border-bottom:1px solid var(--line)}
+.prop .n{color:var(--dim);font-size:12px;text-align:right;font-variant-numeric:tabular-nums}
+.prop .t{display:flex;align-items:center;gap:8px;min-width:0}
+.prop .r{grid-column:3 / 5;color:var(--muted);font-size:12px;margin-top:2px;display:flex;gap:8px;align-items:center}
+.picker{display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 7px 0 6px;border:1px solid var(--line);border-radius:4px;font-size:12px;color:var(--text)}
+.picker .i{width:12px;height:12px}
+.input{margin:8px 14px 0 16px;height:32px;border:1px dashed rgba(255,255,255,.16);border-radius:4px;display:flex;align-items:center;gap:8px;padding:0 10px;color:var(--dim);font-size:12.5px}
+.foot{padding:10px 14px 12px 16px;gap:8px}
+.foot .note{color:var(--muted);font-size:12px}
+.more{padding:10px 16px 14px;color:var(--dim);font-size:12.5px}
+.spin{color:var(--yellow)}
+</style></head>
+<body>
+<svg width="0" height="0" style="position:absolute">
+<symbol id="i-git-pull-request" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <circle cx="18" cy="18" r="3" /> <circle cx="6" cy="6" r="3" /> <path d="M13 6h3a2 2 0 0 1 2 2v7" /> <line x1="6" x2="6" y1="9" y2="21" /> </symbol>
+<symbol id="i-chevron-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="m6 9 6 6 6-6" /> </symbol>
+<symbol id="i-chevron-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="m9 18 6-6-6-6" /> </symbol>
+<symbol id="i-external-link" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M15 3h6v6" /> <path d="M10 14 21 3" /> <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /> </symbol>
+<symbol id="i-git-branch" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M15 6a9 9 0 0 0-9 9V3" /> <circle cx="18" cy="6" r="3" /> <circle cx="6" cy="18" r="3" /> </symbol>
+<symbol id="i-git-merge" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <circle cx="18" cy="18" r="3" /> <circle cx="6" cy="6" r="3" /> <path d="M6 21V9a9 9 0 0 0 9 9" /> </symbol>
+<symbol id="i-loader-circle" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M21 12a9 9 0 1 1-6.219-8.56" /> </symbol>
+<symbol id="i-circle-alert" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <circle cx="12" cy="12" r="10" /> <line x1="12" x2="12" y1="8" y2="12" /> <line x1="12" x2="12.01" y1="16" y2="16" /> </symbol>
+<symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M20 6 9 17l-5-5" /> </symbol>
+<symbol id="i-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M18 6 6 18" /> <path d="m6 6 12 12" /> </symbol>
+<symbol id="i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M5 12h14" /> <path d="M12 5v14" /> </symbol>
+<symbol id="i-grip-vertical" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <circle cx="9" cy="12" r="1" /> <circle cx="9" cy="5" r="1" /> <circle cx="9" cy="19" r="1" /> <circle cx="15" cy="12" r="1" /> <circle cx="15" cy="5" r="1" /> <circle cx="15" cy="19" r="1" /> </symbol>
+<symbol id="i-circle-dashed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M10.1 2.182a10 10 0 0 1 3.8 0" /> <path d="M13.9 21.818a10 10 0 0 1-3.8 0" /> <path d="M17.609 3.721a10 10 0 0 1 2.69 2.7" /> <path d="M2.182 13.9a10 10 0 0 1 0-3.8" /> <path d="M20.279 17.609a10 10 0 0 1-2.7 2.69" /> <path d="M21.818 10.1a10 10 0 0 1 0 3.8" /> <path d="M3.721 6.391a10 10 0 0 1 2.7-2.69" /> <path d="M6.391 20.279a10 10 0 0 1-2.69-2.7" /> </symbol>
+<symbol id="i-arrow-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="m12 19-7-7 7-7" /> <path d="M19 12H5" /> </symbol>
+<symbol id="i-message-square" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z" /> </symbol>
+<symbol id="i-file-diff" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" /> <path d="M9 10h6" /> <path d="M12 13V7" /> <path d="M9 17h6" /> </symbol>
+<symbol id="i-circle-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <circle cx="12" cy="12" r="10" /> <path d="m16 9-5.5 5.5L8 12" /> </symbol>
+<symbol id="i-omp" viewBox="0 0 180 172"> <defs> <linearGradient id="omp" x1="0" y1="0" x2="1" y2="1"> <stop offset="0" stop-color="#f45bd1"/> <stop offset="0.55" stop-color="#a35ef2"/> <stop offset="1" stop-color="#6fb0ea"/> </linearGradient> </defs> <path fill="url(#omp)" d="M0 0H180V36H138V172H100V36H62V128H26V36H0Z"/> </symbol>
+<symbol id="i-pi" viewBox="165 165 470 470"> <path fill="#F09082" d="M165.29 165.29H517.36V400H400V282.65H165.29Z"/> <path fill="#4D9ABF" d="M165.29 282.65H282.65V400H400V517.36H282.65V634.72H165.29Z"/> <path fill="#F1BE58" d="M517.36 400H634.72V634.72H517.36Z"/> </symbol>
+<symbol id="i-claude" fill="currentColor" fill-rule="evenodd" viewBox="0 0 24 24"><path d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"></path></symbol>
+<symbol id="i-openai" fill="currentColor" fill-rule="evenodd" viewBox="0 0 24 24"><path d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"></path></symbol>
+</svg>
+
+<main id="dispatch"><div class="pane">
+<div class="top row"><svg class="i "><use href="#i-git-pull-request"/></svg><h1>PR</h1><span class="grow"></span>
+  <span class="btn">All projects <svg class="i s"><use href="#i-chevron-down"/></svg></span><span class="btn">Open <svg class="i s"><use href="#i-chevron-down"/></svg></span></div>
+<div class="summary">3 pull requests <span class="sep">·</span> 2 in flight <span class="sep">·</span> <span class="warn">1 waiting for you</span></div>
+<div class="list">
+<div class="card">
+
+<div class="head">
+  <div class="row"><svg class="i s"><use href="#i-chevron-down"/></svg><img class="pic" src="../../../assets/Compi-desktopappicon-v4.png"><span class="name">compi</span><span class="num">#482</span>
+    <span class="title">Review view: task cards</span><span class="chip c-work"><svg class="i "><use href="#i-circle-dashed"/></svg>Waiting for you</span><span class="grow"></span>
+    <span class="marks"><svg class="mark "><use href="#i-omp"/></svg></span><span class="btn">Open <svg class="i "><use href="#i-external-link"/></svg></span></div>
+  <div class="row sub"><svg class="i s"><use href="#i-git-branch"/></svg><span class="mono">main ← feat/review-view</span><span class="sep">·</span>opened by cloudboy-jh 6m ago<span class="sep">·</span>no worktrees yet</div>
+</div>
+<div class="headbox">
+  <div class="hb-top row"><svg class="mark "><use href="#i-omp"/></svg><b>Head</b><span class="mono muted">compi/482-head</span><span class="chip c-plan">Proposed</span><span class="grow"></span>
+    <span class="muted" style="font-size:12px">read the PR, <span class="mono">REVIEW_PANE.md</span> and 14 files · 3m</span></div>
+  <div class="plan">“Three worktrees off the head, plus the one you added. 1 and 2 both touch the daemon, so they land first; 3 and 4 build on 1’s credit data. I merge each into <span class="mono">compi/482-head</span>, run the checks, then push and merge #482.”</div>
+</div>
+
+  <div class="prop"><span class="n">1</span><svg class="i "><use href="#i-grip-vertical"/></svg>
+    <div class="t"><span class="title">Credit commits made in terminals</span><span class="area">crates/compi-daemon</span></div>
+    <span class="picker"><svg class="mark m-claude"><use href="#i-claude"/></svg>Claude <svg class="i "><use href="#i-chevron-down"/></svg></span>
+    <div class="r">Watch each repo's history; credit the terminal that had an agent running. </div></div>
+  <div class="prop"><span class="n">2</span><svg class="i "><use href="#i-grip-vertical"/></svg>
+    <div class="t"><span class="title">Keep the reviewed point per machine</span><span class="area">crates/compi-daemon</span><span class="area">compi-protocol</span></div>
+    <span class="picker"><svg class="mark m-claude"><use href="#i-claude"/></svg>Claude <svg class="i "><use href="#i-chevron-down"/></svg></span>
+    <div class="r">Store “reviewed up to” in daemon state; survives restarts. </div></div>
+  <div class="prop"><span class="n">3</span><svg class="i "><use href="#i-grip-vertical"/></svg>
+    <div class="t"><span class="title">Task cards in the Review pane</span><span class="area">crates/compi-client/gui</span></div>
+    <span class="picker"><svg class="mark m-codex"><use href="#i-openai"/></svg>Codex <svg class="i "><use href="#i-chevron-down"/></svg></span>
+    <div class="r">Goal · Result · Checks cards, commits folded under. <span class="dim">· after 1</span></div></div>
+  <div class="prop"><span class="n">4</span><svg class="i "><use href="#i-grip-vertical"/></svg>
+    <div class="t"><span class="title"><span class="mono" style="font-size:12.5px">compi review --json</span></span><span class="you">added by you</span><span class="area">crates/compi-client/cli</span></div>
+    <span class="picker"><svg class="mark "><use href="#i-pi"/></svg>Pi <svg class="i "><use href="#i-chevron-down"/></svg></span>
+    <div class="r">Same list as the pane, with credit, for agents. <span class="dim">· after 1</span></div></div>
+  <div class="input"><svg class="i "><use href="#i-plus"/></svg>Hand the head an item…<span class="grow"></span><span class="dim" style="font-size:11.5px">Enter adds · it goes into the plan</span></div>
+  <div class="foot row"><span class="note">Lands in order 1 → 2 → 3 → 4 <span class="sep">·</span> retries a failing check 3× before asking you</span><span class="grow"></span>
+    <span class="btn">Ask head to revise</span><span class="btn primary"><svg class="i "><use href="#i-check"/></svg>Start 4 worktrees</span></div>
+</div>
+
+<div class="card"><div class="head"><div class="row"><svg class="i s"><use href="#i-chevron-right"/></svg><span class="tile" style="color:#e8c985;background:#e8c9852e">p</span><span class="name">portfolio</span><span class="num">#117</span>
+  <span class="title">Bump to 0.9.7</span><span class="mono dim"><svg class="i s"><use href="#i-git-branch"/></svg> chore/bump-0.9.7</span><span class="grow"></span>
+  <span class="chip c-work"><svg class="i "><use href="#i-loader-circle"/></svg>Working</span><span class="muted" style="font-size:12px">0/1 merged</span><span class="marks"><svg class="mark m-codex"><use href="#i-openai"/></svg></span><span class="btn">Open <svg class="i "><use href="#i-external-link"/></svg></span></div></div></div>
+
+<div class="card"><div class="head"><div class="row"><svg class="i s"><use href="#i-chevron-right"/></svg><span class="tile" style="color:#80b9ee;background:#80b9ee2e">m</span><span class="name">mimir</span><span class="num">#63</span>
+  <span class="title">Memory sync</span><span class="mono dim"><svg class="i s"><use href="#i-git-branch"/></svg> feat/memory-sync</span><span class="grow"></span>
+  <span class="chip c-land"><svg class="i "><use href="#i-git-merge"/></svg>Landing</span><span class="muted" style="font-size:12px">3/3 merged · checks running</span><span class="marks"><svg class="mark "><use href="#i-omp"/></svg><svg class="mark "><use href="#i-pi"/></svg><svg class="mark m-claude"><use href="#i-claude"/></svg></span><span class="btn">Open <svg class="i "><use href="#i-external-link"/></svg></span></div></div></div>
+</div>
+<div class="more">2 pull requests landed today</div>
+</div></main>
+
+<main id="running"><div class="pane">
+<div class="top row"><svg class="i "><use href="#i-git-pull-request"/></svg><h1>PR</h1><span class="grow"></span>
+  <span class="btn">All projects <svg class="i s"><use href="#i-chevron-down"/></svg></span><span class="btn">Open <svg class="i s"><use href="#i-chevron-down"/></svg></span></div>
+<div class="summary">3 pull requests <span class="sep">·</span> 3 in flight <span class="sep">·</span> <span class="warn">1 needs you</span></div>
+<div class="list">
+<div class="card">
+
+<div class="head">
+  <div class="row"><svg class="i s"><use href="#i-chevron-down"/></svg><img class="pic" src="../../../assets/Compi-desktopappicon-v4.png"><span class="name">compi</span><span class="num">#482</span>
+    <span class="title">Review view: task cards</span><span class="chip c-work"><svg class="i "><use href="#i-loader-circle"/></svg>In flight</span><span class="grow"></span>
+    <span class="marks"><svg class="mark "><use href="#i-omp"/></svg><svg class="mark m-claude"><use href="#i-claude"/></svg><svg class="mark m-codex"><use href="#i-openai"/></svg><svg class="mark "><use href="#i-pi"/></svg></span><span class="btn">Open <svg class="i "><use href="#i-external-link"/></svg></span></div>
+  <div class="row sub"><svg class="i s"><use href="#i-git-branch"/></svg><span class="mono">main ← feat/review-view</span><span class="sep">·</span>4 worktrees<span class="sep">·</span><span class="add">+312</span> <span class="del">−58</span><span class="sep">·</span>GitHub checks <span class="ok">3 passed</span> · <span class="bad">1 failed</span></div>
+</div>
+<div class="headbox">
+  <div class="hb-top row"><svg class="mark "><use href="#i-omp"/></svg><b>Head</b><span class="mono muted">compi/482-head</span><span class="chip c-work"><svg class="i "><use href="#i-loader-circle"/></svg>Working</span><span class="grow"></span>
+    <span class="muted" style="font-size:12px"><svg class="i s"><use href="#i-git-pull-request"/></svg> pushed 12m ago · commented on #482</span></div>
+  <div class="bar"><span style="background:var(--green)"></span><span style="background:var(--green)"></span><span style="background:var(--yellow)"></span><span style="background:var(--red)"></span></div>
+  <div class="legend row"><span><i class="dot" style="background:var(--green)"></i>2 merged into head</span><span><i class="dot" style="background:var(--yellow)"></i>1 working</span><span><i class="dot" style="background:var(--red)"></i>1 needs you</span><span class="grow"></span><span>Next: rebase <span class="mono">compi/e4f5a6</span> on head, then merge it</span></div>
+</div>
+<div class="kids">
+  <div class="kid merged"><svg class="i ok"><use href="#i-git-merge"/></svg><svg class="mark m-claude"><use href="#i-claude"/></svg>
+    <div class="t"><span class="title">Credit commits made in terminals</span><span class="chip c-ok">Merged</span><span class="mono dim">compi/a1b2c3</span></div>
+    <span class="diff"><span class="add">+84</span> <span class="del">−12</span></span><span class="age">40m</span>
+    <div class="r"><span>Credits the terminal whose agent was running; trailer as fallback</span><span class="sep">·</span><span class="mono ok row" style="gap:4px"><svg class="i s ok"><use href="#i-check"/></svg>cargo test -p compi-daemon</span></div>
+  </div>
+  <div class="kid merged"><svg class="i ok"><use href="#i-git-merge"/></svg><svg class="mark "><use href="#i-pi"/></svg>
+    <div class="t"><span class="title"><span class="mono" style="font-size:12.5px">compi review --json</span></span><span class="chip c-ok">Merged</span><span class="mono dim">compi/77aa10</span></div>
+    <span class="diff"><span class="add">+31</span> <span class="del">−4</span></span><span class="age">22m</span>
+    <div class="r"><span>Same list as the pane, with credit</span><span class="sep">·</span><span class="mono ok row" style="gap:4px"><svg class="i s ok"><use href="#i-check"/></svg>cargo test -p compi-client</span></div>
+  </div>
+  <div class="kid working"><svg class="i spin"><use href="#i-loader-circle"/></svg><svg class="mark m-codex"><use href="#i-openai"/></svg>
+    <div class="t"><span class="title">Task cards in the Review pane</span><span class="chip c-work">Working</span><span class="mono dim">compi/e4f5a6</span></div>
+    <span class="diff"><span class="add">+163</span> <span class="del">−30</span></span><span class="age">1h</span>
+    <div class="r"><span>Cards render; rebasing on the head</span><span class="sep">·</span><span class="mono ok row" style="gap:4px"><svg class="i s ok"><use href="#i-check"/></svg>cargo clippy</span></div>
+  </div>
+  <div class="kid blocked"><svg class="i bad"><use href="#i-circle-alert"/></svg><svg class="mark m-claude"><use href="#i-claude"/></svg>
+    <div class="t"><span class="title">Keep the reviewed point per machine</span><span class="chip c-bad">Needs you</span><span class="mono dim">compi/9c0d1e</span></div>
+    <span class="diff"><span class="add">+34</span> <span class="del">−12</span></span><span class="age">1h</span>
+    <div class="r"><span>Same check failed 3×</span><span class="sep">·</span><span class="mono bad row" style="gap:4px"><svg class="i s bad"><use href="#i-x"/></svg>reviewed_point_survives_restart</span></div>
+    <div class="esc"><svg class="i bad"><use href="#i-circle-alert"/></svg><p>Head tried 3 times. The test still fails after each rebase onto the head branch: the reviewed point is written before the state file’s directory exists.</p>
+      <span class="btn"><svg class="i "><use href="#i-message-square"/></svg>Open thread</span><span class="btn"><svg class="i "><use href="#i-file-diff"/></svg>Diff</span><span class="btn quiet">Drop from PR</span></div>
+  </div>
+</div>
+</div>
+
+<div class="card"><div class="head"><div class="row"><svg class="i s"><use href="#i-chevron-right"/></svg><span class="tile" style="color:#e8c985;background:#e8c9852e">p</span><span class="name">portfolio</span><span class="num">#117</span>
+  <span class="title">Bump to 0.9.7</span><span class="mono dim"><svg class="i s"><use href="#i-git-branch"/></svg> chore/bump-0.9.7</span><span class="grow"></span>
+  <span class="chip c-work"><svg class="i "><use href="#i-loader-circle"/></svg>Working</span><span class="muted" style="font-size:12px">0/1 merged</span><span class="marks"><svg class="mark m-codex"><use href="#i-openai"/></svg></span><span class="btn">Open <svg class="i "><use href="#i-external-link"/></svg></span></div></div></div>
+
+<div class="card"><div class="head"><div class="row"><svg class="i s"><use href="#i-chevron-right"/></svg><span class="tile" style="color:#80b9ee;background:#80b9ee2e">m</span><span class="name">mimir</span><span class="num">#63</span>
+  <span class="title">Memory sync</span><span class="mono dim"><svg class="i s"><use href="#i-git-branch"/></svg> feat/memory-sync</span><span class="grow"></span>
+  <span class="chip c-land"><svg class="i "><use href="#i-git-merge"/></svg>Landing</span><span class="muted" style="font-size:12px">3/3 merged · checks running</span><span class="marks"><svg class="mark "><use href="#i-omp"/></svg><svg class="mark "><use href="#i-pi"/></svg><svg class="mark m-claude"><use href="#i-claude"/></svg></span><span class="btn">Open <svg class="i "><use href="#i-external-link"/></svg></span></div></div></div>
+</div>
+<div class="more">2 pull requests landed today</div>
+</div></main>
+<script>
+const id = location.hash.slice(1) || "dispatch";
+const main = document.getElementById(id);
+main.classList.add("on");
+document.body.dataset.h = Math.ceil(main.getBoundingClientRect().height);
+</script>
+</body></html>
