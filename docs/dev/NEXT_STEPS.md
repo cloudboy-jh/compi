@@ -6,18 +6,17 @@ Latest public release: [0.9.6](https://github.com/cloudboy-jh/compi/releases/tag
 
 ## Next
 
-- **Check the unreleased work live** in `cargo dev` (see the Unreleased section of [Completed work](COMPLETED.md)): a worktree thread of a `/mnt/c` repository with `git status` working from WSL, its branch renamed from `compi/<id>` after the title, and Remove deleting the renamed branch; pinning a window and the pin surviving an update; an agent using Cua Driver in a Windows app while you type.
 - **Pi agent-smoke in WSL** (`--agent pi --env wsl`). Pi in WSL needs a sign-in first (`pi`, then `/login`); until then the chat shows Pi's "No API key found" and the smoke fails. npm's newest Pi is 1.7.0; the driver was recorded against 0.84.1.
 
 ## Release follow-through
 
 - Not seen natively: the macOS app, the Agents card's **Installed …** line off Windows.
-- Inspect the new provider list and sign-in card in narrow and wide chat panes. The Windows build and provider tests passed; this checkout's preview was blocked by another checkout running `compi-dev`.
 - Installed Windows 0.9.6: the healthy Background service case was checked; the stale-service Restart/Repair buttons still need a disposable installation with an older service. See [installed results](COMPLETED.md).
 - Not seen natively: the macOS app, providers and project dragging on macOS.
 - Not seen natively: the macOS app, sidebar dragging on macOS.
 - 0.9.5, not seen yet: the `/login` and `/logout` provider lists in a live chat; the return arrow on Windows; returning from Changes and Browser picks (Files, Terminal and Monitor were checked through a hook on macOS).
 - 0.9.6, not seen yet: two agents working at once in worktree threads of one repository; Remove worktree with the chat open on Windows; worktrees of a WSL-native repository; a spinner during a live chat turn.
+- 0.9.7, not seen yet: a worktree thread of a `/mnt/c` repository with `git status` from WSL, its branch renamed from `compi/<id>` after the title, and Remove deleting the renamed branch; pinning a running window and an existing pin repointed by the update; an agent using Cua Driver in a Windows app while you type; the provider list and sign-in card in narrow and wide panes.
 
 ## 0.7.4: not seen yet
 
