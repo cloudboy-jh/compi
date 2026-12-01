@@ -6,8 +6,8 @@ Latest public release: [0.9.6](https://github.com/cloudboy-jh/compi/releases/tag
 
 ## Next
 
-- **Check the unreleased work live** in `cargo dev` (see the Unreleased section of [Completed work](COMPLETED.md)): a new Home tab with `[shell] windows = "wsl"` opening in `/mnt/c/Users/<you>`; a worktree thread of a `/mnt/c` repository with `git status` working from WSL, its branch renamed from `compi/<id>` after the title, and Remove deleting the renamed branch; pinning a window and the pin surviving an update; an agent using Cua Driver in a Windows app while you type.
-- **Pi agent-smoke** on host and WSL (`--agent pi`). Pi in WSL needs a sign-in first (`pi`, then `/login`); on Windows only `openai-codex` models answered during recording. npm's newest Pi is 1.7.0; the driver was recorded against 0.84.1.
+- **Check the unreleased work live** in `cargo dev` (see the Unreleased section of [Completed work](COMPLETED.md)): a worktree thread of a `/mnt/c` repository with `git status` working from WSL, its branch renamed from `compi/<id>` after the title, and Remove deleting the renamed branch; pinning a window and the pin surviving an update; an agent using Cua Driver in a Windows app while you type.
+- **Pi agent-smoke in WSL** (`--agent pi --env wsl`). Pi in WSL needs a sign-in first (`pi`, then `/login`); until then the chat shows Pi's "No API key found" and the smoke fails. npm's newest Pi is 1.7.0; the driver was recorded against 0.84.1.
 
 ## Release follow-through
 
