@@ -7320,7 +7320,8 @@ mod tests {
                 "metadata-process",
                 "metadata-git",
                 "metadata-dimensions",
-                "focus-indicator"
+                "focus-indicator",
+                "spinner"
             ]
         );
         assert_eq!(ids("   "), ids(""));
@@ -7618,7 +7619,15 @@ mod tests {
         };
         assert_eq!(
             groups(SettingsSection::Appearance),
-            ["Theme", "Window", "Text", "Layout", "Tab details", "Focus"]
+            [
+                "Theme",
+                "Window",
+                "Text",
+                "Layout",
+                "Tab details",
+                "Focus",
+                "Motion"
+            ]
         );
         assert_eq!(
             groups(SettingsSection::Notifications),
@@ -7634,7 +7643,10 @@ mod tests {
             groups(SettingsSection::Agents),
             ["Programs", "Permissions", "OMP"]
         );
-        assert_eq!(groups(SettingsSection::Chat), ["Messages", "Opening"]);
+        assert_eq!(
+            groups(SettingsSection::Chat),
+            ["Messages", "Opening", "Worktrees"]
+        );
         assert_eq!(groups(SettingsSection::Projects), ["Projects"]);
         assert_eq!(groups(SettingsSection::Keyboard), ["Commands"]);
         assert_eq!(groups(SettingsSection::Monitor), ["Monitor"]);

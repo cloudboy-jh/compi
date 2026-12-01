@@ -144,13 +144,7 @@ pub fn write(
             branch,
             force,
         } => {
-            return super::worktree::remove(
-                environment,
-                &repo,
-                &path,
-                branch.as_deref(),
-                force,
-            );
+            return super::worktree::remove(environment, &repo, &path, branch.as_deref(), force);
         }
     }
     Ok(GitWriteResult::Done)

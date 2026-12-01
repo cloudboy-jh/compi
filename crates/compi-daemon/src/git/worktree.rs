@@ -26,13 +26,13 @@ pub(super) fn create(
             "Make an initial commit before creating a worktree.".into(),
         ));
     }
-    if let Some(base) = base {
-        if !is_revision(base) {
-            return Err((
-                ErrorCode::InvalidRequest,
-                format!("{base:?} is not a valid base branch"),
-            ));
-        }
+    if let Some(base) = base
+        && !is_revision(base)
+    {
+        return Err((
+            ErrorCode::InvalidRequest,
+            format!("{base:?} is not a valid base branch"),
+        ));
     }
 
     let listed = list_worktrees(repo)?;
@@ -70,14 +70,13 @@ pub(super) fn create(
     }
     repo.checked(&args, None, HOOK_TIMEOUT)?;
 
-    let returned_path = to_request_path(request_env, repo.environment, &site_path).ok_or_else(
-        || {
+    let returned_path =
+        to_request_path(request_env, repo.environment, &site_path).ok_or_else(|| {
             (
                 ErrorCode::Internal,
                 format!("Could not translate worktree path {site_path}"),
             )
-        },
-    )?;
+        })?;
 
     Ok(GitWriteResult::WorktreeCreated {
         repo: parent_repo,
@@ -252,7 +251,10 @@ fn ensure_worktree_base(
             std::fs::create_dir_all(&dir).map_err(|error| {
                 (
                     ErrorCode::Internal,
-                    format!("Could not create worktree folder {}: {error}", dir.display()),
+                    format!(
+                        "Could not create worktree folder {}: {error}",
+                        dir.display()
+                    ),
                 )
             })?;
             Ok(dir.to_string_lossy().into_owned())
@@ -260,7 +262,10 @@ fn ensure_worktree_base(
         #[cfg(windows)]
         ContentEnvironment::Wsl { distribution } => {
             let home = wsl_home(distribution)?;
-            let dir = format!("{}/.compi/worktrees/{repo_name}", home.trim_end_matches('/'));
+            let dir = format!(
+                "{}/.compi/worktrees/{repo_name}",
+                home.trim_end_matches('/')
+            );
             let mut command = wsl_command(distribution);
             command.args(["--exec", "mkdir", "-p", "--", &dir]);
             let output = command.output().map_err(|error| {
@@ -336,9 +341,7 @@ fn path_exists(environment: &ContentEnvironment, path: &str) -> bool {
         ContentEnvironment::Wsl { distribution } => {
             let mut command = wsl_command(distribution);
             command.args(["--exec", "test", "-e", path]);
-            command
-                .status()
-                .is_ok_and(|status| status.success())
+            command.status().is_ok_and(|status| status.success())
         }
         #[cfg(not(windows))]
         ContentEnvironment::Wsl { .. } => false,
@@ -446,14 +449,18 @@ fn unique_suffix() -> String {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64);
     let count = WORKTREE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mixed = millis.wrapping_mul(6364136223846793005).wrapping_add(count ^ (std::process::id() as u64));
+    let mixed = millis
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(count ^ (std::process::id() as u64));
     format!("{:06x}", mixed & 0xff_ffff)
 }
 
 #[cfg(test)]
 mod tests {
     use crate::git::{read_changes, read_file, write};
-    use compi_protocol::{ContentEnvironment, GitAction, GitFileContent, GitRevision, GitWriteResult};
+    use compi_protocol::{
+        ContentEnvironment, GitAction, GitFileContent, GitRevision, GitWriteResult,
+    };
     use std::fs;
     use std::path::PathBuf;
     use std::process::Command;

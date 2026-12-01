@@ -3,8 +3,8 @@
 //! time per repository.
 
 mod commit;
-mod write;
 mod worktree;
+mod write;
 
 pub use commit::read_commit;
 pub use write::write;

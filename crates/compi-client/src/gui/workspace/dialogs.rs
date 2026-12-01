@@ -377,9 +377,7 @@ impl CompiApp {
                     .map_or("", |worktree| worktree.branch.as_str());
                 (
                     "Remove worktree",
-                    format!(
-                        "{reason} Remove worktree ({branch}) and delete its thread anyway?"
-                    ),
+                    format!("{reason} Remove worktree ({branch}) and delete its thread anyway?"),
                     "Remove anyway",
                 )
             }

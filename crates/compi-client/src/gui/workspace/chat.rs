@@ -1448,12 +1448,7 @@ impl CompiApp {
 
     /// Dispatches a stashed first prompt once a newly created worktree chat's watcher
     /// connects, queueing it so it runs immediately once the harness is ready.
-    fn dispatch_pending_send(
-        &mut self,
-        chat: &str,
-        pending: PendingSend,
-        cx: &mut Context<Self>,
-    ) {
+    fn dispatch_pending_send(&mut self, chat: &str, pending: PendingSend, cx: &mut Context<Self>) {
         let Some(model) = self.chat.chats.get_mut(chat) else {
             return;
         };
@@ -1761,16 +1756,7 @@ impl CompiApp {
             }
             let repo_top = top.clone();
             self.send_chat_in_worktree(
-                pane_id,
-                content,
-                view,
-                repo_top,
-                text_owned,
-                files,
-                images,
-                draft,
-                window,
-                cx,
+                pane_id, content, view, repo_top, text_owned, files, images, draft, window, cx,
             );
             return;
         }

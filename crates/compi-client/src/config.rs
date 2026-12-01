@@ -4738,10 +4738,16 @@ mod tests {
 
         let mut loaded = load(Some(&path), FontOverrides::default());
         assert_eq!(loaded.chat_worktree, ChatWorktreeMode::Local);
-        loaded.save_chat_worktree(ChatWorktreeMode::Worktree).unwrap();
+        loaded
+            .save_chat_worktree(ChatWorktreeMode::Worktree)
+            .unwrap();
         let reloaded = load(Some(&path), FontOverrides::default());
         assert_eq!(reloaded.chat_worktree, ChatWorktreeMode::Worktree);
-        assert!(fs::read_to_string(&path).unwrap().contains("worktree = \"worktree\""));
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("worktree = \"worktree\"")
+        );
 
         // Local, the default, removes the key.
         loaded.save_chat_worktree(ChatWorktreeMode::Local).unwrap();

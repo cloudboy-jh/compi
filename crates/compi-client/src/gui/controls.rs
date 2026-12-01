@@ -1080,7 +1080,11 @@ fn paint_spinner(
             // Dots 1–3 down the left column, 4–6 down the right.
             for dot_index in 0..6 {
                 let (column, row) = (dot_index / 3, dot_index % 3);
-                let alpha = if lit & (1 << dot_index) != 0 { 1.0 } else { 0.16 };
+                let alpha = if lit & (1 << dot_index) != 0 {
+                    1.0
+                } else {
+                    0.16
+                };
                 let (x, y) = (3.1 + column as f32 * 3.5, 1.6 + row as f32 * 3.25);
                 dot(x, y, 2.3, 1.15, tint.opacity(alpha), window);
             }
@@ -1114,15 +1118,22 @@ fn capsule(from: (f32, f32), to: (f32, f32), radius: f32) -> Vec<(f32, f32)> {
 /// `sweep`; `round` ends it with round caps, else it is a closed ring.
 fn thick_arc(radius: f32, half_width: f32, start: f32, sweep: f32, round: bool) -> Vec<(f32, f32)> {
     const SEGMENTS: usize = 32;
-    let along = |angle: f32, distance: f32| (6.0 + distance * angle.sin(), 6.0 - distance * angle.cos());
-    let count = ((sweep / std::f32::consts::TAU) * SEGMENTS as f32).ceil().max(2.0) as usize;
+    let along =
+        |angle: f32, distance: f32| (6.0 + distance * angle.sin(), 6.0 - distance * angle.cos());
+    let count = ((sweep / std::f32::consts::TAU) * SEGMENTS as f32)
+        .ceil()
+        .max(2.0) as usize;
     let angle = |step: usize| start + sweep * step as f32 / count as f32;
     let mut points: Vec<(f32, f32)> = (0..=count)
         .map(|step| along(angle(step), radius + half_width))
         .collect();
     if !round {
         // A full ring: outer circle, then the inner one the other way round.
-        points.extend((0..=count).rev().map(|step| along(angle(step), radius - half_width)));
+        points.extend(
+            (0..=count)
+                .rev()
+                .map(|step| along(angle(step), radius - half_width)),
+        );
         return points;
     }
     let cap = |centre_angle: f32, forward: bool, points: &mut Vec<(f32, f32)>| {
@@ -1140,7 +1151,11 @@ fn thick_arc(radius: f32, half_width: f32, start: f32, sweep: f32, round: bool) 
         }
     };
     cap(angle(count), true, &mut points);
-    points.extend((0..=count).rev().map(|step| along(angle(step), radius - half_width)));
+    points.extend(
+        (0..=count)
+            .rev()
+            .map(|step| along(angle(step), radius - half_width)),
+    );
     cap(angle(0), false, &mut points);
     points
 }

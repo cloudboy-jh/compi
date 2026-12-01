@@ -541,11 +541,16 @@ impl CompiApp {
                 &[Control::Archive, Control::Remove][..]
             };
             stops.extend(
-                [Control::Pin, Control::Agent, Control::Model, Control::Worktree]
-                    .iter()
-                    .chain(removable)
-                    .copied()
-                    .map(action),
+                [
+                    Control::Pin,
+                    Control::Agent,
+                    Control::Model,
+                    Control::Worktree,
+                ]
+                .iter()
+                .chain(removable)
+                .copied()
+                .map(action),
             );
             return stops;
         }
@@ -1533,21 +1538,24 @@ impl CompiApp {
         let worktree_focused = self.settings_focused(row, worktree_action);
         let worktree_row = row.clone();
         let worktree_project = project.clone();
-        let worktree_options = WORKTREE_CHOICES.into_iter().enumerate().map(|(index, choice)| {
-            let label = match choice {
-                None => format!("Default ({})", default_worktree.label()),
-                Some(mode) => mode.label().to_owned(),
-            };
-            let worktree_row = worktree_row.clone();
-            let worktree_project = worktree_project.clone();
-            controls::text_button(("project-worktree-choice", index), label)
-                .selected(settings.worktree == choice)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.focus_settings_control(&worktree_row, worktree_action);
-                    this.set_project_worktree(&worktree_project, choice, cx);
-                    cx.notify();
-                }))
-        });
+        let worktree_options = WORKTREE_CHOICES
+            .into_iter()
+            .enumerate()
+            .map(|(index, choice)| {
+                let label = match choice {
+                    None => format!("Default ({})", default_worktree.label()),
+                    Some(mode) => mode.label().to_owned(),
+                };
+                let worktree_row = worktree_row.clone();
+                let worktree_project = worktree_project.clone();
+                controls::text_button(("project-worktree-choice", index), label)
+                    .selected(settings.worktree == choice)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.focus_settings_control(&worktree_row, worktree_action);
+                        this.set_project_worktree(&worktree_project, choice, cx);
+                        cx.notify();
+                    }))
+            });
         let worktree_switch = controls::highlight(
             worktree_focused,
             controls::segmented("project-worktree", worktree_options),

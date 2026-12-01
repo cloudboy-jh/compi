@@ -768,7 +768,13 @@ impl CompiApp {
                                 approval,
                             },
                         );
-                        this.put_in_draft_place(&pane_id, view, PaneContent::Chat(next), window, cx);
+                        this.put_in_draft_place(
+                            &pane_id,
+                            view,
+                            PaneContent::Chat(next),
+                            window,
+                            cx,
+                        );
                     }
                     Ok(_) => {
                         if let Some(model) = this.chat.chats.get_mut(&old_id) {

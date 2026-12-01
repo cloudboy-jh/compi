@@ -58,7 +58,7 @@ pub(in crate::gui) struct PaneDrag {
 }
 
 enum DropTarget {
-    Pane(PaneTarget),
+    Pane(Box<PaneTarget>),
     Tab(TabId),
     NewTab,
 }
@@ -443,11 +443,11 @@ impl CompiApp {
         } else {
             arrangement::drop_pane(&tab.layout, &drag.pane_id, &pane_id, zone)?
         };
-        Some(DropTarget::Pane(PaneTarget {
+        Some(DropTarget::Pane(Box::new(PaneTarget {
             pane_id,
             zone,
             layout,
-        }))
+        })))
     }
 
     /// While floating pane `float` is moved by its title: the pane of its own,
@@ -699,7 +699,7 @@ impl CompiApp {
                     return None;
                 };
                 let across = self.selected_tab().is_some_and(|tab| tab.id != drag.tab_id);
-                (target, !across)
+                (&**target, !across)
             }
             None => {
                 let drag = self.float_drag.as_ref()?;
