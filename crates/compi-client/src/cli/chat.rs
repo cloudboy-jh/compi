@@ -1,16 +1,13 @@
-//! `compi chat`: a new chat in the terminal it runs from, in the shell's current
-//! directory, with `--agent`, else the agent of the terminal's project
-//! (`[projects."<key>"] agent`), else `[chat] agent`. As `[chat] open` says, the terminal
-//! shows it as its view, in place of its shell, which keeps running underneath
-//! (Cmd/Ctrl+Shift+E or Esc returns to the shell), or a new pane beside the terminal
-//! shows it.
+//! `compi chat`: open a chat at the terminal, hand a prompt to a thread by ID,
+//! or start a thread in a folder without disturbing the calling pane.
 use super::content::{self, Placed};
-use super::{CliError, Options, Output, submit, targets};
-use crate::config::{ChatOpen, LoadedConfig};
+use super::{CliError, Options, Output, submit, targets, threads};
+use crate::config::{ChatOpen, ChatWorktreeMode, LoadedConfig};
 use crate::{DaemonClient, cli_window::Action, connection::ConnectionTarget};
-use compi_protocol::chat::ChatHarness;
+use compi_protocol::chat::{ChatContent, ChatHarness, MAX_CHAT_PROMPT_BYTES};
 use compi_protocol::{
-    LayoutNode, PaneContent, SplitAxis, SplitGeometry, WorkspaceMutation, WorkspaceSnapshot,
+    ClientMessage, ContentEnvironment, LayoutNode, PaneContent, Project, SplitAxis, SplitGeometry,
+    WorkspaceMutation, WorkspaceSnapshot,
 };
 use serde_json::json;
 
@@ -22,6 +19,34 @@ pub(super) fn unknown_agent() -> CliError {
     ))
 }
 
+pub(super) fn validate_handoff(options: &Options) -> Result<(), CliError> {
+    let prompt = if options.args.get(1).is_some_and(|action| action == "send") {
+        if options.args[2].trim().is_empty() {
+            return Err(CliError::usage("chat send requires a thread ID"));
+        }
+        &options.args[3]
+    } else {
+        match (
+            options.values.get("--folder"),
+            options.values.get("--prompt"),
+        ) {
+            (None, None) => return Ok(()),
+            (Some(folder), Some(prompt)) if !folder.is_empty() => prompt,
+            _ => {
+                return Err(CliError::usage(
+                    "supply both --folder PATH and --prompt TEXT",
+                ));
+            }
+        }
+    };
+    if prompt.trim().is_empty() || prompt.len() > MAX_CHAT_PROMPT_BYTES {
+        return Err(CliError::usage(format!(
+            "prompt must be nonblank and at most {MAX_CHAT_PROMPT_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn run(
     client: &mut DaemonClient,
     state: &WorkspaceSnapshot,
@@ -29,6 +54,51 @@ pub(super) fn run(
     options: &Options,
     config: &LoadedConfig,
 ) -> Result<Output, CliError> {
+    if options.args.get(1).is_some_and(|action| action == "send") {
+        let (id, prompt) = (&options.args[2], &options.args[3]);
+        if let Some((chat, project)) = threads::find_open_chat(&state.sessions, |chat, project| {
+            (chat.id == *id).then_some((chat, project))
+        }) {
+            let project = config.chat_project(&chat.environment, chat.project_folder(), project);
+            return send(client, config, chat, &project, prompt);
+        }
+        let thread = client
+            .list_threads()?
+            .into_iter()
+            .find(|thread| thread.chat.id == *id)
+            .ok_or_else(|| CliError::target(format!("thread {id} was not found")))?;
+        // It may have opened since our workspace snapshot. Do not create a second
+        // tab if the daemon already lists it as open.
+        if !thread.open {
+            open_thread(client, state, options, &thread.chat)?;
+        }
+        let project = config.chat_project(
+            &thread.chat.environment,
+            thread.chat.project_folder(),
+            thread.project.as_ref(),
+        );
+        return send(client, config, &thread.chat, &project, prompt);
+    }
+    if let Some(path) = options.values.get("--folder") {
+        let (environment, folder) = handoff_folder(client, state, options, path)?;
+        let repo = client.resolve_project_folder(environment.clone(), folder.clone())?;
+        let project = config.chat_project(&environment, &folder, Some(&repo));
+        let agent = match options.values.get("--agent") {
+            Some(program) => ChatHarness::parse(program).ok_or_else(unknown_agent)?,
+            None => config.new_thread_agent(Some(&project)),
+        };
+        let chat = crate::chat::new_chat(agent, environment, folder, config.chat_prefer(agent));
+        open_thread(client, state, options, &chat)?;
+        return send(client, config, &chat, &project, &options.values["--prompt"]).map_err(
+            |mut error| {
+                error.message = format!(
+                    "opened thread {}, but prompt acceptance was not confirmed: {}",
+                    chat.id, error.message
+                );
+                error
+            },
+        );
+    }
     let (_, tab, leaf) = targets::pane(state, options)?;
     if let LayoutNode::Content { pane_id, content } = &leaf {
         return Err(CliError::new(
@@ -120,4 +190,82 @@ pub(super) fn run(
     value["chat"] = json!(chat.id);
     value["folder"] = json!(chat.folder);
     Ok(Output::Report { text, value })
+}
+
+fn open_thread(
+    client: &mut DaemonClient,
+    state: &WorkspaceSnapshot,
+    options: &Options,
+    chat: &ChatContent,
+) -> Result<(), CliError> {
+    let session = targets::workspace(state, options)?;
+    submit(
+        client,
+        state,
+        WorkspaceMutation::OpenThread {
+            session_id: session.id.clone(),
+            chat: chat.clone(),
+        },
+        None,
+    )?;
+    Ok(())
+}
+
+fn send(
+    client: &mut DaemonClient,
+    config: &LoadedConfig,
+    chat: &ChatContent,
+    project: &Project,
+    prompt: &str,
+) -> Result<Output, CliError> {
+    client.chat_request(ClientMessage::HandoffChat {
+        chat: chat.id.clone(),
+        text: prompt.to_owned(),
+        files: Vec::new(),
+        images: Vec::new(),
+        worktree: config.new_thread_worktree(Some(project)) == ChatWorktreeMode::Worktree,
+        approval: config.chat_approval,
+        picks: config.new_session_picks(chat.harness, Some(project)),
+    })?;
+    Ok(Output::Report {
+        text: format!("{}\n", chat.id),
+        value: json!({"chat": chat.id}),
+    })
+}
+
+/// Resolve against the invoking shell unless a different pane supplies the base.
+/// A chat's harness can run in WSL even when its inherited surface is a Windows shell.
+fn handoff_folder(
+    client: &mut DaemonClient,
+    state: &WorkspaceSnapshot,
+    options: &Options,
+    path: &str,
+) -> Result<(ContentEnvironment, String), CliError> {
+    if options.pane.is_some()
+        || options.surface.is_some()
+            && (options.connect.is_some() || options.surface != super::shell_surface())
+    {
+        let caller = content::caller(client, state, options)?;
+        let folder = content::resolve_path(caller.directory.as_deref(), path, caller.windows)?;
+        return Ok((caller.environment, folder));
+    }
+    if options.connect.is_some() {
+        // The invoking shell's directory is not a directory on the remote host.
+        return Ok((
+            ContentEnvironment::Host,
+            content::resolve_path(None, path, false)?,
+        ));
+    }
+    #[cfg(windows)]
+    if let Ok(distribution) = std::env::var("WSL_DISTRO_NAME")
+        && !distribution.is_empty()
+        && !std::path::Path::new(path).is_absolute()
+    {
+        let base = std::env::var("COMPI_SHELL_CWD").ok();
+        let folder = content::resolve_path(base.as_deref(), path, false)?;
+        return Ok((ContentEnvironment::Wsl { distribution }, folder));
+    }
+    let current = std::env::current_dir().map_err(|err| CliError::usage(err.to_string()))?;
+    let folder = content::resolve_path(current.to_str(), path, cfg!(windows))?;
+    Ok((ContentEnvironment::Host, folder))
 }

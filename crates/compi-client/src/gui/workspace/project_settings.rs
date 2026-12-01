@@ -18,7 +18,7 @@ use super::settings::{
 use super::*;
 use crate::config::{ChatWorktreeMode, ProjectSettings, project_folder_key, project_from_key};
 use crate::gui::controls::{ChipTone, IconName};
-use compi_protocol::chat::{ChatHarness, ChatPicks};
+use compi_protocol::chat::ChatHarness;
 use compi_protocol::{ContentEnvironment, Project, SettingsSection};
 use gpui::Entity;
 use gpui_component::Sizable as _;
@@ -452,29 +452,6 @@ impl CompiApp {
         self.new_thread_agent(Some(&self.new_tab_project()))
     }
 
-    /// What a new session of `harness` in `project` starts on: what Compi remembers of
-    /// `harness`, on the project's model when the project's new threads start with
-    /// `harness`.
-    pub(super) fn new_session_picks(
-        &self,
-        harness: ChatHarness,
-        project: Option<&Project>,
-    ) -> ChatPicks {
-        let mut picks = self
-            .config
-            .chat_models
-            .get(&harness)
-            .map(|models| models.picks.clone())
-            .unwrap_or_default();
-        if let Some(settings) = project.and_then(|project| self.project_settings(project))
-            && let Some(model) = &settings.model
-            && settings.agent.unwrap_or(self.config.chat_agent) == harness
-        {
-            picks.model = Some(model.clone());
-        }
-        picks
-    }
-
     /// Saved projects, including those with pre-existing customizations.
     pub(super) fn listed_projects(&self) -> Vec<ListedProject> {
         listed_order(&self.config.projects, &self.home_project())
@@ -750,17 +727,6 @@ impl CompiApp {
         self.edit_project(project, |settings| settings.worktree = worktree, cx);
     }
 
-    /// Effective default checkout mode for new threads in `project`.
-    pub(in crate::gui::workspace) fn new_thread_worktree(
-        &self,
-        project: Option<&Project>,
-    ) -> ChatWorktreeMode {
-        project
-            .and_then(|project| self.project_settings(project))
-            .and_then(|settings| settings.worktree)
-            .unwrap_or(self.config.chat_worktree)
-    }
-
     /// Opens Settings → Projects at `project`'s detail: a sidebar project header's
     /// Project settings….
     pub(super) fn open_project_settings(
@@ -848,7 +814,7 @@ impl CompiApp {
                 "escape" => match saved.filter(|saved| *saved != name.read(cx).value()) {
                     Some(saved) => name.update(cx, |name, cx| name.set_value(saved, window, cx)),
                     None => {
-                        self.settings_escape(pane_id);
+                        self.settings_escape(pane_id, window, cx);
                         self.apply_settings_focus(pane_id, window, cx);
                     }
                 },
@@ -889,7 +855,7 @@ impl CompiApp {
                 }
             }
             "escape" => {
-                self.settings_escape(pane_id);
+                self.settings_escape(pane_id, window, cx);
                 self.apply_settings_focus(pane_id, window, cx);
             }
             _ => return false,

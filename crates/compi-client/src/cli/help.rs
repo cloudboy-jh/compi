@@ -473,17 +473,25 @@ const CATALOGUE: &[Entry] = &[
     Entry {
         command: "chat",
         action: None,
-        usage: "chat [--agent {programs}]",
-        summary: "Chat with an agent in or beside the terminal's pane",
-        detail: "Start a new chat in the selected terminal's own pane, in place of the shell, which keeps running underneath at its size; Cmd/Ctrl+Shift+E or the pane menu's Show terminal returns to it (Esc never leaves the chat). The chat's agent is --agent, {agents}, else the agent of the terminal's project (Settings → Projects), else the Default agent ([chat] agent, Settings → General). With [chat] open = \"beside\" (Settings → Chat → Opening a chat), it opens in a new pane beside the terminal instead. The agent works in the shell's current directory, in the terminal's environment (a WSL distribution runs it there). The chat runs while a pane or view holds it, hidden or not; closing its pane, view or tab ends it with the shell, like any terminal's process. Its transcript stays a thread: Threads in the palette reopens it on the same session, and compi threads lists it. --json adds the chat's id and folder.",
+        usage: "chat [--agent {programs}] [--folder PATH --prompt TEXT]",
+        summary: "Start an agent chat at the terminal or in a folder",
+        detail: "Without --folder, start a chat in the selected terminal's pane, in place of its shell. The shell keeps running; Cmd/Ctrl+Shift+E or Show terminal returns to it. With [chat] open = \"beside\", open beside the terminal instead. With --folder and --prompt, open a new thread tab in the selected workspace and submit TEXT as its first message. PATH is in the calling shell's environment, relative to its directory; --pane selects a terminal or Files pane as the base instead. The chat's agent is --agent, {agents}, else the project's agent, else the default. A folder handoff honors the project's Local/Worktree default and prints the thread ID (--json: result.chat).",
         example: "compi chat --agent claude",
+    },
+    Entry {
+        command: "chat",
+        action: Some("send"),
+        usage: "chat send ID TEXT",
+        summary: "Send a prompt to a native chat thread",
+        detail: "Use chat.id from compi threads --json, including an open draft's ID. A saved thread that has ended reopens in a tab. The prompt goes to the agent without changing any unsent composer text or attachments. A busy agent queues it; a draft honors its Local/Worktree choice. Prints the thread ID (--json: result.chat) once the daemon accepts the prompt. Put -- before TEXT if it starts with a dash.",
+        example: "compi chat send chat-18c2f0a91b2-1f40-0 \"Review these changes\"",
     },
     Entry {
         command: "threads",
         action: None,
         usage: "threads",
         summary: "List chats with agents, open or ended",
-        detail: "List the threads the daemon keeps, newest first: every chat with an agent, whether a pane shows it or it has ended, with its title, folder, how long ago it last changed, what it is doing (Working, Waiting, Open in a pane, else Ended) and its id. Threads in the palette opens an ended one in a pane again, its agent starting again on the same session. --json returns each thread's chat, title, created_ms, updated_ms, activity, open and project.",
+        detail: "List saved threads, newest first, with title, folder, age, status and ID. An ended thread can be reopened from Threads in the palette or with compi chat send. JSON (also used when piped) includes open unsent drafts after the saved threads: draft is true for these, and chat.id is the ID for compi chat send.",
         example: "compi threads",
     },
     Entry {
@@ -857,7 +865,7 @@ mod tests {
         let chat = find("chat", None).unwrap();
         assert_eq!(
             usage(chat),
-            "compi chat [--agent omp|claude|codex|opencode|pi]"
+            "compi chat [--agent omp|claude|codex|opencode|pi] [--folder PATH --prompt TEXT]"
         );
         assert!(
             chat.detail.contains(

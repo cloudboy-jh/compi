@@ -1883,7 +1883,10 @@ impl CompiApp {
                 .header()
                 .key("enter")
                 .loading(model.requests > 0)
-                .disabled_because(model.send_refusal(ChatDelivery::Prompt))
+                .disabled_because(model.send_refusal(ChatDelivery::Prompt).or_else(|| {
+                    (self.mutation_pending && model.draft(chat))
+                        .then_some("Wait for the workspace change")
+                }))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.send_chat(&id, false, window, cx);
                     cx.notify();

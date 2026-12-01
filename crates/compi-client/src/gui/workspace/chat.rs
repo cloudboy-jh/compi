@@ -269,7 +269,7 @@ struct ChatModel {
     approval: Arc<Mutex<Option<ChatApproval>>>,
     /// What its new sessions start on, which the watcher's next `WatchChat` passes on:
     /// what Compi remembers of its harness, on its project's model (see
-    /// `CompiApp::new_session_picks`); kept current before each frame.
+    /// `LoadedConfig::new_session_picks`); kept current before each frame.
     start: Arc<Mutex<ChatPicks>>,
     /// The providers list (`/providers`) shows above the message box.
     providers_open: bool,
@@ -277,24 +277,8 @@ struct ChatModel {
     update_seen: Option<compi_protocol::chat::ChatAgentUpdate>,
     /// A draft's column width, from its pane's width as last drawn; zero until then.
     draft_width: Rc<std::cell::Cell<Pixels>>,
-    /// Draft worktree toggle override: `None` follows project/global default.
-    draft_worktree: Option<bool>,
-    /// Chosen base branch for a new worktree draft; `None` uses the current branch (`HEAD`).
-    draft_base_branch: Option<String>,
-    /// Branches listed for the base-branch picker (local, then remote).
-    draft_branches: Option<compi_protocol::GitBranches>,
-    /// Whether `draft_branches` is currently being fetched.
+    /// A listing for the draft's base branch menu is on its way.
     draft_branches_loading: bool,
-    /// True while `CreateWorktree` is in flight on first send.
-    worktree_creating: bool,
-}
-
-/// A first prompt waiting for a newly created worktree chat's watcher to connect.
-struct PendingSend {
-    text: String,
-    files: Vec<String>,
-    images: Vec<compi_protocol::chat::ChatImage>,
-    approval: Option<ChatApproval>,
 }
 
 /// The chats of this window.
@@ -308,8 +292,6 @@ pub(in crate::gui) struct ChatUi {
     /// Text for each chat's draft (terminal text sent to it), until the chat has client
     /// state.
     pending: HashMap<String, String>,
-    /// First prompts waiting for newly created worktree chats to finish opening.
-    pending_sends: HashMap<String, PendingSend>,
     /// A draft with typed text that a close on its way to the daemon throws away.
     discarding: Option<(MutationId, Discarded)>,
     /// "Draft discarded · Undo", while it shows.
@@ -799,12 +781,16 @@ impl CompiApp {
                 return None;
             }
         };
-        let chat = crate::chat::new_chat(
+        let mut chat = crate::chat::new_chat(
             harness,
             environment,
             folder,
             self.config.chat_prefer(harness),
         );
+        chat.worktree = self
+            .focused_pane_content()
+            .and_then(PaneContent::chat)
+            .and_then(|source| source.worktree.clone());
         let id = chat.id.clone();
         let content = PaneContent::Chat(chat);
         // A terminal already carrying a chat keeps it as its view; the new one goes beside.
@@ -912,9 +898,12 @@ impl CompiApp {
             .map(|(pane, chat)| ((*pane).clone(), chat.id.clone()))
     }
 
-    /// Where a new chat works: the focused terminal's shell folder, else the focused
-    /// pane's folder as Files would open it.
+    /// A chat view can be in a different checkout from its terminal's shell.
+    /// Use the shown chat's actual folder before falling back to the terminal or Files.
     pub(super) fn chat_scope(&self) -> Result<(ContentEnvironment, String), &'static str> {
+        if let Some(PaneContent::Chat(chat)) = self.focused_pane_content() {
+            return Ok((chat.environment.clone(), chat.folder.clone()));
+        }
         if let Some(terminal) = self.focused_terminal() {
             return self.shell_folder(&terminal);
         }
@@ -968,15 +957,10 @@ impl CompiApp {
     /// Whether the focused pane shows a chat, as a content pane or a terminal's view: Zoom
     /// in, out and reset then size chat text.
     pub(super) fn focused_pane_shows_chat(&self) -> bool {
-        let (Some(workspace), Some(pane)) = (self.workspace.as_ref(), self.focused_pane()) else {
-            return false;
-        };
-        self.pane_chat_content(pane).is_some()
-            && (self.shows_view(pane)
-                || matches!(
-                    content::find_leaf(workspace, pane),
-                    Some(LayoutNode::Content { .. })
-                ))
+        self.focused_pane_content()
+            .and_then(PaneContent::chat)
+            .zip(self.focused_pane())
+            .is_some_and(|(chat, pane)| !self.settings_over_chat(pane, &chat.id))
     }
 
     /// Zoom in, out or reset (`command`) of the chat text size, in every window.
@@ -1059,7 +1043,18 @@ impl CompiApp {
             })
             .collect();
         for &(_, chat) in &present {
-            if shown.contains(&chat.id) && !self.chat.chats.contains_key(&chat.id) {
+            if let Some(model) = self.chat.chats.get_mut(&chat.id) {
+                if model.folder != chat.folder {
+                    // First send can move the same ID into a worktree. Its watcher and
+                    // unsent composer survive; path-dependent presentation does not.
+                    model.folder.clone_from(&chat.folder);
+                    model.folder_label = folder_label(&chat.folder);
+                    model.repo = Repo::Reading;
+                    model.completion = None;
+                    model.file_request += 1;
+                    self.read_chat_repo(chat, cx);
+                }
+            } else if shown.contains(&chat.id) {
                 let model = self.new_chat_model(chat, window, cx);
                 self.chat.chats.insert(chat.id.clone(), model);
             }
@@ -1069,7 +1064,12 @@ impl CompiApp {
         let starts: Vec<ChatPicks> = present
             .iter()
             .map(|&(pane_id, chat)| {
-                self.new_session_picks(chat.harness, self.pane_project(pane_id))
+                let project = self.config.chat_project(
+                    &chat.environment,
+                    chat.project_folder(),
+                    self.pane_project(pane_id),
+                );
+                self.config.new_session_picks(chat.harness, Some(&project))
             })
             .collect();
         for (&(pane_id, chat), start) in present.iter().zip(starts) {
@@ -1086,7 +1086,13 @@ impl CompiApp {
             {
                 *picks = start;
             }
-            let Some(state) = model.state.as_ref() else {
+            let Some(state) = model
+                .state
+                .as_ref()
+                // A same-ID worktree move can arrive before its watcher's Reset.
+                // Never write the old draft's harness session into the new checkout.
+                .filter(|state| state.thread || chat.worktree.is_none())
+            else {
                 continue;
             };
             if mutation_pending || update.is_some() {
@@ -1226,11 +1232,6 @@ impl CompiApp {
             },
         );
         self.read_chat_repo(chat, cx);
-        let pending_approval = self
-            .chat
-            .pending_sends
-            .get(&chat.id)
-            .and_then(|pending| pending.approval);
         ChatModel {
             watched: Arc::new(Mutex::new(chat.clone())),
             slot: WatchSlot::default(),
@@ -1263,16 +1264,12 @@ impl CompiApp {
             session_sent: None,
             worktree_sent: None,
             picker_anchor: Rc::default(),
-            approval: Arc::new(Mutex::new(pending_approval)),
+            approval: Arc::default(),
             start: Arc::default(),
             providers_open: false,
             update_seen: None,
             draft_width: Rc::default(),
-            draft_worktree: None,
-            draft_base_branch: None,
-            draft_branches: None,
             draft_branches_loading: false,
-            worktree_creating: false,
         }
     }
 
@@ -1285,6 +1282,7 @@ impl CompiApp {
             chat.environment.clone(),
             chat.folder.clone(),
         );
+        let requested_folder = folder.clone();
         cx.spawn(async move |this, cx| {
             let listing = cx
                 .background_executor()
@@ -1295,7 +1293,9 @@ impl CompiApp {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if let Some(model) = this.chat.chats.get_mut(&id) {
+                if let Some(model) = this.chat.chats.get_mut(&id)
+                    && model.folder == requested_folder
+                {
                     model.repo = match listing {
                         Ok(Some(listing)) => Repo::At {
                             changes: changed_files(&listing),
@@ -1322,11 +1322,17 @@ impl CompiApp {
         stopped
     }
 
-    /// What a new session of chat `chat` starts on: see `CompiApp::new_session_picks`.
+    /// What a new session of chat `chat` starts on.
     fn chat_start_picks(&self, chat: &str) -> ChatPicks {
         self.chat_pane(chat)
             .map(|(pane_id, content)| {
-                self.new_session_picks(content.harness, self.pane_project(&pane_id))
+                let project = self.config.chat_project(
+                    &content.environment,
+                    content.project_folder(),
+                    self.pane_project(&pane_id),
+                );
+                self.config
+                    .new_session_picks(content.harness, Some(&project))
             })
             .unwrap_or_default()
     }
@@ -1346,18 +1352,13 @@ impl CompiApp {
             ),
             ChatWatchEvent::Failed(_) => false,
         };
-        let mut watched = false;
         match update.event {
             ChatWatchEvent::Watching(state) => {
                 model.link = Link::Live;
                 model.adopt(*state, cx);
-                watched = true;
             }
             ChatWatchEvent::Changed(event) => model.apply(event, cx),
             ChatWatchEvent::Failed(error) => model.link = Link::Reconnecting(error),
-        }
-        if watched && let Some(pending) = self.chat.pending_sends.remove(&*update.chat) {
-            self.dispatch_pending_send(&update.chat, pending, cx);
         }
         if lists_models {
             self.keep_listed_models(&update.chat, cx);
@@ -1447,48 +1448,6 @@ impl CompiApp {
                             }
                         }
                         Err(error) => model.error = Some(error),
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Dispatches a stashed first prompt once a newly created worktree chat's watcher
-    /// connects, queueing it so it runs immediately once the harness is ready.
-    fn dispatch_pending_send(&mut self, chat: &str, pending: PendingSend, cx: &mut Context<Self>) {
-        let Some(model) = self.chat.chats.get_mut(chat) else {
-            return;
-        };
-        model.requests += 1;
-        model.error = None;
-        let target = self.target.clone();
-        let id = chat.to_owned();
-        let message = ClientMessage::SendChat {
-            chat: id.clone(),
-            text: pending.text,
-            files: pending.files,
-            images: pending.images,
-            delivery: ChatDelivery::Queue,
-        };
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    (|| -> crate::Result<()> {
-                        target.connect()?.chat_request(message)?;
-                        Ok(())
-                    })()
-                    .map_err(|error| error.to_string())
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                if let Some(model) = this.chat.chats.get_mut(&id) {
-                    model.requests = model.requests.saturating_sub(1);
-                    if let Err(error) = result {
-                        model.error = Some(error);
                     }
                 }
                 cx.notify();
@@ -1753,11 +1712,10 @@ impl CompiApp {
             self.run_compi_command(chat, command, argument, window, cx);
             return;
         }
-        if model.worktree_creating {
-            return;
-        }
         let delivery = model.delivery(secondary, self.config.chat_enter);
-        if text.is_empty() && model.attachments.is_empty() && model.images.is_empty() {
+        if model.send_refusal(delivery).is_some()
+            || (text.is_empty() && model.attachments.is_empty() && model.images.is_empty())
+        {
             return;
         }
         let text_owned = text.to_owned();
@@ -1767,30 +1725,38 @@ impl CompiApp {
             .iter()
             .map(|draft| draft.image.clone())
             .collect();
-        if let Some((pane_id, content, view)) = self.draft_place(chat)
-            && content.worktree.is_none()
+        let message = if let Some((pane_id, content)) = self.chat_pane(chat)
             && model.draft(&content)
-            && self.draft_uses_worktree(&pane_id, model)
-            && let Repo::At { top, .. } = &model.repo
         {
-            if model.requests > 0 {
+            // A pending picker mutation must reach the daemon before this prompt.
+            if self.mutation_pending {
                 return;
             }
-            let repo_top = top.clone();
-            self.send_chat_in_worktree(
-                pane_id, content, view, repo_top, text_owned, files, images, draft, window, cx,
+            let project = self.config.chat_project(
+                &content.environment,
+                content.project_folder(),
+                self.pane_project(&pane_id),
             );
-            return;
-        }
-        if model.send_refusal(delivery).is_some() {
-            return;
-        }
-        let message = ClientMessage::SendChat {
-            chat: chat.to_owned(),
-            text: text_owned,
-            files,
-            images,
-            delivery,
+            ClientMessage::HandoffChat {
+                chat: content.id,
+                text: text_owned,
+                files,
+                images,
+                worktree: self.config.new_thread_worktree(Some(&project))
+                    == crate::config::ChatWorktreeMode::Worktree,
+                approval: model.approval(self.config.chat_approval),
+                picks: self
+                    .config
+                    .new_session_picks(content.harness, Some(&project)),
+            }
+        } else {
+            ClientMessage::SendChat {
+                chat: chat.to_owned(),
+                text: text_owned,
+                files,
+                images,
+                delivery,
+            }
         };
         self.chat_request(chat, message, Some(draft), window, cx);
     }

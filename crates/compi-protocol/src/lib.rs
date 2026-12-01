@@ -115,7 +115,8 @@ use std::fmt;
 // Version 46 names a thread worktree `compi/<id>` and renames its branch once from the
 // thread's title or first prompt (`ChatState::worktree`, `ChatEvent::Worktree`);
 // `GitAction::CreateWorktree` no longer takes a `hint`. It also adds Pi as a chat agent
-// (`ChatHarness::Pi`).
+// (`ChatHarness::Pi`), and lets a client deliver a prompt by thread ID, honoring the
+// draft's location.
 pub const PROTOCOL_VERSION: u32 = 46;
 pub const CONTROL_FRAME: u8 = 1;
 pub const SCREEN_FRAME: u8 = 2;
@@ -542,6 +543,17 @@ pub enum ClientMessage {
         approval: chat::ChatApproval,
         /// What a new session starts on, this one when the watch starts the harness.
         #[serde(default)]
+        picks: chat::ChatPicks,
+    },
+    /// Submit by workspace chat ID, starting the agent if needed. A draft's explicit
+    /// location takes precedence over the supplied project default.
+    HandoffChat {
+        chat: String,
+        text: String,
+        files: Vec<String>,
+        images: Vec<chat::ChatImage>,
+        worktree: bool,
+        approval: chat::ChatApproval,
         picks: chat::ChatPicks,
     },
     /// Sends `text`, with `files` (absolute paths in the chat's environment) and `images`

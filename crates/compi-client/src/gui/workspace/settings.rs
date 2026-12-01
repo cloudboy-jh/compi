@@ -1,12 +1,11 @@
-//! Settings: a content pane (one per window, opened beside the focused pane) and the
-//! Quick Appearance popover. Every setting is a row of [`ROWS`]: its section, title,
+//! Settings: a content pane, an in-place page over a chat, and the Quick Appearance
+//! popover. Every setting is a row of [`ROWS`]: its section, title,
 //! description, search keywords, the controls it holds and how it draws. A pane's
 //! section view, its search results and the keyboard order are all derived from
 //! the rows shown, so adding a setting is adding a row.
 //!
-//! The section a pane shows lives in the daemon (`PaneContent::Settings`), so it
-//! persists with the pane; the search, scroll and keyboard highlight are this
-//! window's.
+//! A dedicated Settings pane's section lives in the daemon (`PaneContent::Settings`).
+//! Over a chat the entire page is window-local: Back reveals the original live chat.
 //!
 //! A pane draws a one-line header (title, section icons in groups split by dividers,
 //! search). A section's page opens with its heading: its name and a line on what it
@@ -247,6 +246,8 @@ impl Default for SettingsScroll {
 
 /// One Settings pane's client state.
 struct SettingsPane {
+    /// A window-local visit over this chat, rather than a daemon Settings pane.
+    over_chat: Option<String>,
     /// Keyboard focus of the pane itself; its search field sits inside it.
     focus: FocusHandle,
     search: Entity<InputState>,
@@ -268,6 +269,45 @@ struct SettingsPane {
     _theme_events: gpui::Subscription,
     /// The Projects page's search and name fields.
     projects: ProjectFields,
+}
+
+impl SettingsPane {
+    fn new(
+        pane_id: &PaneId,
+        section: SettingsSection,
+        over_chat: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<CompiApp>,
+    ) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
+        let theme_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search themes"));
+        Self {
+            over_chat,
+            focus: cx.focus_handle(),
+            _events: settings_search_events(pane_id, &search, cx),
+            _theme_events: theme_search_events(pane_id, &theme_search, cx),
+            search,
+            theme_search,
+            query: String::new(),
+            section,
+            persisted: section,
+            sent: None,
+            scroll: SettingsScroll::default(),
+            grid: SettingsScroll::default(),
+            grid_columns: std::cell::Cell::new(1),
+            projects: ProjectFields::new(pane_id, window, cx),
+        }
+    }
+}
+
+/// A local Settings page belongs to a particular live chat, not to whichever chat
+/// might later occupy its pane. Only a daemon Settings pane persists section changes.
+fn settings_owner_matches(over_chat: Option<&str>, content: Option<&PaneContent>) -> bool {
+    match (over_chat, content) {
+        (Some(id), Some(PaneContent::Chat(chat))) => chat.id == id,
+        (None, Some(PaneContent::Settings(_))) => true,
+        _ => false,
+    }
 }
 
 /// An agent update asked from Settings → Agents: `None` while it runs, else its versions
@@ -2126,10 +2166,8 @@ impl CompiApp {
         })
     }
 
-    /// Opens Settings: focuses this window's Settings pane, at `section` when given,
-    /// showing it where a terminal carries it; else shows it in place of the focused
-    /// terminal, else opens one beside the focused pane. The keyboard starts on `stop`,
-    /// else on the section; the search field stays behind its icon until wanted.
+    /// From a chat, visit Settings in place. Otherwise reuse the window's Settings
+    /// pane, show Settings over a terminal, or open beside the focused pane.
     pub(super) fn open_settings(
         &mut self,
         section: Option<SettingsSection>,
@@ -2144,6 +2182,26 @@ impl CompiApp {
         self.popup = None;
         // Asked while the pane Settings opens from still has the keyboard.
         self.read_chat_agents(cx);
+        if let Some(PaneContent::Chat(chat)) = self.focused_pane_content()
+            && let Some(pane_id) = self.focused_pane().cloned()
+        {
+            if !self.settings_over_chat(&pane_id, &chat.id) {
+                let page = SettingsPane::new(
+                    &pane_id,
+                    section.unwrap_or_default(),
+                    Some(chat.id.clone()),
+                    window,
+                    cx,
+                );
+                self.settings.panes.insert(pane_id.clone(), page);
+                self.settings_scope = SettingsScope::Global;
+            }
+            self.focus_open_settings(pane_id.clone(), section, stop, window, cx);
+            if let Some(handle) = self.settings_keyboard(&pane_id, cx) {
+                window.defer(cx, move |window, cx| window.focus(&handle, cx));
+            }
+            return;
+        }
         if let Some(pane) = self.focused_pane()
             && self.focused_view().is_some()
         {
@@ -2158,21 +2216,7 @@ impl CompiApp {
             }
             self.reveal_view(&pane_id);
             self.focus_pane(pane_id.clone());
-            let mut current = section.unwrap_or_default();
-            if let Some(pane) = self.settings.panes.get_mut(&pane_id) {
-                if let Some(section) = section {
-                    pane.section = section;
-                    pane.query.clear();
-                    pane.search
-                        .update(cx, |search, cx| search.set_value("", window, cx));
-                }
-                current = pane.section;
-                pane.scroll.handle.set_offset(point(px(0.0), px(0.0)));
-            }
-            self.set_settings_focus(
-                SettingsHost::Pane(pane_id),
-                stop.unwrap_or(Stop::Section(current)),
-            );
+            self.focus_open_settings(pane_id, section, stop, window, cx);
             return;
         }
         let content = PaneContent::Settings(SettingsContent {
@@ -2217,6 +2261,39 @@ impl CompiApp {
         }
     }
 
+    fn focus_open_settings(
+        &mut self,
+        pane_id: PaneId,
+        section: Option<SettingsSection>,
+        stop: Option<Stop>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut current = section.unwrap_or_default();
+        if let Some(pane) = self.settings.panes.get_mut(&pane_id) {
+            if let Some(section) = section {
+                pane.section = section;
+                pane.query.clear();
+                pane.search
+                    .update(cx, |search, cx| search.set_value("", window, cx));
+            }
+            current = pane.section;
+            pane.scroll.handle.set_offset(point(px(0.0), px(0.0)));
+        }
+        self.set_settings_focus(
+            SettingsHost::Pane(pane_id),
+            stop.unwrap_or(Stop::Section(current)),
+        );
+    }
+
+    pub(super) fn settings_over_chat(&self, pane_id: &PaneId, chat: &str) -> bool {
+        self.settings
+            .panes
+            .get(pane_id)
+            .and_then(|ui| ui.over_chat.as_deref())
+            == Some(chat)
+    }
+
     /// Opens Settings on the theme grid for `target`: Appearance's, or Advanced's
     /// terminal colors page. Quick Appearance's theme and Browse themes come here.
     pub(super) fn open_theme_settings(
@@ -2238,7 +2315,7 @@ impl CompiApp {
         if self.settings.pending.is_some() {
             // The pane opens with the next workspace update.
             self.settings.pending_themes = Some(target);
-        } else if let Some((_, _, pane)) = self.window_settings_pane() {
+        } else if let Some(SettingsHost::Pane(pane)) = self.settings_focus_host() {
             self.start_theme_session(pane, target, true);
         }
     }
@@ -2300,10 +2377,12 @@ impl CompiApp {
             return;
         };
         let moving = self.views.moving_from();
-        self.settings.panes.retain(|pane, _| {
+        self.settings.panes.retain(|pane, ui| {
             moving == Some(pane)
-                || content::find_pane_content(workspace, pane)
-                    .is_some_and(|content| content.settings().is_some())
+                || settings_owner_matches(
+                    ui.over_chat.as_deref(),
+                    content::find_pane_content(workspace, pane),
+                )
         });
         let shown: Vec<(PaneId, SettingsSection)> = self
             .shown_content_panes()
@@ -2315,31 +2394,8 @@ impl CompiApp {
         for (pane_id, daemon) in shown {
             match self.settings.panes.get_mut(&pane_id) {
                 None => {
-                    let search =
-                        cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
-                    let events = settings_search_events(&pane_id, &search, cx);
-                    let theme_search =
-                        cx.new(|cx| InputState::new(window, cx).placeholder("Search themes"));
-                    let theme_events = theme_search_events(&pane_id, &theme_search, cx);
-                    let projects = ProjectFields::new(&pane_id, window, cx);
-                    self.settings.panes.insert(
-                        pane_id.clone(),
-                        SettingsPane {
-                            focus: cx.focus_handle(),
-                            search,
-                            theme_search,
-                            query: String::new(),
-                            section: daemon,
-                            persisted: daemon,
-                            sent: None,
-                            scroll: SettingsScroll::default(),
-                            grid: SettingsScroll::default(),
-                            grid_columns: std::cell::Cell::new(1),
-                            _events: events,
-                            _theme_events: theme_events,
-                            projects,
-                        },
-                    );
+                    let pane = SettingsPane::new(&pane_id, daemon, None, window, cx);
+                    self.settings.panes.insert(pane_id.clone(), pane);
                     if let Some(stop) = self.settings.pending.take() {
                         self.set_settings_focus(SettingsHost::Pane(pane_id.clone()), stop);
                     }
@@ -2661,7 +2717,7 @@ impl CompiApp {
                     return false;
                 };
                 if pane.theme_search.read(cx).value().is_empty() {
-                    self.settings_escape(&pane_id);
+                    self.settings_escape(&pane_id, window, cx);
                 } else {
                     pane.theme_search
                         .update(cx, |search, cx| search.set_value("", window, cx));
@@ -2692,7 +2748,7 @@ impl CompiApp {
 
     /// Escape cancels a theme preview or leaves a detail page first. Otherwise it
     /// moves the highlight to the section strip, then returns to the terminal.
-    pub(super) fn settings_escape(&mut self, pane_id: &PaneId) {
+    pub(super) fn settings_escape(&mut self, pane_id: &PaneId, window: &mut Window, cx: &mut App) {
         let host = SettingsHost::Pane(pane_id.clone());
         if self.theme_bar_shown(pane_id) {
             self.cancel_theme_preview();
@@ -2710,7 +2766,7 @@ impl CompiApp {
             .as_ref()
             .is_some_and(|focus| focus.host == host && matches!(focus.stop, Stop::Section(_)))
         {
-            self.leave_settings(pane_id);
+            self.leave_settings(pane_id, window, cx);
         } else if let Some(section) = self.settings.panes.get(pane_id).map(|pane| pane.section) {
             self.set_settings_focus(host, Stop::Section(section));
         }
@@ -2757,10 +2813,21 @@ impl CompiApp {
         }
     }
 
-    /// Returns the keyboard to the shell: a terminal showing Settings as its view shows
-    /// its shell again; else the terminal Settings was opened from, or another terminal
-    /// of the tab, takes it.
-    fn leave_settings(&mut self, pane_id: &PaneId) {
+    /// Return to the chat underneath this page, the terminal's shell, or another
+    /// terminal of the tab.
+    fn leave_settings(&mut self, pane_id: &PaneId, window: &mut Window, cx: &mut App) {
+        if self
+            .settings
+            .panes
+            .get(pane_id)
+            .is_some_and(|page| page.over_chat.is_some())
+        {
+            self.settings.panes.remove(pane_id);
+            if let Some(handle) = self.chat_keyboard(pane_id, window, cx) {
+                window.defer(cx, move |window, cx| window.focus(&handle, cx));
+            }
+            return;
+        }
         if self.escape_to_shell(pane_id) {
             return;
         }
@@ -2821,7 +2888,7 @@ impl CompiApp {
         let plain = !key.modifiers.control && !key.modifiers.alt && !key.modifiers.platform;
         let handled = if key.key == "escape" && plain {
             if self.popup.take().is_none() && !self.close_prompt_dropdown() {
-                self.settings_escape(pane_id);
+                self.settings_escape(pane_id, window, cx);
             }
             true
         } else if key.key == "f"
@@ -3661,6 +3728,11 @@ impl CompiApp {
     ) -> AnyElement {
         let colors = *self.colors();
         // Narrow panes give the title's room to the section icons.
+        let width = if pane.over_chat.is_some() {
+            width - 36.0
+        } else {
+            width
+        };
         let titled = width >= HEADER_TITLE_MIN_WIDTH;
         // The icons' room: the pane less the padding, the search icon and the gaps.
         let strip_room = width - 32.0 - 24.0 - 12.0;
@@ -3682,6 +3754,21 @@ impl CompiApp {
             .gap_3()
             .border_b_1()
             .border_color(color(colors.border))
+            .when(pane.over_chat.is_some(), |header| {
+                let back = pane_id.clone();
+                header.child(
+                    controls::icon_button(
+                        "settings-back-to-chat",
+                        IconName::CornerDownLeft,
+                        "Back to chat",
+                    )
+                    .header()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.leave_settings(&back, window, cx);
+                        cx.notify();
+                    })),
+                )
+            })
             .when(titled, |header| {
                 header.child(
                     div()
@@ -7282,6 +7369,31 @@ mod tests {
         rows_for(SettingsSection::Appearance, query)
             .map(|row| row.id)
             .collect()
+    }
+
+    #[test]
+    fn settings_visit_stays_with_its_live_chat_not_the_pane_slot() {
+        let mut chat = crate::chat::new_chat(
+            ChatHarness::Omp,
+            compi_protocol::ContentEnvironment::Host,
+            "/work".into(),
+            None,
+        );
+        let id = chat.id.clone();
+        for session in [None, Some("thread".into())] {
+            chat.session = session;
+            let content = PaneContent::Chat(chat.clone());
+            assert!(settings_owner_matches(Some(&id), Some(&content)));
+            assert!(!settings_owner_matches(
+                Some("another-chat"),
+                Some(&content)
+            ));
+            assert!(!settings_owner_matches(None, Some(&content)));
+        }
+        let standalone = PaneContent::Settings(SettingsContent::default());
+        assert!(!settings_owner_matches(Some(&id), Some(&standalone)));
+        assert!(settings_owner_matches(None, Some(&standalone)));
+        assert!(!settings_owner_matches(Some(&id), None));
     }
 
     #[test]

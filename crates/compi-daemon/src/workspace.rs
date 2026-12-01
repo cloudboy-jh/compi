@@ -114,7 +114,7 @@ enum ActorCommand {
         SyncSender<std::result::Result<(), ActorError>>,
     ),
     Mutate(
-        MutationRequest,
+        Box<MutationRequest>,
         SyncSender<std::result::Result<MutationReceipt, ActorError>>,
     ),
     Outcome(
@@ -224,7 +224,7 @@ impl WorkspaceActor {
     ) -> std::result::Result<MutationReceipt, ActorError> {
         let (reply, receive) = mpsc::sync_channel(1);
         self.sender
-            .try_send(ActorCommand::Mutate(mutation, reply))
+            .try_send(ActorCommand::Mutate(Box::new(mutation), reply))
             .map_err(queue_error)?;
         receive.recv().map_err(disconnected)?
     }
@@ -432,6 +432,7 @@ fn process_command(
         }
         ActorCommand::Subscribe(subscriber) => state.subscribers.push(subscriber),
         ActorCommand::Mutate(request, reply) => {
+            let request = *request;
             if state.stopping {
                 let _ = reply.send(Err(ActorError::new(
                     ErrorCode::Busy,
@@ -1431,6 +1432,13 @@ fn apply_mutation(
                     "pane {pane_id} shows {}; an update cannot change what kind of content it shows",
                     content_kind(current)
                 )));
+            }
+            if let (Some(before), Some(after)) = (current.chat(), content.chat())
+                && before.id == after.id
+                && before.worktree.is_some()
+                && (before.worktree != after.worktree || before.folder != after.folder)
+            {
+                return Err(invalid("The chat's worktree has changed.".into()));
             }
             affected_tabs.push(tab.id.clone());
             if current == content {
@@ -7501,6 +7509,7 @@ mod tests {
             prefer: None,
             session: None,
             worktree: None,
+            draft_location: None,
         }
     }
 

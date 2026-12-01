@@ -923,6 +923,21 @@ fn handle_connection(
                         send_error(&sink, Some(request_id), ErrorCode::InvalidRequest, &message)
                     }
                 },
+                ClientMessage::HandoffChat {
+                    chat,
+                    text,
+                    files,
+                    images,
+                    worktree,
+                    approval,
+                    picks,
+                } => answer_chat(
+                    &sink,
+                    request_id,
+                    crate::chat::hub().handoff(
+                        &manager, chat, text, files, images, worktree, approval, picks,
+                    ),
+                )?,
                 ClientMessage::SendChat {
                     chat,
                     text,

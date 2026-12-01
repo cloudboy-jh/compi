@@ -30,6 +30,7 @@ pub fn new_chat(
         prefer,
         session: None,
         worktree: None,
+        draft_location: None,
     }
 }
 

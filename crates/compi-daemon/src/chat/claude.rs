@@ -2088,6 +2088,7 @@ mod tests {
                 prefer: None,
                 session: None,
                 worktree: None,
+                draft_location: None,
             },
             instance: None,
             inner: std::sync::Mutex::new(Inner::default()),

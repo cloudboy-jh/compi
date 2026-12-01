@@ -35,6 +35,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod acp;
 mod claude;
 mod codex;
+mod handoff;
 mod launch;
 mod login;
 mod opencode;
@@ -71,6 +72,8 @@ pub(crate) const WSL_EXE: &str = r"C:\Windows\System32\wsl.exe";
 #[derive(Default)]
 pub struct ChatHub {
     chats: Mutex<HashMap<String, Arc<Chat>>>,
+    /// First sends for one draft cannot create competing worktrees.
+    handoffs: Mutex<std::collections::HashSet<String>>,
     status: ChatStatusHub,
     /// The daemon's instance, which harnesses get as a terminal's shell does.
     instance: OnceLock<Option<String>>,
@@ -103,34 +106,42 @@ impl ChatHub {
         picks: ChatPicks,
         surface: Option<SurfaceId>,
     ) -> (ChatState, mpsc::Receiver<ChatEvent>) {
-        let running = lock(&self.chats).get(&content.id).cloned();
-        let chat = match running {
-            Some(chat) => chat,
-            None => {
-                let thread = self.threads.load(&content.id);
-                lock(&self.chats)
-                    .entry(content.id.clone())
-                    .or_insert_with(|| {
-                        let instance = self.instance.get().cloned().flatten();
-                        Chat::start(
-                            content.clone(),
-                            instance,
-                            approval,
-                            picks.clone(),
-                            surface.clone(),
-                            thread,
-                        )
-                    })
-                    .clone()
-            }
-        };
+        let mut chats = lock(&self.chats);
+        let chat = self.get_or_start(&mut chats, content, approval, &picks, surface.clone());
         let mut inner = chat.lock();
+        drop(chats);
         inner.approval = approval;
         inner.picks = picks;
         inner.show_on(surface);
         let (sender, receiver) = mpsc::channel();
         inner.watchers.push(sender);
         (fit(inner.state.clone(), WATCH_STATE_BYTES), receiver)
+    }
+
+    fn get_or_start(
+        &self,
+        chats: &mut HashMap<String, Arc<Chat>>,
+        content: &ChatContent,
+        approval: ChatApproval,
+        picks: &ChatPicks,
+        surface: Option<SurfaceId>,
+    ) -> Arc<Chat> {
+        match chats.get(&content.id) {
+            Some(chat) => chat.clone(),
+            None => {
+                let thread = self.threads.load(&content.id);
+                let chat = Chat::start(
+                    content.clone(),
+                    self.instance.get().cloned().flatten(),
+                    approval,
+                    picks.clone(),
+                    surface,
+                    thread,
+                );
+                chats.insert(content.id.clone(), chat.clone());
+                chat
+            }
+        }
     }
 
     /// Program status of every chat.
@@ -1242,6 +1253,9 @@ impl Chat {
         prompt.check()?;
         let harness = self.content.harness.name();
         let mut inner = self.lock();
+        if inner.closed {
+            return Err("The chat was closed before the message was sent.".into());
+        }
         let steer = delivery == ChatDelivery::Steer;
         // An agent that takes prompts only as turns of their own queues a steer.
         let steer_now = inner
@@ -3001,6 +3015,7 @@ mod tests {
                 prefer: None,
                 session: None,
                 worktree: None,
+                draft_location: None,
             })
         };
         let layout = LayoutNode::Split {
@@ -3884,6 +3899,7 @@ mod tests {
                 prefer: None,
                 session: None,
                 worktree: None,
+                draft_location: None,
             },
             instance: None,
             inner: Mutex::new(Inner {
@@ -4051,6 +4067,7 @@ mod tests {
             prefer: None,
             session: Some("s1".into()),
             worktree: None,
+            draft_location: None,
         }
     }
 

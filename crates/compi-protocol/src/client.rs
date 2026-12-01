@@ -840,7 +840,13 @@ impl DaemonClient {
     /// `EditQueuedChat`, `CancelChat`, `AnswerChatPermission`, `AnswerChatQuestion`,
     /// `SetChatOption`, `ResumeChat` or `RestartChat`.
     pub fn chat_request(&mut self, message: ClientMessage) -> Result<()> {
-        match self.request_bounded(message, Duration::from_secs(10))? {
+        // A first send can run Git checkout hooks, just like an explicit GitWrite.
+        let reply = if matches!(&message, ClientMessage::HandoffChat { .. }) {
+            self.request(message)
+        } else {
+            self.request_bounded(message, Duration::from_secs(10))
+        }?;
+        match reply {
             ServerMessage::ChatAccepted => Ok(()),
             message => Err(unexpected_response(message)),
         }

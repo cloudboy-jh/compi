@@ -230,6 +230,22 @@ fn work_folder(environment: &ContentEnvironment, path: &str) -> Result<String, F
     Ok(root.shell)
 }
 
+/// The repository containing a draft, in the draft's own path syntax.
+pub(crate) fn repository(
+    environment: &ContentEnvironment,
+    path: &str,
+) -> Result<Option<String>, Failure> {
+    let folder = work_folder(environment, path)?;
+    let site = Site::of(environment, &folder);
+    let top = git(
+        &site.environment,
+        &site.folder,
+        TOP_LEVEL,
+        MAX_TOP_LEVEL_BYTES,
+    )?;
+    Ok(top_level(top, environment, &site, &folder)?.map(|(repo, _)| repo))
+}
+
 /// The repository top level from `TOP_LEVEL` run at `site` for the request's `folder`: `repo`
 /// in the request's environment and `work_tree` where git runs. `None` when `folder` is not
 /// inside a Git work tree.

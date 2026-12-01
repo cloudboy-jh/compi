@@ -1578,6 +1578,7 @@ mod tests {
                 prefer: None,
                 session: Some("01a1bc23-56d5".into()),
                 worktree: None,
+                draft_location: None,
             }),
         };
         let terminal = LayoutNode::terminal(PaneId::new("pane-1"), SurfaceId::new("surface-1"));

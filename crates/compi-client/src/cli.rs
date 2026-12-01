@@ -248,6 +248,8 @@ fn wants_json(raw: &[String]) -> bool {
                 | "--color"
                 | "--into"
                 | "--agent"
+                | "--folder"
+                | "--prompt"
         ) {
             args.next();
         }
@@ -461,7 +463,7 @@ fn parse(raw: &[String]) -> std::result::Result<Options, CliError> {
             }
             "--cwd" | "--name" | "--panes" | "--layout" | "--index" | "--cols" | "--rows"
             | "--text" | "--key" | "--scope" | "--format" | "--history" | "--search"
-            | "--source" | "--color" | "--into" | "--agent" => {
+            | "--source" | "--color" | "--into" | "--agent" | "--folder" | "--prompt" => {
                 let value = iterator
                     .next()
                     .ok_or_else(|| CliError::usage(format!("{arg} requires a value")))?
@@ -1808,7 +1810,8 @@ fn validate(
         ("monitor", _) => (1, 2, &["--source"], &[]),
         ("files" | "edit" | "settings", _) => (1, 2, &[], &[]),
         ("browse", _) => (1, 2, &[], &["--down"]),
-        ("chat", _) => (1, 1, &["--agent"], &[]),
+        ("chat", None) => (1, 1, &["--agent", "--folder", "--prompt"], &[]),
+        ("chat", Some("send")) => (4, 4, &[], &[]),
         ("threads", None) => (1, 1, &[], &[]),
         ("threads", Some("delete")) => (3, 3, &[], &[]),
         ("notes", Some("search" | "backlinks")) => (3, 4, &[], &[]),
@@ -1875,6 +1878,9 @@ fn validate(
         .is_some_and(|agent| compi_protocol::chat::ChatHarness::parse(agent).is_none())
     {
         return Err(chat::unknown_agent());
+    }
+    if command == "chat" {
+        chat::validate_handoff(options)?;
     }
     if command == "pane" && action == Some("capture") {
         if options
@@ -2119,6 +2125,9 @@ mod tests {
         let options = parse(&args).unwrap();
         assert_eq!(options.values["--text"], "--json");
         assert!(!options.json);
+        let args = ["chat", "--folder", ".", "--prompt", "--json"].map(str::to_owned);
+        assert!(!wants_json(&args));
+        assert_eq!(parse(&args).unwrap().values["--prompt"], "--json");
     }
     #[test]
     fn conflicting_explicit_target_flags_are_rejected() {
@@ -2240,7 +2249,7 @@ mod tests {
         }
     }
     #[test]
-    fn chat_takes_only_an_agent() {
+    fn chat_validates_open_and_handoff_arguments() {
         for accepted in [
             &["chat"][..],
             &["--json", "chat"],
@@ -2248,6 +2257,18 @@ mod tests {
             &["chat", "--agent", "claude"],
             &["chat", "--agent", "omp"],
             &["chat", "--agent", "codex"],
+            &["chat", "send", "chat-123", "Look at these changes"],
+            &["chat", "send", "chat-123", "--", "--json"],
+            &[
+                "chat",
+                "--folder",
+                "../my project",
+                "--prompt",
+                "First prompt",
+            ],
+            &[
+                "chat", "--prompt", "--json", "--folder", ".", "--agent", "codex",
+            ],
         ] {
             assert!(validated(accepted).is_ok(), "{accepted:?}");
         }
@@ -2256,6 +2277,14 @@ mod tests {
             &["chat", "--down"],
             &["chat", "--agent", "nonesuch"],
             &["chat", "--agent"],
+            &["chat", "--folder", "."],
+            &["chat", "--prompt", "alone"],
+            &["chat", "--folder", "", "--prompt", "go"],
+            &["chat", "--folder", ".", "--prompt", " \t"],
+            &["chat", "send", "chat-123"],
+            &["chat", "send", "", "go"],
+            &["chat", "send", "chat-123", " "],
+            &["chat", "send", "chat-123", "go", "--agent", "omp"],
         ] {
             assert_eq!(validated(rejected).unwrap_err().exit, 2, "{rejected:?}");
         }
@@ -2618,6 +2647,7 @@ mod tests {
             prefer: None,
             session: None,
             worktree: None,
+            draft_location: None,
         });
         let row = content_row(&session, &tab, &PaneId::new("chat"), &chat);
         assert_eq!(row["type"], "chat");

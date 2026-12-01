@@ -422,6 +422,27 @@ pub fn unnamed_worktree_branch(folder: &str, branch: &str) -> bool {
         && branch.strip_prefix("compi/") == Some(id)
 }
 
+/// An explicit picker choice on a draft; absent means follow the project's default.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum DraftLocation {
+    Local,
+    Worktree { base: Option<String> },
+}
+
+/// First-send checkout for a Git draft. The outer `None` is Local; a worktree
+/// uses HEAD unless its picker explicitly saved a base branch.
+pub fn draft_worktree_base(
+    location: Option<&DraftLocation>,
+    default_worktree: bool,
+) -> Option<Option<&str>> {
+    match location {
+        Some(DraftLocation::Local) => None,
+        Some(DraftLocation::Worktree { base }) => Some(base.as_deref()),
+        None => default_worktree.then_some(None),
+    }
+}
+
 /// A chat pane's persisted identity: the agent, its folder and environment, and once the
 /// harness made one, its session, kept so the chat can be resumed once the daemon restarts.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -443,6 +464,8 @@ pub struct ChatContent {
     /// The Git worktree created for this thread, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<ChatWorktree>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_location: Option<DraftLocation>,
 }
 
 impl ChatContent {
@@ -469,6 +492,11 @@ impl ChatContent {
         }
         if self.folder.is_empty() || self.folder.len() > crate::MAX_DIRECTORY_PATH_BYTES {
             return Err("chat folder is empty or too long".into());
+        }
+        if let Some(DraftLocation::Worktree { base: Some(base) }) = &self.draft_location
+            && !crate::is_revision(base)
+        {
+            return Err("invalid worktree base".into());
         }
         if let Some(worktree) = &self.worktree {
             if worktree.repo.is_empty() || worktree.repo.len() > crate::MAX_DIRECTORY_PATH_BYTES {
@@ -1417,6 +1445,7 @@ mod tests {
             prefer: None,
             session: None,
             worktree: None,
+            draft_location: None,
         };
         assert!(chat("chat-01ab").validate().is_ok());
         assert!(chat("").validate().is_err());

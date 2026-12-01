@@ -3520,7 +3520,11 @@ impl CompiApp {
             .workspace
             .as_ref()
             .and_then(|workspace| find_pane_content(workspace, &pane_id));
-        let settings = pane_content.is_some_and(|content| content.settings().is_some());
+        let chat = pane_content.and_then(PaneContent::chat);
+        let visiting_settings =
+            chat.is_some_and(|chat| self.settings_over_chat(&pane_id, &chat.id));
+        let settings =
+            visiting_settings || pane_content.is_some_and(|content| content.settings().is_some());
         let monitor = pane_content.is_some_and(PaneContent::is_monitor);
         let menu_id = pane_id.clone();
         let focus_id = pane_id.clone();
@@ -3571,7 +3575,7 @@ impl CompiApp {
                 pane_content.and_then(|content| content.browser()),
                 |pane, browser| pane.child(self.render_browser_body(&pane_id, &browser.url, cx)),
             )
-            .when_some(pane_content.and_then(PaneContent::chat), |pane, chat| {
+            .when_some(chat.filter(|_| !visiting_settings), |pane, chat| {
                 pane.child(self.render_chat_pane(&pane_id, chat, cx))
             })
             .when_some(

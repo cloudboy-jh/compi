@@ -426,6 +426,10 @@ pub fn project_from_key(key: &str) -> Option<compi_protocol::Project> {
 /// distribution (`\\wsl.localhost\Ubuntu\x`) is that WSL folder. Windows folders compare
 /// without case.
 pub fn project_folder_key(project: &compi_protocol::Project) -> String {
+    folder_key(&project.environment, &project.root)
+}
+
+fn folder_key(environment: &compi_protocol::ContentEnvironment, root: &str) -> String {
     use compi_protocol::ContentEnvironment;
     fn trimmed(path: &str, separator: char) -> &str {
         let trimmed = path.trim_end_matches(separator);
@@ -435,8 +439,7 @@ pub fn project_folder_key(project: &compi_protocol::Project) -> String {
     let linux = |distribution: &str, path: &str| {
         format!("wsl:{}:{}", distribution.to_lowercase(), trimmed(path, '/'))
     };
-    let root = project.root.as_str();
-    match &project.environment {
+    match environment {
         ContentEnvironment::Host => {
             let share = ["\\\\wsl.localhost\\", "\\\\wsl$\\"]
                 .iter()
@@ -479,7 +482,11 @@ pub fn folder_in_project(
     folder: &compi_protocol::Project,
 ) -> bool {
     let (root, inner) = (project_folder_key(project), project_folder_key(folder));
-    inner.strip_prefix(&root).is_some_and(|rest| {
+    contains_folder_key(&root, &inner)
+}
+
+fn contains_folder_key(root: &str, folder: &str) -> bool {
+    folder.strip_prefix(root).is_some_and(|rest| {
         rest.is_empty() || rest.starts_with(['/', '\\']) || root.ends_with(['/', '\\'])
     })
 }
@@ -1545,6 +1552,38 @@ impl LoadedConfig {
             .unwrap_or(self.chat_agent)
     }
 
+    /// The starting checkout before the draft chooses Local or Worktree.
+    pub fn new_thread_worktree(
+        &self,
+        project: Option<&compi_protocol::Project>,
+    ) -> ChatWorktreeMode {
+        project
+            .and_then(|project| self.projects.get(&self.project_settings_key(project)))
+            .and_then(|settings| settings.worktree)
+            .unwrap_or(self.chat_worktree)
+    }
+
+    /// A new session remembers the harness's picks, with the project's model for its agent.
+    pub fn new_session_picks(
+        &self,
+        harness: ChatHarness,
+        project: Option<&compi_protocol::Project>,
+    ) -> ChatPicks {
+        let mut picks = self
+            .chat_models
+            .get(&harness)
+            .map(|models| models.picks.clone())
+            .unwrap_or_default();
+        if let Some(settings) =
+            project.and_then(|project| self.projects.get(&self.project_settings_key(project)))
+            && settings.agent.unwrap_or(self.chat_agent) == harness
+            && let Some(model) = &settings.model
+        {
+            picks.model = Some(model.clone());
+        }
+        picks
+    }
+
     /// The key `[projects]` keeps `project` under: its own (`project_key`), unless a
     /// project is kept for the same folder under another name (`project_folder_key`).
     pub fn project_settings_key(&self, project: &compi_protocol::Project) -> String {
@@ -1573,6 +1612,50 @@ impl LoadedConfig {
             .contains_key(&key)
             .then(|| project_from_key(&key))
             .flatten()
+    }
+
+    /// The project whose defaults a chat uses. A split or terminal view can start a
+    /// draft in a different project without changing the enclosing tab's project.
+    /// Compare folder identities, but keep the original execution path on the chat.
+    pub fn chat_project(
+        &self,
+        environment: &compi_protocol::ContentEnvironment,
+        folder: &str,
+        tab: Option<&compi_protocol::Project>,
+    ) -> compi_protocol::Project {
+        let folder = folder_key(environment, folder);
+        let closest = self
+            .projects
+            .iter()
+            .filter_map(|(key, settings)| {
+                if settings.archived {
+                    return None;
+                }
+                let project = project_from_key(key)?;
+                let root = project_folder_key(&project);
+                contains_folder_key(&root, &folder).then_some((root.len(), key, project))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(a.1)));
+        if let Some((_, _, project)) = closest {
+            return project;
+        }
+        let home = self.home_project();
+        if folder != project_folder_key(&home)
+            && let Some(tab) = tab
+        {
+            // The daemon can identify a tab's project through a filesystem alias the
+            // lexical folder comparison above cannot resolve (notably WSL symlinks).
+            let key = self.project_settings_key(tab);
+            if self
+                .projects
+                .get(&key)
+                .is_some_and(|settings| !settings.archived)
+                && let Some(project) = project_from_key(&key)
+            {
+                return project;
+            }
+        }
+        home
     }
 
     /// The Home project: the Start folder (`[shell] working_directory`), else this
@@ -4340,6 +4423,8 @@ mod tests {
             ProjectSettings {
                 saved: true,
                 agent: Some(ChatHarness::Codex),
+                model: Some("project-model".into()),
+                worktree: Some(ChatWorktreeMode::Worktree),
                 ..ProjectSettings::default()
             },
         );
@@ -4353,11 +4438,74 @@ mod tests {
         assert_eq!(loaded.kept_project(&tab), Some(saved.clone()));
         assert_eq!(loaded.project_settings_key(&tab), project_key(&saved));
         assert_eq!(loaded.new_thread_agent(Some(&tab)), ChatHarness::Codex);
+        assert_eq!(
+            loaded.new_thread_worktree(Some(&tab)),
+            ChatWorktreeMode::Worktree
+        );
+        assert_eq!(
+            loaded
+                .new_session_picks(ChatHarness::Codex, Some(&tab))
+                .model
+                .as_deref(),
+            Some("project-model")
+        );
+        assert_eq!(
+            loaded.new_session_picks(ChatHarness::Omp, Some(&tab)).model,
+            None
+        );
         let elsewhere = wsl("/home/me/compi");
         assert_eq!(loaded.kept_project(&elsewhere), None);
         assert_eq!(
             loaded.project_settings_key(&elsewhere),
             project_key(&elsewhere)
+        );
+    }
+
+    #[test]
+    fn draft_defaults_follow_the_picked_project_not_the_enclosing_tab() {
+        use compi_protocol::{ContentEnvironment, Project};
+        let mut loaded = LoadedConfig::default();
+        let parent = Project {
+            environment: ContentEnvironment::Host,
+            root: r"C:\src".into(),
+        };
+        let project = Project {
+            environment: ContentEnvironment::Host,
+            root: r"C:\src\app".into(),
+        };
+        let elsewhere = Project {
+            environment: ContentEnvironment::Host,
+            root: r"D:\other".into(),
+        };
+        for (saved, mode) in [
+            (&parent, ChatWorktreeMode::Local),
+            (&project, ChatWorktreeMode::Worktree),
+            (&elsewhere, ChatWorktreeMode::Local),
+        ] {
+            loaded.projects.insert(
+                project_key(saved),
+                ProjectSettings {
+                    saved: true,
+                    worktree: Some(mode),
+                    ..Default::default()
+                },
+            );
+        }
+        // A terminal in the other project holds a draft in a WSL subfolder of app.
+        let environment = ContentEnvironment::Wsl {
+            distribution: "Ubuntu".into(),
+        };
+        let picked = loaded.chat_project(&environment, "/mnt/c/src/APP/crates", Some(&elsewhere));
+        assert_eq!(picked, project);
+        assert_eq!(
+            loaded.new_thread_worktree(Some(&picked)),
+            ChatWorktreeMode::Worktree
+        );
+        let sibling = loaded.chat_project(&environment, "/mnt/c/src/application", None);
+        assert_eq!(sibling, parent);
+        assert_eq!(
+            loaded.new_thread_worktree(Some(&sibling)),
+            ChatWorktreeMode::Local
         );
     }
 
