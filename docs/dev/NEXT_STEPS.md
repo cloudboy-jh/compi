@@ -2,11 +2,11 @@
 
 Open work only. Product scope and order live in the vault's `feat and bugs.md`; shipped work and its checks are in [Completed work](COMPLETED.md) and [release notes](../user/release-notes.md). Release steps: [Release flow](RELEASE-FLOW.md).
 
-Latest public release: [0.9.5](https://github.com/cloudboy-jh/compi/releases/tag/v0.9.5), daemon protocol 44, workspace format 11. 0.9.6 (thread worktrees, spinner styles; daemon protocol 45) is a checked, unpublished draft from tag `v0.9.6` (`d781789`): Release and Core CI passed on all platforms.
+Latest public release: [0.9.6](https://github.com/cloudboy-jh/compi/releases/tag/v0.9.6) (tag `v0.9.6`, `d781789`, published 2026-11-30), daemon protocol 45, workspace format 11. Read back: 12 assets; signed Windows metadata with version 0.9.6, protocol 45, qualified daemon 0.9.6.
 
 ## Next
 
-- **Publish 0.9.6** when ready: the draft holds 12 assets and signed metadata. Before or right after, run two agents at once in worktree threads of one repository in a live build.
+- **Two agents at once in worktree threads** of one repository on the installed 0.9.6; only the `git::worktree` test covers it so far.
 - **Pi native chat** is likely next. Add its RPC driver through the [agent recipe](ADDING_AN_AGENT.md), check it on Windows and WSL, and only show controls its driver supports.
 
 ## Release follow-through
