@@ -10,7 +10,7 @@
 //! a chat on a saved session starts Claude Code on it (`--resume`). Claude Code's
 //! sessions are its files (`store`). A thinking level is a start option only, so
 //! changing it starts Claude Code again on the session.
-mod store;
+pub(super) mod store;
 
 use super::launch::Arg;
 use super::{Chat, Driver, Inner, Prompt, Wire, head, new_agent, now_ms, settle, short_line, tail};
@@ -1039,7 +1039,7 @@ pub(super) fn list_sessions(
     thread::Builder::new()
         .name("compi-chat-sessions".into())
         .spawn(move || {
-            let _ = reply.send(Ok(store::list(&folder)));
+            let _ = reply.send(Ok(store::list(&folder, &store::CLAUDE)));
         })
         .map_err(|error| format!("Couldn't list {harness}'s sessions: {error}"))?;
     Ok(receiver)

@@ -121,11 +121,11 @@ mod tests {
     fn agent_lists_name_every_agent() {
         assert_eq!(
             agent_list(|agent| agent.program.to_owned()),
-            "omp, claude, codex or opencode"
+            "omp, claude, codex, opencode or pi"
         );
         assert_eq!(
             agent_list(|agent| format!("\"{}\"", agent.program)),
-            "\"omp\", \"claude\", \"codex\" or \"opencode\""
+            "\"omp\", \"claude\", \"codex\", \"opencode\" or \"pi\""
         );
     }
 

@@ -22,9 +22,7 @@
 #[cfg(windows)]
 use super::not_installed;
 use compi_protocol::ContentEnvironment;
-#[cfg(windows)]
-use compi_protocol::chat::WindowsProgram;
-use compi_protocol::chat::{AgentEntry, AgentProgram, ChatContent, ChatHarness};
+use compi_protocol::chat::{AgentEntry, AgentProgram, ChatContent, ChatHarness, WindowsProgram};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -41,10 +39,10 @@ const LOGIN_COMMAND: &str = r#"exec /bin/sh -c "$COMPI_CHAT_COMMAND""#;
 const SCRIPT_START: &str = r#"unset COMPI_CHAT_COMMAND; PATH="$HOME/.compi/shell:$PATH""#;
 /// What a launch script does before it starts a Linux program: its `bash -c` commands
 /// go through Compi's hook, after the user's own `BASH_ENV`.
-const LINUX_START: &str = r#"unset COMPI_AGENT_WINDOWS COMPI_AGENT_WINDOWS_NOTE COMPI_AGENT_WINDOWS_BASH COMPI_AGENT_WSLENV; if [ -f "$HOME/.compi/shell/compi-agent.sh" ]; then export COMPI_USER_BASH_ENV="${BASH_ENV-}" BASH_ENV="$HOME/.compi/shell/compi-agent.sh"; fi"#;
+const LINUX_START: &str = r#"unset COMPI_AGENT_WINDOWS COMPI_AGENT_WINDOWS_NOTE COMPI_AGENT_WINDOWS_BASH COMPI_AGENT_WSLENV COMPI_AGENT_WINDOWS_SCRIPT; if [ -f "$HOME/.compi/shell/compi-agent.sh" ]; then export COMPI_USER_BASH_ENV="${BASH_ENV-}" BASH_ENV="$HOME/.compi/shell/compi-agent.sh"; fi"#;
 /// What a launch script does before it starts a Windows program: it gets the Windows
 /// note, and Compi's variables reach it (`WSLENV`).
-const WINDOWS_START: &str = r#"COMPI_AGENT_NOTE=${COMPI_AGENT_WINDOWS_NOTE-}; export COMPI_AGENT_NOTE WSLENV="${WSLENV:+$WSLENV:}$COMPI_AGENT_WSLENV"; unset COMPI_AGENT_WINDOWS COMPI_AGENT_WINDOWS_NOTE COMPI_AGENT_WINDOWS_BASH COMPI_AGENT_WSLENV"#;
+const WINDOWS_START: &str = r#"COMPI_AGENT_NOTE=${COMPI_AGENT_WINDOWS_NOTE-}; export COMPI_AGENT_NOTE WSLENV="${WSLENV:+$WSLENV:}$COMPI_AGENT_WSLENV"; unset COMPI_AGENT_WINDOWS COMPI_AGENT_WINDOWS_NOTE COMPI_AGENT_WINDOWS_BASH COMPI_AGENT_WSLENV COMPI_AGENT_WINDOWS_SCRIPT"#;
 /// The start of the line a launch script writes before the program's output:
 /// `linux|windows <folder>`.
 pub(super) const LAUNCH_MARK: &str = "\u{1e}compi-agent ";
@@ -126,7 +124,7 @@ pub(super) struct Prepared {
     pub(super) windows_note: Option<String>,
     /// The agent's Windows program.
     #[cfg(windows)]
-    windows_program: Option<std::path::PathBuf>,
+    windows_program: Option<WindowsCommand>,
     /// Compi's agent shell, for a Windows program in a WSL chat.
     #[cfg(windows)]
     agent_shell: Option<std::path::PathBuf>,
@@ -255,12 +253,14 @@ pub(super) fn prepare(content: &ChatContent) -> Prepared {
 }
 
 /// The launch script of `entry`'s agent: it runs its Linux program with `args`, else
-/// the Windows one `COMPI_AGENT_WINDOWS` names, exiting 127 when there is neither; with
-/// `locate`, it only succeeds when there is a Linux one. A Linux program is looked for
-/// on the search path, then where its installers put it, never in the Windows folders
-/// WSL appends to the search path. Only the Windows program gets Compi's agent shell
-/// (`COMPI_AGENT_WINDOWS_BASH`) in its variable (`AgentEntry::windows_bash`), which can
-/// be one a Linux program reads too (OpenCode's `SHELL`).
+/// the Windows one `COMPI_AGENT_WINDOWS` names (with the script
+/// `COMPI_AGENT_WINDOWS_SCRIPT` names first, for an agent npm installs as a Node
+/// script), exiting 127 when there is neither; with `locate`, it only succeeds when there
+/// is a Linux one. A Linux program is looked for on the search path, then where its
+/// installers put it, never in the Windows folders WSL appends to the search path. Only
+/// the Windows program gets Compi's agent shell (`COMPI_AGENT_WINDOWS_BASH`) in its
+/// variable (`AgentEntry::windows_bash`), which can be one a Linux program reads too
+/// (OpenCode's `SHELL`).
 fn script(entry: &AgentEntry, args: &[Arg], locate: bool) -> String {
     launch_script(entry, args, locate, true)
 }
@@ -297,8 +297,18 @@ fn launch_script(entry: &AgentEntry, args: &[Arg], locate: bool, linux: bool) ->
             r#"if [ -n "${{COMPI_AGENT_WINDOWS_BASH-}}" ]; then export {variable}="$COMPI_AGENT_WINDOWS_BASH"; fi; "#
         )
     });
+    // `WINDOWS_START` unsets the variable naming the script, so it is kept first.
+    let (keep_script, script) = if entry
+        .windows
+        .iter()
+        .any(|place| matches!(place, WindowsProgram::NpmScript(_)))
+    {
+        (r#"script=$COMPI_AGENT_WINDOWS_SCRIPT; "#, r#" "$script""#)
+    } else {
+        ("", "")
+    };
     format!(
-        r#"{SCRIPT_START}; {find}; if [ -n "$found" ]; then {LINUX_START}; printf '\036compi-agent linux %s\n' "$PWD"; exec "$found"{linux}; elif [ -n "${{COMPI_AGENT_WINDOWS-}}" ] && program=$(wslpath -u "$COMPI_AGENT_WINDOWS"); then {bash}{WINDOWS_START}; printf '\036compi-agent windows %s\n' "$(wslpath -w "$PWD")"; exec "$program"{windows}; else exit 127; fi"#
+        r#"{SCRIPT_START}; {find}; if [ -n "$found" ]; then {LINUX_START}; printf '\036compi-agent linux %s\n' "$PWD"; exec "$found"{linux}; elif [ -n "${{COMPI_AGENT_WINDOWS-}}" ] && program=$(wslpath -u "$COMPI_AGENT_WINDOWS"); then {keep_script}{bash}{WINDOWS_START}; printf '\036compi-agent windows %s\n' "$(wslpath -w "$PWD")"; exec "$program"{script}{windows}; else exit 127; fi"#
     )
 }
 
@@ -328,8 +338,7 @@ pub(super) fn command(
         #[cfg(windows)]
         ContentEnvironment::Host => match (&prepared.windows_program, &prepared.fallback) {
             (Some(program), _) => {
-                use std::os::windows::process::CommandExt as _;
-                let mut command = Command::new(program);
+                let mut command = program.command();
                 for arg in args {
                     match arg {
                         Arg::Word(word) => {
@@ -340,7 +349,6 @@ pub(super) fn command(
                 }
                 command
                     .current_dir(&content.folder)
-                    .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0)
                     .envs(environment.iter().map(|(key, value)| (*key, value)));
                 // The CLI's folder comes first on the search path, as in a PowerShell pane.
                 if let Some((_, cli)) = environment.iter().find(|(key, _)| *key == "COMPI_CLI")
@@ -374,7 +382,13 @@ pub(super) fn command(
         #[cfg(windows)]
         ContentEnvironment::Wsl { distribution } => {
             if let Some(program) = &prepared.windows_program {
-                environment.push(("COMPI_AGENT_WINDOWS", program.display().to_string()));
+                environment.push(("COMPI_AGENT_WINDOWS", program.program.display().to_string()));
+                environment.extend(
+                    program
+                        .script
+                        .as_ref()
+                        .map(|script| ("COMPI_AGENT_WINDOWS_SCRIPT", script.display().to_string())),
+                );
                 environment.extend(
                     prepared
                         .windows_note
@@ -501,11 +515,8 @@ pub(super) fn default_distribution() -> Option<String> {
 pub(super) fn windows_install(harness: ChatHarness) -> Option<AgentProgram> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt as _;
-        let mut command = Command::new(windows_program(harness.entry())?);
-        command
-            .arg("--version")
-            .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+        let mut command = windows_program(harness.entry())?.command();
+        command.arg("--version");
         Some(AgentProgram {
             version: output_within(command, LOOKUP_TIMEOUT)
                 .as_deref()
@@ -612,13 +623,10 @@ pub(super) fn side_command(
     if windows {
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt as _;
-            let program = windows_program(entry)
-                .ok_or_else(|| format!("{} isn't installed on Windows.", entry.name))?;
-            let mut command = Command::new(program);
-            command
-                .args(args)
-                .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+            let mut command = windows_program(entry)
+                .ok_or_else(|| format!("{} isn't installed on Windows.", entry.name))?
+                .command();
+            command.args(args);
             if let Some(home) = std::env::var_os("USERPROFILE") {
                 command.current_dir(home);
             }
@@ -735,11 +743,34 @@ fn wsl_arguments(
     args
 }
 
+/// An agent's Windows program as it runs: the program, and for an agent npm installs as
+/// a Node script (`WindowsProgram::NpmScript`), that script, which `node.exe` runs.
+#[cfg(windows)]
+#[derive(Debug)]
+struct WindowsCommand {
+    program: std::path::PathBuf,
+    script: Option<std::path::PathBuf>,
+}
+
+#[cfg(windows)]
+impl WindowsCommand {
+    /// The program, without a window, its script first when it has one.
+    fn command(&self) -> Command {
+        use std::os::windows::process::CommandExt as _;
+        let mut command = Command::new(&self.program);
+        command
+            .args(&self.script)
+            .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+        command
+    }
+}
+
 /// The agent's Windows program: the first of its entry's places that has it. npm's
 /// global folder is the one its launcher (`<program>.cmd`) is in on the search path,
-/// else `%APPDATA%\npm`; the launcher itself never runs.
+/// else `%APPDATA%\npm`; the launcher itself never runs. A Node script runs with the
+/// `node.exe` in that folder, else the one on the search path, as the launcher would.
 #[cfg(windows)]
-fn windows_program(entry: &AgentEntry) -> Option<std::path::PathBuf> {
+fn windows_program(entry: &AgentEntry) -> Option<WindowsCommand> {
     use std::path::PathBuf;
     let path: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect())
@@ -755,18 +786,32 @@ fn windows_program(entry: &AgentEntry) -> Option<std::path::PathBuf> {
         file.is_file().then_some(file)
     };
     let launcher = format!("{}.cmd", entry.program);
+    let npm_folders = || {
+        let launcher_folder =
+            on_path(&launcher).and_then(|launcher| launcher.parent().map(PathBuf::from));
+        let app_data = std::env::var_os("APPDATA").map(|folder| PathBuf::from(folder).join("npm"));
+        launcher_folder.into_iter().chain(app_data)
+    };
+    let program = |program: PathBuf| WindowsCommand {
+        program,
+        script: None,
+    };
     entry.windows.iter().find_map(|place| match place {
-        WindowsProgram::Path(file) => on_path(file),
+        WindowsProgram::Path(file) => on_path(file).map(program),
         WindowsProgram::Home(relative) => {
-            under(PathBuf::from(std::env::var_os("USERPROFILE")?), relative)
+            under(PathBuf::from(std::env::var_os("USERPROFILE")?), relative).map(program)
         }
-        WindowsProgram::Npm(relative) => on_path(&launcher)
-            .and_then(|launcher| launcher.parent().map(PathBuf::from))
-            .and_then(|folder| under(folder, relative))
-            .or_else(|| {
-                let folder = PathBuf::from(std::env::var_os("APPDATA")?).join("npm");
-                under(folder, relative)
-            }),
+        WindowsProgram::Npm(relative) => npm_folders()
+            .find_map(|folder| under(folder, relative))
+            .map(program),
+        WindowsProgram::NpmScript(relative) => npm_folders().find_map(|folder| {
+            let script = under(folder.clone(), relative)?;
+            let node = under(folder, "node.exe").or_else(|| on_path("node.exe"))?;
+            Some(WindowsCommand {
+                program: node,
+                script: Some(script),
+            })
+        }),
     })
 }
 
@@ -834,6 +879,19 @@ mod tests {
         );
         // The script travels in a variable, so its single quotes reach the shell as typed.
         assert!(!LOGIN_COMMAND.contains('\''));
+    }
+
+    #[test]
+    fn a_node_script_s_windows_program_runs_it_first() {
+        let pi = script(
+            ChatHarness::Pi.entry(),
+            &[Arg::word("--mode"), Arg::word("rpc")],
+            false,
+        );
+        assert!(pi.contains(r#"exec "$found" --mode rpc; elif"#));
+        // The script's variable is kept before `WINDOWS_START` unsets it.
+        assert!(pi.contains(r#"then script=$COMPI_AGENT_WINDOWS_SCRIPT; COMPI_AGENT_NOTE="#));
+        assert!(pi.ends_with(r#"exec "$program" "$script" --mode rpc; else exit 127; fi"#));
     }
 
     #[test]

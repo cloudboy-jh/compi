@@ -1,10 +1,11 @@
 //! Native agent chats: the daemon runs each chat's agent like a shell and talks to it
 //! over its standard input and output, one JSON message per line, through the agent's
 //! driver (`Wire`): OMP speaks the Agent Client Protocol (`acp`), Claude Code its
-//! headless JSON stream (`claude`), Codex its app server's JSON-RPC (`codex`). OpenCode
-//! runs a local HTTP server instead (`opencode`), which says where it listens on its
-//! output. One launcher starts every agent where the chat is (`launch`). The transcript
-//! lives here; windows watch a chat (`WatchChat`) and get its state, then every change.
+//! headless JSON stream (`claude`), Codex its app server's JSON-RPC (`codex`), Pi its
+//! RPC mode's commands and events (`pi`). OpenCode runs a local HTTP server instead
+//! (`opencode`), which says where it listens on its output. One launcher starts every
+//! agent where the chat is (`launch`). The transcript lives here; windows watch a chat
+//! (`WatchChat`) and get its state, then every change.
 //!
 //! A chat is keyed by its pane's chat ID and lives as long as a pane or view holds it:
 //! once none does, its turn and harness stop (`ChatHub::retain`). Compi saves its
@@ -17,8 +18,8 @@ use compi_protocol::chat::{
     ChatAgent, ChatAgentsFinished, ChatAnswers, ChatApproval, ChatChange, ChatChoice, ChatContent,
     ChatDelivery, ChatEntry, ChatEvent, ChatHarness, ChatImage, ChatLogin, ChatLoginStep,
     ChatPicks, ChatQueued, ChatSessionInfo, ChatState, ChatStatus, ChatTool, ChatToolStatus,
-    MAX_CHAT_ATTACHMENTS, MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES, MAX_CHAT_PROMPT_BYTES,
-    MAX_CHAT_QUEUED, ThreadActivity, ThreadInfo,
+    ChatWorktree, MAX_CHAT_ATTACHMENTS, MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES,
+    MAX_CHAT_PROMPT_BYTES, MAX_CHAT_QUEUED, ThreadActivity, ThreadInfo,
 };
 use compi_protocol::program_status::{BlockedKind, ProgramState, ProgramStatusRecord};
 use compi_protocol::{ContentEnvironment, LayoutNode, SurfaceId, WorkspaceSnapshot};
@@ -37,6 +38,7 @@ mod codex;
 mod launch;
 mod login;
 mod opencode;
+mod pi;
 mod saved;
 mod threads;
 mod update;
@@ -46,6 +48,7 @@ use claude::Claude;
 use codex::Codex;
 use launch::{Arg, Prepared};
 use opencode::OpenCode;
+use pi::Pi;
 use threads::{ThreadRecord, ThreadStore};
 
 /// Standard error kept to explain an exit.
@@ -290,6 +293,25 @@ impl ChatHub {
         Ok(())
     }
 
+    /// Chat `id`'s worktree branch `from` was renamed `to`: its state shows it and its
+    /// thread keeps it, also when the chat ended meanwhile.
+    fn branch_renamed(&self, id: &str, from: &str, to: String) {
+        if let Ok(chat) = self.get(id) {
+            let mut inner = chat.lock();
+            if !inner.closed {
+                inner.branch_renamed(from, to);
+                return;
+            }
+        }
+        if let Some(mut record) = self.threads.load(id)
+            && let Some(worktree) = record.chat.worktree.as_mut()
+            && worktree.branch == from
+        {
+            worktree.branch = to;
+            self.threads.save(record);
+        }
+    }
+
     /// Updates the program the chat runs its agent with; the chat shows how it goes.
     pub fn update_chat(&self, id: &str) -> Result<(), String> {
         let chat = self.get(id)?;
@@ -392,6 +414,7 @@ impl ChatHub {
                     stored.title =
                         threads::thread_title(inner.state.title.as_deref(), &inner.state.entries);
                     stored.model.clone_from(&inner.model);
+                    stored.chat.worktree.clone_from(&inner.state.worktree);
                     if let Some(times) = inner.thread {
                         stored.updated_ms = times.updated_ms;
                     }
@@ -682,6 +705,15 @@ struct FinishedAgentWave {
     tools: Vec<usize>,
 }
 
+/// A thread worktree's branch to rename to `compi/<slug>`, where the chat runs.
+#[derive(Debug, PartialEq, Eq)]
+struct BranchNaming {
+    environment: ContentEnvironment,
+    folder: String,
+    branch: String,
+    slug: String,
+}
+
 /// The wire code of the chat's harness and what it keeps of it, chosen by
 /// `ChatContent::harness`. Adding an agent adds its variant here and its `Wire`.
 enum Driver {
@@ -693,6 +725,8 @@ enum Driver {
     Codex(Box<Codex>),
     /// OpenCode: its local HTTP server and event stream.
     OpenCode(Box<OpenCode>),
+    /// Pi: its RPC mode's commands and events.
+    Pi(Box<Pi>),
 }
 
 impl Default for Driver {
@@ -708,6 +742,7 @@ impl Driver {
             ChatHarness::Claude => Self::Claude(Box::default()),
             ChatHarness::Codex => Self::Codex(Box::default()),
             ChatHarness::OpenCode => Self::OpenCode(Box::default()),
+            ChatHarness::Pi => Self::Pi(Box::default()),
         }
     }
 
@@ -718,6 +753,7 @@ impl Driver {
             Self::Claude(_) => &claude::WIRE,
             Self::Codex(_) => &codex::WIRE,
             Self::OpenCode(_) => &opencode::WIRE,
+            Self::Pi(_) => &pi::WIRE,
         }
     }
 }
@@ -850,6 +886,8 @@ struct Inner {
     skip_replay: bool,
     /// The chat's environment and folder; a turn's end marks its project's files changed.
     folder: Option<(ContentEnvironment, String)>,
+    /// The thread worktree's branch was named, or found named, in this run of the chat.
+    branch_named: bool,
     /// The running program, as its launch reports it: a Windows one, and the chat's
     /// folder as it names it. Until it says, the chat's folder.
     started: Option<launch::Started>,
@@ -959,6 +997,7 @@ impl Chat {
             state: ChatState {
                 harness: content.harness,
                 session: content.session.clone(),
+                worktree: content.worktree.clone(),
                 ..ChatState::default()
             },
             approval,
@@ -1648,6 +1687,12 @@ impl Chat {
             opencode::check_providers(self);
             return;
         }
+        // Pi lists only the models it has credentials for.
+        if self.content.harness == ChatHarness::Pi {
+            let providers = login::pi_providers(&self.lock().model_providers());
+            self.show_providers(providers);
+            return;
+        }
         let chat = self.clone();
         let _ = thread::Builder::new()
             .name("compi-chat-providers".into())
@@ -1734,6 +1779,9 @@ impl Inner {
         if thread.chat.session.is_some() {
             self.state.session = thread.chat.session;
         }
+        if thread.chat.worktree.is_some() {
+            self.state.worktree = thread.chat.worktree;
+        }
         self.thread = Some(ThreadTimes {
             created_ms: thread.created_ms,
             updated_ms: thread.updated_ms,
@@ -1776,6 +1824,7 @@ impl Inner {
         let mut record = ThreadRecord::new(
             ChatContent {
                 session: self.state.session.clone(),
+                worktree: self.state.worktree.clone(),
                 ..content.clone()
             },
             self.state.title.clone(),
@@ -1814,6 +1863,10 @@ impl Inner {
                 _ => {}
             }
         }
+        // The worktree is the thread's, whatever the harness starts on.
+        if let ChatEvent::Reset { state } = &mut event {
+            state.worktree.clone_from(&self.state.worktree);
+        }
         match &event {
             ChatEvent::Reset { .. } => {
                 self.tools.clear();
@@ -1839,9 +1892,13 @@ impl Inner {
             _ => {}
         }
         let options_changed = matches!(&event, ChatEvent::Options { .. } | ChatEvent::Reset { .. });
+        let titled = matches!(&event, ChatEvent::Title { title: Some(_) });
         self.watchers
             .retain(|watcher| watcher.send(event.clone()).is_ok());
         self.state.apply(event);
+        if titled {
+            self.name_branch(false);
+        }
         if options_changed {
             let model = self.state.option("model").and_then(|option| {
                 if option.current.is_empty() {
@@ -2035,7 +2092,101 @@ impl Inner {
             });
         }
         self.queue_held = stop != "end_turn";
+        self.name_branch(true);
         self.send_queued();
+    }
+
+    /// Names the thread worktree's branch once, in the background: from the title, else,
+    /// once a turn ended, from the first prompt (`git::rename_worktree_branch`).
+    fn name_branch(&mut self, turn_ended: bool) {
+        let Some(BranchNaming {
+            environment,
+            folder,
+            branch,
+            slug,
+        }) = self.branch_naming(turn_ended)
+        else {
+            return;
+        };
+        let id = self.chat_id.clone();
+        let naming = thread::Builder::new()
+            .name("compi-chat-branch".into())
+            .spawn(move || {
+                match crate::git::rename_worktree_branch(&environment, &folder, &branch, &slug) {
+                    Ok(Some(renamed)) => hub().branch_renamed(&id, &branch, renamed),
+                    Ok(None) => {}
+                    Err((_, error)) => {
+                        eprintln!(
+                            "compi-daemon: could not rename worktree branch {branch}: {error}"
+                        );
+                    }
+                }
+            });
+        if naming.is_err() {
+            self.branch_named = false;
+        }
+    }
+
+    /// The worktree branch to name and its slug, once: `None` until the thread has a title
+    /// or `turn_ended`, and once the branch was named or found named.
+    fn branch_naming(&mut self, turn_ended: bool) -> Option<BranchNaming> {
+        if self.branch_named {
+            return None;
+        }
+        let (Some(worktree), Some((environment, folder))) = (&self.state.worktree, &self.folder)
+        else {
+            return None;
+        };
+        if !compi_protocol::chat::unnamed_worktree_branch(folder, &worktree.branch) {
+            self.branch_named = true;
+            return None;
+        }
+        let prompt = || {
+            self.state
+                .entries
+                .iter()
+                .find_map(|entry| match entry {
+                    ChatEntry::User { text, .. } => Some(text),
+                    _ => None,
+                })
+                .and_then(|text| crate::git::branch_slug(text, crate::git::PROMPT_SLUG_WORDS))
+        };
+        let slug = match &self.state.title {
+            Some(title) => {
+                crate::git::branch_slug(title, crate::git::TITLE_SLUG_WORDS).or_else(prompt)
+            }
+            None if turn_ended => prompt(),
+            None => return None,
+        };
+        let naming = slug.map(|slug| BranchNaming {
+            environment: environment.clone(),
+            folder: folder.clone(),
+            branch: worktree.branch.clone(),
+            slug,
+        });
+        self.branch_named = true;
+        naming
+    }
+
+    /// The worktree branch `from` was renamed `to`: the state shows it, watchers hear it
+    /// and the thread keeps it; unless the branch is no longer `from`.
+    fn branch_renamed(&mut self, from: &str, to: String) {
+        let Some(worktree) = self
+            .state
+            .worktree
+            .as_ref()
+            .filter(|worktree| worktree.branch == from)
+        else {
+            return;
+        };
+        let worktree = ChatWorktree {
+            branch: to,
+            ..worktree.clone()
+        };
+        self.emit(ChatEvent::Worktree {
+            worktree: Some(worktree),
+        });
+        self.save_thread(false);
     }
 
     /// Puts `prompt` at the end of the queue, or first in it.
@@ -2689,7 +2840,14 @@ fn wsl_note(distribution: &str) -> Option<String> {
              Windows programs run from this shell by their .exe names, such as cmd.exe, \
              powershell.exe, tasklist.exe and winget.exe. To see an open Windows app window, \
              such as a dialog you caused: `compi screenshot` lists the windows, and \
-             `compi screenshot NAME` saves one as a PNG and prints its path for you to read."
+             `compi screenshot NAME` saves one as a PNG and prints its path for you to read. \
+             The user keeps working while you do: never take over their mouse, keyboard or \
+             window focus. Don't script SendKeys, SendInput, SetCursorPos, mouse_event or \
+             SetForegroundWindow, and don't use tools that move the real cursor or bring a \
+             window to the front. To act in a Windows app, use Cua Driver's background tools \
+             (the `cua-driver` MCP server) if you have them, never its foreground delivery; \
+             when it says background input is unavailable, or you have no such tools, ask the \
+             user to do it."
         )),
         Err(error) => {
             eprintln!("compi-daemon: no WSL note for {distribution}: {error}");
@@ -2754,6 +2912,81 @@ mod tests {
             }),
         });
         assert_eq!(inner.state.title.as_deref(), Some("Fix login"));
+    }
+
+    #[test]
+    fn a_worktree_branch_is_named_once_from_the_title_else_the_first_prompt_and_kept() {
+        let folder = "/home/me/.compi/worktrees/compi/a1b2c3";
+        let worktree = ChatWorktree {
+            repo: "/work".into(),
+            branch: "compi/a1b2c3".into(),
+        };
+        let worktree_inner = || {
+            let mut inner = Inner::default();
+            inner.state.worktree = Some(worktree.clone());
+            inner.folder = Some((ContentEnvironment::Host, folder.into()));
+            inner.thread = Some(ThreadTimes {
+                created_ms: 1,
+                updated_ms: 1,
+            });
+            inner.state.entries.push(ChatEntry::User {
+                text: "can you fix the sidebar crash please".into(),
+                files: Vec::new(),
+                images: Vec::new(),
+                sent_ms: None,
+                ended_ms: None,
+            });
+            inner
+        };
+        let naming = |slug: &str| BranchNaming {
+            environment: ContentEnvironment::Host,
+            folder: folder.into(),
+            branch: "compi/a1b2c3".into(),
+            slug: slug.into(),
+        };
+
+        // The agent's title names it.
+        let mut titled = worktree_inner();
+        assert_eq!(titled.branch_naming(false), None);
+        titled.state.title = Some("Fix the login redirect".into());
+        assert_eq!(
+            titled.branch_naming(false),
+            Some(naming("fix-login-redirect"))
+        );
+        assert_eq!(titled.branch_naming(true), None);
+
+        // Without a title, the first prompt names it once the turn ended.
+        let mut untitled = worktree_inner();
+        assert_eq!(
+            untitled.branch_naming(true),
+            Some(naming("fix-sidebar-crash"))
+        );
+
+        // The renamed branch is the state's and the saved thread's, through a restart;
+        // a rename of a branch it no longer has is ignored.
+        untitled.branch_renamed("compi/a1b2c3", "compi/fix-sidebar-crash".into());
+        untitled.branch_renamed("compi/a1b2c3", "compi/other".into());
+        let renamed = Some(ChatWorktree {
+            repo: "/work".into(),
+            branch: "compi/fix-sidebar-crash".into(),
+        });
+        assert_eq!(untitled.state.worktree, renamed);
+        untitled.emit(ChatEvent::Reset {
+            state: Box::default(),
+        });
+        assert_eq!(untitled.state.worktree, renamed);
+        let content = ChatContent {
+            worktree: Some(worktree.clone()),
+            ..thread_chat("t1")
+        };
+        let record = untitled.thread_to_save(&content).unwrap();
+        assert_eq!(record.chat.worktree, renamed);
+        // A renamed branch is not named again.
+        let mut restarted = Inner::default();
+        restarted.state.worktree = renamed.clone();
+        restarted.folder = Some((ContentEnvironment::Host, folder.into()));
+        restarted.state.title = Some("Another title".into());
+        assert_eq!(restarted.branch_naming(true), None);
     }
 
     #[test]

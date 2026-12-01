@@ -8,9 +8,9 @@ use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 /// One command, or one action of a command, as help describes it. Its usage and detail
-/// may name `{programs}` (`omp|claude|codex|opencode`) and `{agents}` (`omp (OMP), claude
-/// (Claude Code), codex (Codex) or opencode (OpenCode)`), which read as every agent
-/// `compi chat` takes.
+/// may name `{programs}` (`omp|claude|codex|opencode|pi`) and `{agents}` (`omp (OMP),
+/// claude (Claude Code), codex (Codex), opencode (OpenCode) or pi (Pi)`), which read as
+/// every agent `compi chat` takes.
 #[derive(Clone, Copy)]
 pub(super) struct Entry {
     pub(super) command: &'static str,
@@ -857,11 +857,11 @@ mod tests {
         let chat = find("chat", None).unwrap();
         assert_eq!(
             usage(chat),
-            "compi chat [--agent omp|claude|codex|opencode]"
+            "compi chat [--agent omp|claude|codex|opencode|pi]"
         );
         assert!(
             chat.detail.contains(
-                "--agent, omp (OMP), claude (Claude Code), codex (Codex) or opencode (OpenCode), else"
+                "--agent, omp (OMP), claude (Claude Code), codex (Codex), opencode (OpenCode) or pi (Pi), else"
             ),
             "{}",
             chat.detail

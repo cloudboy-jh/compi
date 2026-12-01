@@ -4717,7 +4717,7 @@ mod tests {
         assert_eq!(invalid.chat_agent, ChatHarness::Omp);
         assert!(invalid.diagnostics.iter().any(|message| {
             message.contains("chat.agent")
-                && message.contains("\"omp\", \"claude\", \"codex\" or \"opencode\"")
+                && message.contains("\"omp\", \"claude\", \"codex\", \"opencode\" or \"pi\"")
         }));
         fs::remove_dir_all(root).unwrap();
     }

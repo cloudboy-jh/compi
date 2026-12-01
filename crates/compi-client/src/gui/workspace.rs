@@ -755,6 +755,8 @@ fn open_window_mode(
             WindowBounds::Windowed(Bounds::centered(None, size(px(960.0), px(640.0)), cx))
         });
     let activate = transferred_seed.as_ref().is_none_or(|seed| seed.activate);
+    #[cfg(windows)]
+    let taskbar = crate::taskbar::WindowIdentity::new(&target);
     let window = cx.open_window(
         WindowOptions {
             window_bounds: Some(bounds),
@@ -777,6 +779,8 @@ fn open_window_mode(
             ..Default::default()
         },
         move |window, cx| {
+            #[cfg(windows)]
+            taskbar.apply(&*window);
             cx.new(|cx| {
                 CompiApp::new(
                     started_at,

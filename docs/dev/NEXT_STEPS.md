@@ -6,12 +6,12 @@ Latest public release: [0.9.6](https://github.com/cloudboy-jh/compi/releases/tag
 
 ## Next
 
-- **Two agents at once in worktree threads** of one repository on the installed 0.9.6; only the `git::worktree` test covers it so far.
-- **Pi native chat** is likely next. Add its RPC driver through the [agent recipe](ADDING_AN_AGENT.md), check it on Windows and WSL, and only show controls its driver supports.
+- **Check the unreleased work live** in `cargo dev` (see the Unreleased section of [Completed work](COMPLETED.md)): a new Home tab with `[shell] windows = "wsl"` opening in `/mnt/c/Users/<you>`; a worktree thread of a `/mnt/c` repository with `git status` working from WSL, its branch renamed from `compi/<id>` after the title, and Remove deleting the renamed branch; pinning a window and the pin surviving an update; an agent using Cua Driver in a Windows app while you type.
+- **Pi agent-smoke** on host and WSL (`--agent pi`). Pi in WSL needs a sign-in first (`pi`, then `/login`); on Windows only `openai-codex` models answered during recording. npm's newest Pi is 1.7.0; the driver was recorded against 0.84.1.
 
 ## Release follow-through
 
-- Flaky Windows/Linux daemon tests seen on Core CI: `closing_a_chat_pane_ends_its_terminal_like_any_other` and `lost_shell_restarts_in_its_last_reported_directory` (its 10 s save wait).
+- Flaky Windows/Linux daemon tests seen on Core CI: `closing_a_chat_pane_ends_its_terminal_like_any_other` (fails every run on Windows at `affd289`, before any of the unreleased work: two surfaces after the chat's terminal exits) and `lost_shell_restarts_in_its_last_reported_directory` (its 10 s save wait).
 - Not seen natively: the macOS app, the Agents card's **Installed …** line off Windows.
 - Not run yet: Claude Code's and Codex's browser sign-ins and sign-outs from the chat, and the expired-sign-in card live.
 - Recheck the 0.8.1 and 0.8.2 fixes on an installed Windows build: PowerShell → WSL routing, chat code colours, sub-agents, question cards, `compi` in agent shells, one-line tool cards, File text size, Background service, the WSL chat note and `compi screenshot`.

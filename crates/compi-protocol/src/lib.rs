@@ -112,7 +112,11 @@ use std::fmt;
 // Version 45 adds Git worktree creation and removal (`GitAction::CreateWorktree`,
 // `GitAction::RemoveWorktree`, `GitWriteResult::WorktreeCreated`,
 // `GitWriteResult::WorktreeDirty`) and worktree metadata on `ChatContent`.
-pub const PROTOCOL_VERSION: u32 = 45;
+// Version 46 names a thread worktree `compi/<id>` and renames its branch once from the
+// thread's title or first prompt (`ChatState::worktree`, `ChatEvent::Worktree`);
+// `GitAction::CreateWorktree` no longer takes a `hint`. It also adds Pi as a chat agent
+// (`ChatHarness::Pi`).
+pub const PROTOCOL_VERSION: u32 = 46;
 pub const CONTROL_FRAME: u8 = 1;
 pub const SCREEN_FRAME: u8 = 2;
 /// A content file of `MAX_CONTENT_FILE_BYTES` stays within this even if JSON escapes every
@@ -1294,13 +1298,13 @@ pub enum GitAction {
     /// `git switch -c <name>`: a new branch at `HEAD`, checked out. The name must be a valid
     /// branch name (`git check-ref-format --branch`) not starting with `-`.
     CreateBranch { name: String },
-    /// `git worktree add -b <branch> <path> [base]`: creates a linked worktree under
-    /// `~/.compi/worktrees/<repo>/<name>` in the repository's environment on a new branch.
+    /// `git worktree add -b compi/<id> <path> [base]`: creates a linked worktree at
+    /// `~/.compi/worktrees/<repo>/<id>` in the repository's environment on a new branch,
+    /// `<id>` six hex digits. A worktree of a Windows checkout points at its repository
+    /// by a relative path, so the distribution's git reads it from WSL too.
     CreateWorktree {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        hint: Option<String>,
     },
     /// `git worktree remove [--force] -- <path>` and deletes `branch` when given.
     /// Without `force`, uncommitted changes or unmerged commits return

@@ -57,19 +57,19 @@ text_size = 15 # 8 through 32; unset follows font.size
 **Settings → General** holds **New tabs** and **Default agent**, **Settings → Agents** each agent's card and how agents ask before running tools, and **Settings → Chat** how the conversation looks and behaves; the model, thinking level and mode are picked in each chat's model picker. A change made in Settings applies to every open window.
 
 - **Settings → General → New tabs**: **Chat first** opens a new thread in the tab strip's + and Ctrl+T (Cmd+T); **Terminal first** opens a shell. Compi asks once, on first launch; right-click + for the other.
-- **Settings → General → Default agent** picks the agent every new thread starts with (New chat, New thread, a new tab, `compi chat`): **OMP** (the default), **Claude Code**, **Codex** or **OpenCode**. Settings lists the agents installed where new chats open, in WSL or on Windows, and dims the others with **Not installed**. A split from a chat keeps that chat's agent, and `compi chat --agent omp|claude|codex|opencode` overrides it for one chat.
+- **Settings → General → Default agent** picks the agent every new thread starts with (New chat, New thread, a new tab, `compi chat`): **OMP** (the default), **Claude Code**, **Codex**, **OpenCode** or **Pi**. Settings lists the agents installed where new chats open, in WSL or on Windows, and dims the others with **Not installed**. A split from a chat keeps that chat's agent, and `compi chat --agent omp|claude|codex|opencode|pi` overrides it for one chat.
 - **Settings → Agents** shows a card for every agent: its mark and name, **Default** on the one new threads start with, and its program's version as `--version` reports it (**Installed 19.1.0**). On Windows the card names where it is installed, your WSL distribution (such as **Ubuntu**), **Windows** or both; an agent on both sides gets an **Ubuntu | Windows** switch that picks the one new chats use in every folder. Compi looks for the program a chat would run on each side, the Linux one in your default distribution. An agent installed nowhere says **Not installed** and the command that installs it, which **Copy command** copies. Compi looks again each time the page opens.
-- **Settings → Agents → Approvals** chooses how the agent asks before it runs tools. **Same as the agent** (the default) uses the agent's own setting, the one it follows in a terminal (OMP's `tools.approvalMode`, which Compi reads when the chat starts and hands to OMP, whose chat mode would otherwise ignore it; Claude Code's permissions; Codex's `approval_policy` and `sandbox_mode`; OpenCode's `permission` rules). **Always ask** asks before anything but reading, **Allow edits** runs reads and edits and asks before commands, and **Allow everything** never asks. Each agent gets them in its own terms: OMP's `always-ask`, `write` and `yolo`; Claude Code's `default`, `acceptEdits` and `bypassPermissions`; Codex's approval policy and sandbox `untrusted` + `read-only`, `on-request` + `workspace-write` and `never` + `danger-full-access`; OpenCode's session permission rules, the last match winning: `ask` (`*` asks; reading, searching, its todo list and questions are allowed, `.env` files still ask), `allow-edits` (that, with edits and sub-agents allowed) and `allow-all` (`*` allowed). With **Same as the agent** an OpenCode session gets no rules of Compi's, and a resumed one loses those Compi gave it. A change applies to new chats and to chats that start again (Restart in the ⋯ menu, or after the daemon restarts); a running chat keeps the mode it started with.
+- **Settings → Agents → Approvals** chooses how the agent asks before it runs tools. **Same as the agent** (the default) uses the agent's own setting, the one it follows in a terminal (OMP's `tools.approvalMode`, which Compi reads when the chat starts and hands to OMP, whose chat mode would otherwise ignore it; Claude Code's permissions; Codex's `approval_policy` and `sandbox_mode`; OpenCode's `permission` rules). **Always ask** asks before anything but reading, **Allow edits** runs reads and edits and asks before commands, and **Allow everything** never asks. Each agent gets them in its own terms: OMP's `always-ask`, `write` and `yolo`; Claude Code's `default`, `acceptEdits` and `bypassPermissions`; Codex's approval policy and sandbox `untrusted` + `read-only`, `on-request` + `workspace-write` and `never` + `danger-full-access`; OpenCode's session permission rules, the last match winning: `ask` (`*` asks; reading, searching, its todo list and questions are allowed, `.env` files still ask), `allow-edits` (that, with edits and sub-agents allowed) and `allow-all` (`*` allowed). With **Same as the agent** an OpenCode session gets no rules of Compi's, and a resumed one loses those Compi gave it. Pi never asks before it runs a tool, so Approvals doesn't apply to it and its chats show no permissions. A change applies to new chats and to chats that start again (Restart in the ⋯ menu, or after the daemon restarts); a running chat keeps the mode it started with.
 - **Settings → Agents → Agents bar** (on) lists OMP's running sub-agents above the message box.
 - **Settings → Chat → Text size** sizes agent chats with −, + and **Reset**. The messages and everything around them (header, tool cards, menus, the message box) grow together; the rest of the window keeps its size. With a chat focused, Ctrl+=, Ctrl+- and Ctrl+0 (Cmd on macOS) change the chat text size instead of the terminal font. Reset removes the key, returning to the default of 14.
 - **Settings → Chat → Enter while the agent works**: **Steer** (the default) sends the message into the running turn and Ctrl+Enter (Cmd+Enter on macOS) queues it for after; **Queue** swaps the two.
 - **Settings → Chat → Opening a chat**: **In place of the shell** (the default) shows the chat over the terminal it starts from; **Beside it** opens it in a new pane next to that terminal.
 
-The model picker remembers, per agent, the model and thinking level you last picked, which new sessions start on, your favorite models and your five latest picks, under `[chat.<program>]`: `[chat.omp]`, `[chat.claude]`, `[chat.codex]` and `[chat.opencode]`. Values are the agent's own names for its choices (Claude Code's and Codex's are bare, such as `opus` or `gpt-5.5`; OpenCode's name their provider, such as `openai/gpt-5.5`, and its thinking levels are the model's variants); one it no longer lists is skipped. On Windows, `side` picks which of an agent's programs new chats use in every folder, `linux` (in WSL, the default) or `windows`, as the **Ubuntu | Windows** switch in **Settings → Agents** does; an agent with only one uses that one.
+The model picker remembers, per agent, the model and thinking level you last picked, which new sessions start on, your favorite models and your five latest picks, under `[chat.<program>]`: `[chat.omp]`, `[chat.claude]`, `[chat.codex]`, `[chat.opencode]` and `[chat.pi]`. Values are the agent's own names for its choices (Claude Code's and Codex's are bare, such as `opus` or `gpt-5.5`; OpenCode's and Pi's name their provider, such as `openai/gpt-5.5`; OpenCode's thinking levels are the model's variants, Pi's its levels from `off` to `max`); one it no longer lists is skipped. On Windows, `side` picks which of an agent's programs new chats use in every folder, `linux` (in WSL, the default) or `windows`, as the **Ubuntu | Windows** switch in **Settings → Agents** does; an agent with only one uses that one.
 
 ```toml
 [chat]
-agent = "omp" # omp (OMP), claude (Claude Code), codex (Codex) or opencode (OpenCode)
+agent = "omp" # omp (OMP), claude (Claude Code), codex (Codex), opencode (OpenCode) or pi (Pi)
 text_size = 14 # 10 through 32
 approval = "harness" # harness (Same as the agent), always_ask, write or yolo
 enter_while_working = "steer" # steer or queue
@@ -95,6 +95,10 @@ thinking = "high" # Codex's reasoning effort
 [chat.opencode]
 model = "opencode/big-pickle" # unset uses OpenCode's own (its config's model, else the one last picked in it)
 thinking = "high" # the model's variant; "default" is the model's own
+
+[chat.pi]
+model = "openai-codex/gpt-5.5" # unset uses Pi's own; a pick becomes Pi's default, as its /model does
+thinking = "medium" # off, minimal, low, medium, high, xhigh or max, as the model takes them
 ```
 
 ### Shared OMP authentication on Windows and WSL
@@ -137,7 +141,7 @@ A project is a saved folder in a particular environment. In a Git repository it 
 - **Name** is what tabs' tooltips, the sidebar's project headers and cards, the palette's project list and a new thread's draft call the project; typing it in the palette finds the project, as its folder does. Type it in the Name field: Enter saves (so does leaving the field), Escape puts back the saved name. **Reset** (or its folder's name, or nothing) goes back to the folder's.
 - **Icon** shows the icon every place uses. **Change icon…** opens a dialog with five tabs: **Automatic** (the project's favicon or logo, else its first letter on a coloured tile), **Icons** (any Lucide icon, searched by name), **Emoji**, **Monogram** (one or two letters or numbers; icons and monograms take a colour of the terminal palette) and **Image file** (**Choose file…** takes a PNG, SVG or ICO, which Compi copies into its data folder, `project-icons/`). **Save icon** saves it; **Reset** goes back to Automatic.
 - **Pin** puts the project first in the sidebar and the Settings list. **Home** starts pinned; unpin it like any other project.
-- **New threads' agent** is the agent new threads in the project start with (New thread here, New thread, a new tab, New chat, `compi chat` without `--agent`): **Default** follows **Settings → General → Default agent**, or pick **OMP**, **Claude Code**, **Codex** or **OpenCode**. Changing it clears the model.
+- **New threads' agent** is the agent new threads in the project start with (New thread here, New thread, a new tab, New chat, `compi chat` without `--agent`): **Default** follows **Settings → General → Default agent**, or pick **OMP**, **Claude Code**, **Codex**, **OpenCode** or **Pi**. Changing it clears the model.
 - **New threads' model** is a button with the model's mark and name; it opens the model picker chats use (providers on the left, a search, favourites and recent picks; Ctrl+D stars). No agent runs here, so it lists the models that agent listed last in any chat (Compi keeps them in its data folder, `listed-models.json`), plus your favourite and recent models of it; until a chat of that agent has listed them it says so ("Open a chat with OMP once to list its models"). **OMP's default** (and so on) goes back to what the agent starts on elsewhere. Picking a model while the agent is Default keeps the agent it belongs to as the project's.
 - **Archive** hides the project from the sidebar and the main Settings list. Open tabs move under **Home**; threads, settings and files are kept. Use **Restore** under **Archived** to bring it back.
 - **Remove from Compi…** forgets the project's settings and its place among recent projects and deletes its threads, after asking with how many ("Deletes 12 threads. Files on disk are untouched."). It is refused while a tab is open in the project, naming the tabs.
@@ -150,7 +154,7 @@ name = "Compi"
 icon = { kind = "lucide", name = "rocket", color = 4 } # color: terminal palette index, 0 through 15
 pinned = true
 order = 0 # set by dragging the project's heading in the sidebar
-agent = "claude" # omp, claude or codex; unset follows [chat] agent
+agent = "claude" # omp, claude, codex, opencode or pi; unset follows [chat] agent
 model = "opus" # the agent's own name for the model; unset starts on the agent's default
 
 [projects.'host:C:\Users\me\site']
@@ -241,7 +245,7 @@ Compi picks the shell each new tab or split starts: WSL in a folder only Linux h
 ```toml
 [shell]
 windows = "automatic" # automatic, powershell, or wsl
-working_directory = 'C:\Projects' # where a tab opened from no other pane starts; absent: home
+working_directory = 'C:\Projects' # where a tab opened from no other pane starts; absent: your Windows home, /mnt/c/Users/<you> in WSL
 ```
 
 ## Dev servers

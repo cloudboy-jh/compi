@@ -197,12 +197,16 @@
     <StandardDirectory Id="ProgramMenuFolder">
       <Directory Id="ApplicationProgramsFolder" Name="Compi">
         <Component Id="StartMenuShortcut" Guid="{CFE1A452-4223-43E1-B1D4-5AF4396C164C}">
+          <!-- The ID Compi's process, windows and notifications use, so its windows group
+               with this entry and with pins made from it (crates/compi-client/src/taskbar.rs). -->
           <Shortcut
             Id="CompiStartMenuShortcut"
             Name="Compi"
             Description="Persistent terminal"
             Target="[INSTALLFOLDER]compi.exe"
-            WorkingDirectory="INSTALLFOLDER" />
+            WorkingDirectory="INSTALLFOLDER">
+            <ShortcutProperty Key="System.AppUserModel.ID" Value="Compi.Compi" />
+          </Shortcut>
           <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
           <RegistryValue
             Root="HKCU"

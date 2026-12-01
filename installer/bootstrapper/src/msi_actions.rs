@@ -404,6 +404,10 @@ pub(crate) fn action(args: &[String]) -> Result<()> {
             machine::stop_instances(&plan.stop, &daemons)?;
             machine::register_task(&root, version)?;
             compi_update::activate_msi_payload_locked(&root, version, version)?;
+            // Pins of a `versions\` client would break when an update removes it.
+            if let Err(error) = compi_client::taskbar::repair_shortcuts(&root) {
+                transaction::log(&format!("Taskbar shortcuts: {error}"));
+            }
             Ok(())
         }
         "--msi-rollback" => {

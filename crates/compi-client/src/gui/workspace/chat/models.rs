@@ -824,9 +824,9 @@ impl CompiApp {
     }
 
     /// The composer row's shield, only while this chat's permissions differ from
-    /// Settings → Agents → Approvals, as the mode shows only when it is not the first. It
-    /// opens the picker on the permissions; until the harness reports its settings
-    /// (`picker`) there is no picker to open.
+    /// Settings → Agents → Approvals, as the mode shows only when it is not the first, and
+    /// never for an agent that does not ask (Pi). It opens the picker on the permissions;
+    /// until the harness reports its settings (`picker`) there is no picker to open.
     fn render_chat_approval_chip(
         &self,
         chat: &ChatContent,
@@ -836,7 +836,7 @@ impl CompiApp {
     ) -> Option<AnyElement> {
         let default = self.config.chat_approval;
         let chosen = model.chosen_approval();
-        if !approval_differs(chosen, default) {
+        if !chat.harness.asks_approval() || !approval_differs(chosen, default) {
             return None;
         }
         let running = model
@@ -1090,13 +1090,22 @@ impl CompiApp {
             .owner_models(owner)
             .map(|(_, option, plans)| strip_tabs(option, plans))
             .unwrap_or_default();
-        let chat = matches!(owner, PickerOwner::Chat(_));
+        // A chat's permissions, when its agent can ask before it runs tools.
+        let approvals = match owner {
+            PickerOwner::Chat(chat) => self
+                .chat
+                .chats
+                .get(chat)
+                .and_then(|model| model.state.as_ref())
+                .is_some_and(|state| state.harness.asks_approval()),
+            PickerOwner::Project => false,
+        };
         let columns: Vec<PickerColumn> = [
             (models.is_some() && !searching).then_some(PickerColumn::Strip),
             models.map(|_| PickerColumn::Models),
             thinking.map(|_| PickerColumn::Thinking),
             mode.map(|_| PickerColumn::Mode),
-            chat.then_some(PickerColumn::Approval),
+            approvals.then_some(PickerColumn::Approval),
         ]
         .into_iter()
         .flatten()
@@ -1547,7 +1556,10 @@ impl CompiApp {
             .bg(shade)
             .child(picker_footnote(picker_keys(), muted))
             .children(modes)
-            .child(self.render_picker_approval(chat, model, picker, shade, cx));
+            // An agent that never asks (Pi) offers no permissions.
+            .when(chat.harness.asks_approval(), |footer| {
+                footer.child(self.render_picker_approval(chat, model, picker, shade, cx))
+            });
         // As wide as the composer card once it was drawn.
         let card = model.picker_anchor.card_width.get();
         let width: gpui::Length = match models {

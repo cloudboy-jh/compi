@@ -1,9 +1,9 @@
 //! Native agent chat: a content pane talking to an installed agent harness (OMP over the
 //! Agent Client Protocol, Claude Code over its headless JSON stream, Codex over its app
-//! server's JSON-RPC, OpenCode over its local HTTP server and event stream). The daemon
-//! runs the harness, like a shell, and keeps the transcript; windows watch it
-//! (`WatchChat`) and send prompts, cancels and answers. The harness owns its sessions,
-//! models, tools and credentials.
+//! server's JSON-RPC, OpenCode over its local HTTP server and event stream, Pi over its
+//! RPC mode's JSON lines). The daemon runs the harness, like a shell, and keeps the
+//! transcript; windows watch it (`WatchChat`) and send prompts, cancels and answers. The
+//! harness owns its sessions, models, tools and credentials.
 use crate::ContentEnvironment;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -53,6 +53,9 @@ pub enum ChatHarness {
     /// stream).
     #[serde(rename = "opencode")]
     OpenCode,
+    /// Pi, driven through `pi --mode rpc` (JSON lines over its standard input and
+    /// output).
+    Pi,
 }
 
 /// Everything Compi knows of one agent: what it is called, how it looks, how it names
@@ -75,8 +78,9 @@ pub struct AgentEntry {
     /// What the picker calls the agent's own permissions setting (`ChatApproval::Harness`).
     pub own_setting: &'static str,
     /// The approval mode Compi starts it with for `ChatApproval::AlwaysAsk`, `Write` and
-    /// `Yolo`, by its own name, as `ChatState::approval_mode` reports it.
-    pub approval_modes: [&'static str; 3],
+    /// `Yolo`, by its own name, as `ChatState::approval_mode` reports it; `None` for an
+    /// agent that never asks before it runs tools (Pi), whose chats offer no permissions.
+    pub approval_modes: Option<[&'static str; 3]>,
     /// Other modes it can report running with, each with the Compi level it is nearest
     /// to (`Harness` for none) and its name.
     pub other_modes: &'static [(&'static str, ChatApproval, &'static str)],
@@ -125,10 +129,14 @@ pub enum WindowsProgram {
     /// This `/`-separated path under npm's global folder: the folder of the agent's npm
     /// launcher (`<program>.cmd`) on the search path, else `%APPDATA%\npm`.
     Npm(&'static str),
+    /// This Node script, a `/`-separated path under npm's global folder (as `Npm`), run
+    /// by the `node.exe` the agent's npm launcher runs it with: the one beside the
+    /// launcher, else the one on the search path.
+    NpmScript(&'static str),
 }
 
 /// Every agent's entry, in `ChatHarness::ALL` order.
-static ENTRIES: [AgentEntry; 4] = [
+static ENTRIES: [AgentEntry; 5] = [
     AgentEntry {
         harness: ChatHarness::Omp,
         name: "OMP",
@@ -137,7 +145,7 @@ static ENTRIES: [AgentEntry; 4] = [
         mark: AgentMark::Brand("omp"),
         own_models: false,
         own_setting: "OMP's own setting",
-        approval_modes: ["always-ask", "write", "yolo"],
+        approval_modes: Some(["always-ask", "write", "yolo"]),
         other_modes: &[(
             "always-ask-cached",
             ChatApproval::AlwaysAsk,
@@ -164,7 +172,7 @@ static ENTRIES: [AgentEntry; 4] = [
         },
         own_models: true,
         own_setting: "Same as Claude Code",
-        approval_modes: ["default", "acceptEdits", "bypassPermissions"],
+        approval_modes: Some(["default", "acceptEdits", "bypassPermissions"]),
         other_modes: &[("plan", ChatApproval::Harness, "Plan")],
         linux_folders: &[".local/bin", ".claude/local"],
         windows: &[
@@ -188,11 +196,11 @@ static ENTRIES: [AgentEntry; 4] = [
         },
         own_models: true,
         own_setting: "Same as Codex",
-        approval_modes: [
+        approval_modes: Some([
             "untrusted/read-only",
             "on-request/workspace-write",
             "never/danger-full-access",
-        ],
+        ]),
         other_modes: &[
             ("on-request/read-only", ChatApproval::AlwaysAsk, "Read only"),
             (
@@ -237,7 +245,7 @@ static ENTRIES: [AgentEntry; 4] = [
         mark: AgentMark::Brand("opencode"),
         own_models: false,
         own_setting: "Same as OpenCode",
-        approval_modes: ["ask", "allow-edits", "allow-all"],
+        approval_modes: Some(["ask", "allow-edits", "allow-all"]),
         other_modes: &[],
         linux_folders: &[".opencode/bin", ".local/bin", ".bun/bin"],
         windows: &[
@@ -250,10 +258,38 @@ static ENTRIES: [AgentEntry; 4] = [
         package: "opencode-ai",
         update: &["upgrade"],
     },
+    AgentEntry {
+        harness: ChatHarness::Pi,
+        name: "Pi",
+        program: "pi",
+        keywords: "pi coding agent earendil mario zechner",
+        mark: AgentMark::Brand("pi"),
+        own_models: false,
+        own_setting: "Pi never asks",
+        // Pi runs every tool without asking.
+        approval_modes: None,
+        other_modes: &[],
+        linux_folders: &[".local/bin", ".npm-global/bin"],
+        // npm installs Pi as a Node script, with no program of its own.
+        windows: &[WindowsProgram::NpmScript(
+            "node_modules/@earendil-works/pi-coding-agent/dist/cli.js",
+        )],
+        // Its Windows build finds Git Bash itself; no variable names another Bash.
+        windows_bash: None,
+        install: "npm install -g @earendil-works/pi-coding-agent",
+        package: "@earendil-works/pi-coding-agent",
+        update: &["update", "--self"],
+    },
 ];
 
 impl ChatHarness {
-    pub const ALL: [Self; 4] = [Self::Omp, Self::Claude, Self::Codex, Self::OpenCode];
+    pub const ALL: [Self; 5] = [
+        Self::Omp,
+        Self::Claude,
+        Self::Codex,
+        Self::OpenCode,
+        Self::Pi,
+    ];
 
     /// Everything Compi knows of the agent.
     pub fn entry(self) -> &'static AgentEntry {
@@ -280,15 +316,20 @@ impl ChatHarness {
     }
 
     /// The approval mode Compi starts the agent with for `approval`, by the agent's own
-    /// name; `None` keeps the agent's own setting.
+    /// name; `None` keeps the agent's own setting, as for an agent that never asks.
     pub fn approval_mode(self, approval: ChatApproval) -> Option<&'static str> {
-        let [always_ask, write, yolo] = self.entry().approval_modes;
+        let [always_ask, write, yolo] = self.entry().approval_modes?;
         match approval {
             ChatApproval::Harness => None,
             ChatApproval::AlwaysAsk => Some(always_ask),
             ChatApproval::Write => Some(write),
             ChatApproval::Yolo => Some(yolo),
         }
+    }
+
+    /// Whether the agent can ask before it runs tools, so its chats offer permissions.
+    pub fn asks_approval(self) -> bool {
+        self.entry().approval_modes.is_some()
     }
 
     /// The Compi level and name of approval mode `mode` the agent reports running with;
@@ -300,7 +341,12 @@ impl ChatHarness {
             ChatApproval::Write,
             ChatApproval::Yolo,
         ];
-        if let Some(index) = entry.approval_modes.iter().position(|known| *known == mode) {
+        if let Some(index) = entry
+            .approval_modes
+            .iter()
+            .flatten()
+            .position(|known| *known == mode)
+        {
             return Some((levels[index], None));
         }
         entry
@@ -356,8 +402,24 @@ pub struct ChatChange {
 pub struct ChatWorktree {
     /// Parent repository top-level path in the chat's environment.
     pub repo: String,
-    /// Branch created for this worktree.
+    /// Its branch: `compi/<id>` when created, renamed once to `compi/<slug>` from the
+    /// thread's title, else its first prompt (`ChatState::worktree`).
     pub branch: String,
+}
+
+/// Whether `branch` is still the name the thread worktree at `folder` was created with,
+/// `compi/<id>`, its folder named `<id>` (six hex digits): not renamed yet.
+pub fn unnamed_worktree_branch(folder: &str, branch: &str) -> bool {
+    let id = folder
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("");
+    id.len() == 6
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && branch.strip_prefix("compi/") == Some(id)
 }
 
 /// A chat pane's persisted identity: the agent, its folder and environment, and once the
@@ -442,6 +504,10 @@ pub struct ChatState {
     /// The session's title, when the harness names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The thread's worktree as it is now: `ChatContent::worktree` with the branch the
+    /// daemon renamed it to, which the client copies into the pane's content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<ChatWorktree>,
     pub status: ChatStatus,
     pub entries: Vec<ChatEntry>,
     /// The harness's settings for this session (model, thinking, mode, …), in its order.
@@ -517,6 +583,7 @@ impl ChatState {
             ChatEvent::Status { status } => self.status = status,
             ChatEvent::Session { session } => self.session = session,
             ChatEvent::Title { title } => self.title = title,
+            ChatEvent::Worktree { worktree } => self.worktree = worktree,
             ChatEvent::Options { options } => self.options = options,
             ChatEvent::ApprovalMode { mode } => self.approval_mode = mode,
             ChatEvent::Commands { commands } => self.commands = commands,
@@ -1143,6 +1210,10 @@ pub enum ChatEvent {
     },
     Title {
         title: Option<String>,
+    },
+    /// The thread's worktree branch was renamed (see `ChatState::worktree`).
+    Worktree {
+        worktree: Option<ChatWorktree>,
     },
     /// The harness started with approval mode `mode` (see `ChatState::approval_mode`).
     ApprovalMode {

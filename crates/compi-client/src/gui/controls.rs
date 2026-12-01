@@ -140,6 +140,10 @@ const BRAND_MARKS: &[(&str, &[u8])] = &[
         include_bytes!("../../assets/brands/opencode.svg"),
     ),
     (
+        "brands/pi.svg",
+        include_bytes!("../../assets/brands/pi.svg"),
+    ),
+    (
         "brands/ubuntu.svg",
         include_bytes!("../../assets/brands/ubuntu.svg"),
     ),

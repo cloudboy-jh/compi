@@ -728,7 +728,6 @@ impl CompiApp {
         let target = self.target.clone();
         let old_id = content.id.clone();
         let environment = content.environment.clone();
-        let hint = (!text.is_empty()).then(|| text.clone());
         cx.spawn_in(window, async move |this, cx| {
             let created = cx
                 .background_executor()
@@ -739,7 +738,7 @@ impl CompiApp {
                             client.git_write(
                                 environment,
                                 repo_top,
-                                compi_protocol::GitAction::CreateWorktree { base, hint },
+                                compi_protocol::GitAction::CreateWorktree { base },
                             )
                         })
                         .map_err(|error| error.to_string())

@@ -10,6 +10,8 @@
 //!   `claude auth status --json`.
 //! - Codex: `codex login` (ChatGPT) or `codex login --with-api-key` (the key on its
 //!   standard input), `codex logout`, `codex login status`.
+//! - Pi: signs in and out only in its own window (`/login`, `/logout`). It lists only
+//!   the models it has credentials for, so its providers are theirs (`pi_providers`).
 //!
 //! A login's output is read as it comes (`Output`): it says the page to open, what it
 //! waits for and whether it worked; its prompts end a line without ending it, and the
@@ -224,6 +226,9 @@ pub(super) fn sign_in_way(
             })
         }
         ChatHarness::OpenCode => Ok(Way::Server),
+        ChatHarness::Pi => {
+            Err("Pi signs in only in its own window: run pi in a terminal, then /login".into())
+        }
     }
 }
 
@@ -233,6 +238,7 @@ pub(super) fn sign_out_args(harness: ChatHarness) -> Result<&'static [&'static s
         ChatHarness::Claude => Ok(&["auth", "logout"]),
         ChatHarness::Codex => Ok(&["logout"]),
         ChatHarness::Omp => Err("OMP signs out only in its own window (/logout there)".into()),
+        ChatHarness::Pi => Err("Pi signs out only in its own window (/logout there)".into()),
         ChatHarness::OpenCode => unreachable!("OpenCode signs out through its server"),
     }
 }
@@ -244,6 +250,7 @@ pub(super) fn status_args(harness: ChatHarness) -> &'static [&'static str] {
         ChatHarness::Claude => &["auth", "status", "--json"],
         ChatHarness::Codex => &["login", "status"],
         ChatHarness::OpenCode => unreachable!("OpenCode says it through its server"),
+        ChatHarness::Pi => unreachable!("Pi's providers are its models' (`pi_providers`)"),
     }
 }
 
@@ -259,7 +266,7 @@ pub(super) fn providers(
         ChatHarness::Omp => Some(omp_providers(&json(said)?, model_providers)),
         ChatHarness::Claude => Some(vec![claude_provider(&json(said)?)]),
         ChatHarness::Codex => codex_provider(said).map(|provider| vec![provider]),
-        ChatHarness::OpenCode => None,
+        ChatHarness::OpenCode | ChatHarness::Pi => None,
     }
 }
 
@@ -333,6 +340,22 @@ fn omp_providers(usage: &Value, model_providers: &[String]) -> Vec<ChatProvider>
         add(id, None);
     }
     providers
+}
+
+/// Pi's providers: the ones its models come from, each with credentials Pi does not
+/// describe; it signs them in and out in its own window only.
+pub(super) fn pi_providers(model_providers: &[String]) -> Vec<ChatProvider> {
+    model_providers
+        .iter()
+        .map(|id| ChatProvider {
+            id: id.clone(),
+            name: None,
+            accounts: vec![ChatAccount::default()],
+            methods: Vec::new(),
+            sign_out: false,
+            adds_accounts: false,
+        })
+        .collect()
 }
 
 /// The provider's own words in `cause` (an OAuth error's description), else its start.

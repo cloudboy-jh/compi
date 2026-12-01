@@ -3,13 +3,10 @@
 //! Both platforms post directly instead of through GPUI's backend, which always
 //! posts silent notifications.
 //!
-//! Windows posts toasts through `ToastNotificationManager`. GPUI would also need
-//! the process AppUserModelID set with `SetCurrentProcessExplicitAppUserModelID`;
-//! the installed Start-menu shortcut has no AppUserModelID, so an explicit process
-//! ID would split Compi's taskbar button away from the pinned shortcut. Instead the
-//! notifier is created for a per-user registered ID (`Compi.Compi`, or
-//! `Compi.Compi.<instance>`) that only notifications use; the process and its
-//! windows keep the shortcut's implicit ID.
+//! Windows posts toasts through `ToastNotificationManager`, with a notifier for the
+//! instance's AppUserModelID (`Compi.Compi`, or `Compi.Compi.<instance>`), registered
+//! per user so Windows names them and lists Compi in its settings. The process, its
+//! windows and Setup's Start-menu shortcut carry the same ID (see `crate::taskbar`).
 //!
 //! macOS posts through `UNUserNotificationCenter`, which asks for permission on the
 //! first notification, cannot report that permission synchronously, and works only
@@ -422,6 +419,7 @@ mod mac {
 #[cfg(windows)]
 mod toast {
     use super::{NotificationSound, OsNotice, OsStatus, OsSubmit};
+    use crate::taskbar::{app_user_model_id, display_name};
     use gpui::App;
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -440,9 +438,6 @@ mod toast {
 
     /// Windows rejects toast tags longer than 64 characters.
     const TAG_LIMIT: usize = 64;
-    const AUMID_PREFIX: &str = "Compi.Compi";
-    /// An AppUserModelID may be at most 128 characters.
-    const AUMID_LIMIT: usize = 128;
     const ICON: &[u8] = include_bytes!("../../../../assets/Compi-desktopappicon-v4.ico");
 
     struct Shown {
@@ -765,47 +760,6 @@ mod toast {
         tag.chars().take(TAG_LIMIT).collect()
     }
 
-    fn app_user_model_id(instance: Option<&str>) -> String {
-        match instance.filter(|instance| !instance.is_empty()) {
-            None => AUMID_PREFIX.to_owned(),
-            Some(instance) => {
-                let suffix: String = instance
-                    .chars()
-                    .map(|character| {
-                        if character.is_ascii_alphanumeric() || matches!(character, '.' | '-') {
-                            character
-                        } else {
-                            '-'
-                        }
-                    })
-                    .collect();
-                // Empty dot-separated parts are not valid in an ID.
-                let suffix = suffix
-                    .split('.')
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>();
-                let suffix = if suffix.is_empty() {
-                    "-".to_owned()
-                } else {
-                    suffix.join(".")
-                };
-                format!("{AUMID_PREFIX}.{suffix}")
-                    .chars()
-                    .take(AUMID_LIMIT)
-                    .collect::<String>()
-                    .trim_end_matches('.')
-                    .to_owned()
-            }
-        }
-    }
-
-    fn display_name(instance: Option<&str>) -> String {
-        match instance.filter(|instance| !instance.is_empty()) {
-            None => "Compi".to_owned(),
-            Some(instance) => format!("Compi ({instance})"),
-        }
-    }
-
     /// The app icon as a file, for the notification registration. `None` when
     /// it can't be written; Windows then shows a generic icon.
     fn icon_path() -> Option<PathBuf> {
@@ -870,21 +824,6 @@ mod toast {
     #[cfg(test)]
     mod tests {
         use super::*;
-
-        #[test]
-        fn app_user_model_ids_are_per_instance_and_sanitized() {
-            assert_eq!(app_user_model_id(None), "Compi.Compi");
-            assert_eq!(app_user_model_id(Some("")), "Compi.Compi");
-            assert_eq!(app_user_model_id(Some("dev-2")), "Compi.Compi.dev-2");
-            assert_eq!(app_user_model_id(Some("my_test")), "Compi.Compi.my-test");
-            assert_eq!(app_user_model_id(Some("a b/c")), "Compi.Compi.a-b-c");
-            assert_eq!(app_user_model_id(Some("..x..y.")), "Compi.Compi.x.y");
-            assert_eq!(app_user_model_id(Some("...")), "Compi.Compi.-");
-            let long = app_user_model_id(Some(&"a.".repeat(100)));
-            assert!(long.len() <= AUMID_LIMIT && !long.ends_with('.'));
-            assert_eq!(display_name(None), "Compi");
-            assert_eq!(display_name(Some("dev")), "Compi (dev)");
-        }
 
         #[test]
         fn toast_tags_fit_the_windows_limit() {

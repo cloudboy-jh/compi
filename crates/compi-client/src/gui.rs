@@ -160,16 +160,26 @@ fn run_application(
 ) {
     // Before any window claims (and so writes) its state slot.
     crate::release_notes::initialize();
-    // An update in the app skips Setup's package, which writes Compi's Explorer entries.
+    // An update in the app skips Setup's package, which writes Compi's Explorer entries
+    // and repoints its taskbar pins.
     #[cfg(windows)]
     std::thread::spawn(|| {
-        if let Ok(install) = compi_update::InstallTarget::detect()
-            && install.kind == compi_update::InstallationKind::InstalledWindows
-            && let Err(error) = crate::explorer::ensure_registered(&install.root)
-        {
+        let Ok(install) = compi_update::InstallTarget::detect() else {
+            return;
+        };
+        if install.kind != compi_update::InstallationKind::InstalledWindows {
+            return;
+        }
+        if let Err(error) = crate::explorer::ensure_registered(&install.root) {
             eprintln!("compi: Explorer entries: {error}");
         }
+        if let Err(error) = crate::taskbar::repair_shortcuts(&install.root) {
+            eprintln!("compi: taskbar shortcuts: {error}");
+        }
     });
+    // Before any window opens, so every one groups under the instance's ID.
+    #[cfg(windows)]
+    crate::taskbar::set_process_id(&target);
     let empty_measurement = perf::empty_window_enabled();
     let application = gpui_platform::application().with_assets(controls::Assets);
     // Finder's Open With (and files dropped on the Dock icon) arrive as file URLs.

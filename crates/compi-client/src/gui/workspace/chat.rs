@@ -28,7 +28,7 @@ use crate::gui::controls::{self, IconName, icon_button, text_button};
 use compi_protocol::chat::{
     ChatAnswer, ChatAnswers, ChatApproval, ChatContent, ChatDelivery, ChatEntry, ChatEvent,
     ChatHarness, ChatImage, ChatLoginStep, ChatPermission, ChatPicks, ChatQuestion,
-    ChatSessionInfo, ChatState, ChatStatus,
+    ChatSessionInfo, ChatState, ChatStatus, ChatWorktree, unnamed_worktree_branch,
 };
 use compi_protocol::{ContentEnvironment, ContentTab, FolderContent, GitScope, PaneContent};
 use gpui::{
@@ -260,6 +260,8 @@ struct ChatModel {
     error: Option<String>,
     /// The session last sent to the daemon as the pane's.
     session_sent: Option<String>,
+    /// The worktree last sent to the daemon as the pane's, its branch renamed.
+    worktree_sent: Option<ChatWorktree>,
     /// Where the composer card and the model button were drawn, for the model picker.
     picker_anchor: Rc<PickerAnchor>,
     /// The permissions this chat's harness starts with, picked in its model picker;
@@ -1026,8 +1028,9 @@ impl CompiApp {
 
     /// Before drawing: state for each chat shown, kept while its pane or view is in the
     /// workspace; a watcher per chat shown (lingering after); the form of a question
-    /// asked; each chat's session sent to the daemon once the harness has one; the
-    /// threads listed for a draft's Continue; and a redraw each second while one works.
+    /// asked; each chat's session sent to the daemon once the harness has one, and its
+    /// worktree once the daemon renamed its branch; the threads listed for a draft's
+    /// Continue; and a redraw each second while one works.
     pub(super) fn prepare_chats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prune_draft_returns();
         let Some(workspace) = &self.workspace else {
@@ -1083,26 +1086,32 @@ impl CompiApp {
             {
                 *picks = start;
             }
-            let Some(session) = model
-                .state
-                .as_ref()
-                .and_then(|state| state.session.as_ref())
-            else {
+            let Some(state) = model.state.as_ref() else {
                 continue;
             };
-            if chat.session.as_ref() != Some(session)
+            if mutation_pending || update.is_some() {
+                continue;
+            }
+            let mut next = chat.clone();
+            if let Some(session) = &state.session
+                && chat.session.as_ref() != Some(session)
                 && model.session_sent.as_ref() != Some(session)
-                && !mutation_pending
-                && update.is_none()
             {
                 model.session_sent = Some(session.clone());
-                update = Some((
-                    pane_id.clone(),
-                    ChatContent {
-                        session: Some(session.clone()),
-                        ..chat.clone()
-                    },
-                ));
+                next.session = Some(session.clone());
+            }
+            // A branch is renamed once, from `compi/<id>`: an older state never undoes it.
+            if let (Some(shown), Some(live)) = (&chat.worktree, &state.worktree)
+                && shown != live
+                && unnamed_worktree_branch(&chat.folder, &shown.branch)
+                && !unnamed_worktree_branch(&chat.folder, &live.branch)
+                && model.worktree_sent.as_ref() != Some(live)
+            {
+                model.worktree_sent = Some(live.clone());
+                next.worktree = Some(live.clone());
+            }
+            if next != *chat {
+                update = Some((pane_id.clone(), next));
             }
         }
         if let Some((pane_id, chat)) = update {
@@ -1252,6 +1261,7 @@ impl CompiApp {
             requests: 0,
             error: None,
             session_sent: None,
+            worktree_sent: None,
             picker_anchor: Rc::default(),
             approval: Arc::new(Mutex::new(pending_approval)),
             start: Arc::default(),
@@ -1573,7 +1583,9 @@ impl CompiApp {
     }
 
     /// Closes `close` (if open) so the daemon stops the agent process, waits briefly for
-    /// directory handles to close, then removes the worktree and deletes the saved thread.
+    /// directory handles to close, then removes the worktree and its branch, as the
+    /// daemon's thread names it now (the branch is renamed once the thread has a name),
+    /// and deletes the saved thread.
     fn execute_remove_worktree(
         &mut self,
         chat: ChatContent,
@@ -1592,7 +1604,7 @@ impl CompiApp {
         let env = chat.environment.clone();
         let repo = worktree.repo.clone();
         let path = chat.folder.clone();
-        let branch = Some(worktree.branch.clone());
+        let mut branch = worktree.branch.clone();
         let chat_id = chat.id.clone();
         cx.spawn(async move |this, cx| {
             if had_close {
@@ -1604,13 +1616,23 @@ impl CompiApp {
                 .background_executor()
                 .spawn(async move {
                     let mut client = target.connect().map_err(|error| error.to_string())?;
+                    if let Some(listed) = client
+                        .list_threads()
+                        .ok()
+                        .and_then(|threads| {
+                            threads.into_iter().find(|thread| thread.chat.id == chat_id)
+                        })
+                        .and_then(|thread| thread.chat.worktree)
+                    {
+                        branch = listed.branch;
+                    }
                     let result = client
                         .git_write(
                             env,
                             repo,
                             compi_protocol::GitAction::RemoveWorktree {
                                 path,
-                                branch,
+                                branch: Some(branch),
                                 force,
                             },
                         )

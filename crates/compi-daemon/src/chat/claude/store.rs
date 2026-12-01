@@ -2,7 +2,8 @@
 //! folder's sessions as `<config>/projects/<folder key>/<session>.jsonl`, one JSON
 //! entry a line, where the key is the folder with every character but letters and
 //! digits as `-`, as the running `claude` names the folder (a Windows `claude` in WSL
-//! names it by its `\\wsl.localhost` path).
+//! names it by its `\\wsl.localhost` path). Pi keeps its sessions the same way, one file
+//! a session, and lists them with the same reader in its own `Format`.
 use compi_protocol::ContentEnvironment;
 use compi_protocol::chat::{ChatContent, ChatSessionInfo, MAX_CHAT_SESSION_PREVIEW_CHARS};
 use serde_json::Value;
@@ -20,6 +21,23 @@ use super::super::rfc3339;
 const HEAD_BYTES: u64 = 1024 * 1024;
 /// How much of a file's end is read for the last reply and the latest title.
 const TAIL_BYTES: u64 = 512 * 1024;
+
+/// What an agent's session files hold: the session a file is, by its name without
+/// `.jsonl`, and what an entry says of the session's title, first prompt and last reply.
+pub(in crate::chat) struct Format {
+    pub(in crate::chat) id: fn(&str) -> Option<&str>,
+    pub(in crate::chat) title: fn(&Value) -> Option<String>,
+    pub(in crate::chat) prompt: fn(&Value) -> Option<String>,
+    pub(in crate::chat) reply: fn(&Value) -> Option<String>,
+}
+
+/// Claude Code's session files, each named by its session.
+pub(super) const CLAUDE: Format = Format {
+    id: |name| Some(name),
+    title,
+    prompt,
+    reply,
+};
 
 /// The folder holding the chat's sessions, as this daemon reaches it, for Claude Code
 /// configured in `config` (its folder, as the running `claude` names it) and seeing the
@@ -53,7 +71,7 @@ fn claude_folder(environment: &ContentEnvironment, folder: &str, windows: bool) 
 }
 
 /// A Windows path: a drive's or a share's.
-fn is_windows_path(path: &str) -> bool {
+pub(in crate::chat) fn is_windows_path(path: &str) -> bool {
     let bytes = path.as_bytes();
     path.starts_with(r"\\")
         || (bytes.len() >= 3
@@ -63,7 +81,7 @@ fn is_windows_path(path: &str) -> bool {
 }
 
 /// `path`, as the chat's `claude` names it, as this daemon reaches it.
-fn reachable(environment: &ContentEnvironment, path: &str) -> Option<PathBuf> {
+pub(in crate::chat) fn reachable(environment: &ContentEnvironment, path: &str) -> Option<PathBuf> {
     if is_windows_path(path) {
         return cfg!(windows).then(|| PathBuf::from(path));
     }
@@ -88,9 +106,10 @@ fn project_key(folder: &str) -> String {
         .collect()
 }
 
-/// The sessions saved in `folder`, each with its title, first prompt, last reply, last
-/// change and size; sessions without a prompt or reply are left out.
-pub(super) fn list(folder: &Path) -> Vec<ChatSessionInfo> {
+/// The sessions saved in `folder` as `format` reads them, each with its title, first
+/// prompt, last reply, last change and size; sessions without a prompt or reply are left
+/// out.
+pub(in crate::chat) fn list(folder: &Path, format: &Format) -> Vec<ChatSessionInfo> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
@@ -102,10 +121,11 @@ pub(super) fn list(folder: &Path) -> Vec<ChatSessionInfo> {
                 .file_name()?
                 .to_str()?
                 .strip_suffix(".jsonl")
+                .and_then(format.id)
                 .filter(|id| !id.is_empty())?
                 .to_owned();
             let metadata = entry.metadata().ok().filter(std::fs::Metadata::is_file)?;
-            let saved = read(&path, &metadata);
+            let saved = read(&path, &metadata, format);
             if saved.first_prompt.is_none() && saved.last_reply.is_none() {
                 return None;
             }
@@ -133,7 +153,7 @@ struct Saved {
 type Stamp = (u64, Option<SystemTime>);
 
 /// What `path` holds, read again only once it changed.
-fn read(path: &Path, metadata: &std::fs::Metadata) -> Saved {
+fn read(path: &Path, metadata: &std::fs::Metadata, format: &Format) -> Saved {
     static READ: LazyLock<Mutex<HashMap<PathBuf, (Stamp, Saved)>>> =
         LazyLock::new(Default::default);
     let stamp = (metadata.len(), metadata.modified().ok());
@@ -151,11 +171,11 @@ fn read(path: &Path, metadata: &std::fs::Metadata) -> Saved {
     let mut line = String::new();
     while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
         if let Ok(entry) = serde_json::from_str::<Value>(&line) {
-            if let Some(found) = title(&entry) {
+            if let Some(found) = (format.title)(&entry) {
                 head_title = Some(found);
             }
             if saved.first_prompt.is_none() {
-                saved.first_prompt = prompt(&entry).map(|text| head(&text));
+                saved.first_prompt = (format.prompt)(&entry).map(|text| head(&text));
             }
         }
         line.clear();
@@ -178,10 +198,10 @@ fn read(path: &Path, metadata: &std::fs::Metadata) -> Saved {
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
     {
         if saved.title.is_none() {
-            saved.title = title(&entry);
+            saved.title = (format.title)(&entry);
         }
         if saved.last_reply.is_none() {
-            saved.last_reply = reply(&entry).map(|text| end(&text));
+            saved.last_reply = (format.reply)(&entry).map(|text| end(&text));
         }
         if saved.title.is_some() && saved.last_reply.is_some() {
             break;
@@ -226,7 +246,7 @@ fn reply(entry: &Value) -> Option<String> {
 }
 
 /// A message's text blocks, joined and trimmed; none when blank.
-fn text(content: &Value) -> Option<String> {
+pub(in crate::chat) fn text(content: &Value) -> Option<String> {
     let text = match content {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => blocks
@@ -319,7 +339,7 @@ mod tests {
         // Nothing said yet: left out.
         std::fs::write(folder.join("s2.jsonl"), lines[0].to_owned() + "\n").unwrap();
         std::fs::create_dir_all(folder.join("memory")).unwrap();
-        let sessions = list(&folder);
+        let sessions = list(&folder, &CLAUDE);
         assert_eq!(sessions.len(), 1);
         let session = &sessions[0];
         assert_eq!(session.id, "s1");

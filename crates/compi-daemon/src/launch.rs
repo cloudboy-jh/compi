@@ -429,6 +429,33 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn wsl_shell_starts_in_the_windows_home_unless_a_start_folder_is_set() {
+        let mut context = compi_protocol::LaunchContext::default();
+        context.profile.windows_shell = compi_protocol::WindowsShell::Wsl;
+        context.profile.executable = Some("/bin/bash".into());
+        let request = compi_protocol::LaunchRequest {
+            working_directory: None,
+            profile: None,
+        };
+        let start = |context: &compi_protocol::LaunchContext| {
+            let launch = resolve_profile(&request, Some(context)).unwrap();
+            let cd = launch.argv.iter().position(|arg| arg == "--cd").unwrap();
+            let folder = launch.argv[cd + 1].to_string_lossy().into_owned();
+            let distribution = launch.distribution.unwrap();
+            (folder, distribution)
+        };
+        let (folder, distribution) = start(&context);
+        let home = std::env::var("USERPROFILE").unwrap();
+        let wsl_path =
+            |path: &str| compi_protocol::wsl::wsl_path_for_windows(path, &distribution).unwrap();
+        assert_eq!(folder, wsl_path(&home));
+        let start_folder = std::env::temp_dir().to_string_lossy().into_owned();
+        context.profile.working_directory = Some(start_folder.clone());
+        assert_eq!(start(&context).0, wsl_path(&start_folder));
+    }
+
     #[test]
     fn explicit_non_shell_program_ignores_shell_integration() {
         let mut context = compi_protocol::LaunchContext::default();

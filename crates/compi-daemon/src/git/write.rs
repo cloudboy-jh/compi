@@ -130,13 +130,12 @@ pub fn write(
         GitAction::CreateBranch { name } => {
             repo.checked(&["switch", "-c", &name], None, HOOK_TIMEOUT)?;
         }
-        GitAction::CreateWorktree { base, hint } => {
+        GitAction::CreateWorktree { base } => {
             return super::worktree::create(
                 environment,
                 &site_request_repo,
                 &repo,
                 base.as_deref(),
-                hint.as_deref(),
             );
         }
         GitAction::RemoveWorktree {
@@ -151,7 +150,7 @@ pub fn write(
 }
 
 /// The lock serializing writes to the repository at `site`.
-fn repo_lock(site: &Site) -> Arc<Mutex<()>> {
+pub(super) fn repo_lock(site: &Site) -> Arc<Mutex<()>> {
     type Locks = HashMap<(ContentEnvironment, String), Arc<Mutex<()>>>;
     static LOCKS: LazyLock<Mutex<Locks>> = LazyLock::new(Mutex::default);
     let mut folder = site.folder.trim_end_matches(['/', '\\']).to_owned();

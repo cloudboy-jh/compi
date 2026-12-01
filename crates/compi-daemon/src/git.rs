@@ -7,6 +7,7 @@ mod worktree;
 mod write;
 
 pub use commit::read_commit;
+pub use worktree::{PROMPT_SLUG_WORDS, TITLE_SLUG_WORDS, branch_slug, rename_worktree_branch};
 pub use write::write;
 
 use crate::content_files::{self, Failure};
