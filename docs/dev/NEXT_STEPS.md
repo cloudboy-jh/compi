@@ -11,10 +11,9 @@ Latest public release: [0.9.6](https://github.com/cloudboy-jh/compi/releases/tag
 
 ## Release follow-through
 
-- Flaky Windows/Linux daemon tests seen on Core CI: `closing_a_chat_pane_ends_its_terminal_like_any_other` (fails every run on Windows at `affd289`, before any of the unreleased work: two surfaces after the chat's terminal exits) and `lost_shell_restarts_in_its_last_reported_directory` (its 10 s save wait).
 - Not seen natively: the macOS app, the Agents card's **Installed …** line off Windows.
-- Not run yet: Claude Code's and Codex's browser sign-ins and sign-outs from the chat, and the expired-sign-in card live.
-- Recheck the 0.8.1 and 0.8.2 fixes on an installed Windows build: PowerShell → WSL routing, chat code colours, sub-agents, question cards, `compi` in agent shells, one-line tool cards, File text size, Background service, the WSL chat note and `compi screenshot`.
+- Inspect the new provider list and sign-in card in narrow and wide chat panes. The Windows build and provider tests passed; this checkout's preview was blocked by another checkout running `compi-dev`.
+- Installed Windows 0.9.6: the healthy Background service case was checked; the stale-service Restart/Repair buttons still need a disposable installation with an older service. See [installed results](COMPLETED.md).
 - Not seen natively: the macOS app, providers and project dragging on macOS.
 - Not seen natively: the macOS app, sidebar dragging on macOS.
 - 0.9.5, not seen yet: the `/login` and `/logout` provider lists in a live chat; the return arrow on Windows; returning from Changes and Browser picks (Files, Terminal and Monitor were checked through a hook on macOS).

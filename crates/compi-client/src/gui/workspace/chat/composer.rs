@@ -1716,6 +1716,7 @@ impl CompiApp {
                                 cx,
                             )
                             .flex_none()
+                            .child(models::provider_icon(Some(row.provider), &name, &colors))
                             .child(
                                 div()
                                     .flex_1()

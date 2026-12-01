@@ -1,4 +1,4 @@
-//! Model and provider marks for the chat's model picker: LobeHub's monochrome icons
+//! Model and provider marks for chat: LobeHub's monochrome icons
 //! (github.com/lobehub/lobe-icons, `@lobehub/icons-static-svg` 1.104.0, MIT; its licence
 //! is `assets/models/LICENSE`), without their size and title attributes. They draw in
 //! the text colour around them.
@@ -21,29 +21,57 @@ macro_rules! model_icons {
                 ),
             )*
         ];
+
+        fn path(icon: &str) -> Option<&'static str> {
+            match icon {
+                $($file => Some(concat!("models/", $file, ".svg")),)*
+                _ => None,
+            }
+        }
     };
 }
 
 model_icons!(
+    "ai302",
+    "alibabacloud",
     "anthropic",
+    "antigravity",
     "aws",
+    "azure",
+    "baseten",
     "bedrock",
+    "cerebras",
     "claude",
+    "cloudflare",
     "cohere",
+    "cursor",
     "deepseek",
+    "fireworks",
     "gemini",
     "gemma",
+    "githubcopilot",
     "google",
     "grok",
+    "groq",
+    "huggingface",
+    "kilocode",
     "kimi",
     "meta",
     "minimax",
     "mistral",
+    "moonshot",
     "nvidia",
+    "ollama",
     "openai",
+    "opencode",
     "openrouter",
+    "perplexity",
     "qwen",
+    "together",
+    "vercel",
     "xai",
+    "xiaomimimo",
+    "zai",
     "zhipu",
 );
 
@@ -106,18 +134,40 @@ pub(super) fn for_model(value: &str, name: &str) -> Option<&'static str> {
 
 /// The mark of the provider a model is served by (`openrouter`, `amazon-bedrock`).
 pub(super) fn for_provider(provider: &str) -> Option<&'static str> {
-    let icon = match provider {
-        "anthropic" => "anthropic",
-        "openai" | "openai-codex" => "openai",
-        "openrouter" => "openrouter",
+    path(match provider {
+        "302ai" => "ai302",
+        "alibaba"
+        | "alibaba-cn"
+        | "alibaba-coding-plan"
+        | "alibaba-coding-plan-cn"
+        | "alibaba-token-plan"
+        | "alibaba-token-plan-cn" => "alibabacloud",
         "amazon-bedrock" | "bedrock-mantle" => "bedrock",
-        "google" | "google-vertex" | "google-gemini-cli" => "google",
-        "xai" => "xai",
-        "deepseek" => "deepseek",
-        "mistral" => "mistral",
-        _ => return None,
-    };
-    path(icon)
+        "azure-cognitive-services" | "azure-openai-responses" => "azure",
+        "cloudflare-ai-gateway" | "cloudflare-workers-ai" => "cloudflare",
+        "fireworks-ai" => "fireworks",
+        "github-copilot" | "github-copilot-enterprise" => "githubcopilot",
+        "google-antigravity" => "antigravity",
+        "google-vertex" | "google-vertex-anthropic" | "google-gemini-cli" => "google",
+        "kilo" => "kilocode",
+        "kimi-coding" | "kimi-code-plan-cn" | "kimi-code-plan-global" => "kimi",
+        "minimax-cn" | "minimax-coding-plan" | "minimax-cn-coding-plan" => "minimax",
+        "moonshotai" | "moonshotai-cn" => "moonshot",
+        "muse-code" => "meta",
+        "openai-codex" => "openai",
+        "opencode-go" => "opencode",
+        "qwen-portal" | "qwen-token-plan" | "qwen-token-plan-cn" | "qwen-token-plan-individual" => {
+            "qwen"
+        }
+        "togetherai" => "together",
+        "vercel-ai-gateway" | "vercel-ai" => "vercel",
+        "xiaomi" | "xiaomi-token-plan-cn" | "xiaomi-token-plan-ams" | "xiaomi-token-plan-sgp" => {
+            "xiaomimimo"
+        }
+        "zai-coding-plan" | "zai-coding-cn" => "zai",
+        "zhipuai" | "zhipuai-coding-plan" => "zhipu",
+        other => other,
+    })
 }
 
 /// The mark of an agent's own models, which name no provider: its model mark (Claude
@@ -129,17 +179,29 @@ pub(super) fn for_harness(harness: compi_protocol::chat::ChatHarness) -> Option<
     }
 }
 
-fn path(icon: &str) -> Option<&'static str> {
-    FILES.iter().map(|(path, _)| *path).find(|path| {
-        path.strip_prefix("models/")
-            .and_then(|file| file.strip_suffix(".svg"))
-            == Some(icon)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_ids_and_aliases_resolve_to_bundled_marks() {
+        for (provider, expected) in [
+            ("amazon-bedrock", "models/bedrock.svg"),
+            ("anthropic", "models/anthropic.svg"),
+            ("bedrock-mantle", "models/bedrock.svg"),
+            ("github-copilot", "models/githubcopilot.svg"),
+            ("google-gemini-cli", "models/google.svg"),
+            ("openai", "models/openai.svg"),
+            ("openai-codex", "models/openai.svg"),
+            ("opencode", "models/opencode.svg"),
+            ("opencode-go", "models/opencode.svg"),
+            ("openrouter", "models/openrouter.svg"),
+        ] {
+            assert_eq!(for_provider(provider), Some(expected));
+            assert!(file(expected).is_some());
+        }
+        assert_eq!(for_provider("custom-provider"), None);
+    }
 
     #[test]
     fn models_take_their_familys_mark_whoever_serves_them() {

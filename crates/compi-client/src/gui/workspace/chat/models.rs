@@ -510,6 +510,33 @@ fn mark(path: Option<&'static str>, size: f32, tint: Hsla) -> AnyElement {
     }
 }
 
+/// A provider as it appears in the picker, the provider list and its sign-in card.
+/// Agents may supply custom providers; give those a monogram instead of a blank slot.
+pub(super) fn provider_icon(
+    provider: Option<&str>,
+    name: &str,
+    colors: &ThemeColors,
+) -> AnyElement {
+    let tint = color(modal_text_color(colors.muted, colors));
+    if let Some(path) = provider.and_then(model_icons::for_provider) {
+        return mark(Some(path), 18.0, tint);
+    }
+    div()
+        .flex_none()
+        .size(ui_rems(18.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .border_1()
+        .border_color(color(colors.border))
+        .text_color(tint)
+        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(String::from(name.chars().next().unwrap_or('?')))
+        .into_any_element()
+}
+
 impl ChatModel {
     /// The harness's settings the picker shows: model, thinking level and mode.
     fn picker_options(&self) -> [Option<&ChatOption>; 3] {
@@ -1980,25 +2007,13 @@ impl CompiApp {
                 .enumerate()
                 .map(|(index, provider)| {
                     let name = provider_title(provider, harness);
-                    let icon = match (provider.and_then(model_icons::for_provider), provider) {
-                        (Some(path), _) => mark(Some(path), 18.0, muted),
-                        // The harness's own models: its mark, in its colours.
-                        (None, None) if own_models => img(harness_mark(harness))
+                    let icon = if provider.is_none() && own_models {
+                        img(harness_mark(harness))
                             .flex_none()
                             .size(ui_rems(18.0))
-                            .into_any_element(),
-                        (None, _) => div()
-                            .size(ui_rems(20.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(color(colors.border))
-                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(name.chars().next().map(String::from).unwrap_or_default())
-                            .into_any_element(),
+                            .into_any_element()
+                    } else {
+                        provider_icon(provider, &name, &colors)
                     };
                     tab(
                         index + 1,

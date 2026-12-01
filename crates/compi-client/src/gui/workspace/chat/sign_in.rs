@@ -9,7 +9,7 @@
 //! one; then it follows the sign-in the daemon runs where the chat runs (`SignInChat`):
 //! the page to open, a code or key to paste into the message box, and how it ended.
 //! `/update` updates the agent, and its card says how it went.
-use super::models::provider_name;
+use super::models::{provider_icon, provider_name};
 use super::*;
 use compi_protocol::chat::{
     ChatAccount, ChatAgentUpdate, ChatLogin, ChatProvider, ChatUpdateStep, model_provider,
@@ -119,18 +119,43 @@ fn place(chat: &ChatContent) -> String {
     }
 }
 
-/// An account as its line says it: who, how it pays, and why it no longer works.
+/// Keep the account's identity, plan and state short. A full expiration reason is
+/// available on hover in the provider list.
 fn account_line(account: &ChatAccount) -> String {
-    let mut line: Vec<String> = Vec::new();
-    line.extend(account.label.clone());
-    line.extend(account.plan.clone());
-    if let Some(reason) = &account.expired {
-        line.push(format!("Expired: {reason}"));
+    let mut line = account.label.clone().unwrap_or_default();
+    for part in account
+        .plan
+        .as_deref()
+        .into_iter()
+        .chain(account.expired.as_ref().map(|_| "Expired"))
+    {
+        if !line.is_empty() {
+            line.push_str(" · ");
+        }
+        line.push_str(part);
     }
     if line.is_empty() {
-        "Signed in".to_owned()
+        "Signed in".into()
     } else {
-        line.join(" · ")
+        line
+    }
+}
+
+fn account_status(accounts: &[ChatAccount]) -> String {
+    match accounts {
+        [] => "Not signed in".into(),
+        [only] => account_line(only),
+        many => {
+            let expired = many
+                .iter()
+                .filter(|account| account.expired.is_some())
+                .count();
+            if expired == 0 {
+                format!("{} accounts", many.len())
+            } else {
+                format!("{} accounts · {expired} expired", many.len())
+            }
+        }
     }
 }
 
@@ -250,16 +275,89 @@ fn push_picks<'a>(provider: &'a ChatProvider, sign_out: bool, picks: &mut Vec<Pr
 /// A provider list row's name and the line under it: its accounts, or that there are
 /// none.
 pub(super) fn pick_text(state: &ChatState, pick: &ProviderPick) -> (String, String) {
-    let accounts = if pick.accounts.is_empty() {
-        "Not signed in".to_owned()
+    (
+        provider_label(state, pick.provider),
+        account_status(pick.accounts),
+    )
+}
+
+fn account_hint(
+    line: gpui::Div,
+    id: (&'static str, usize),
+    account: &ChatAccount,
+    colors: &ThemeColors,
+) -> AnyElement {
+    if let Some(reason) = &account.expired {
+        line.id(id)
+            .text_color(color(colors.error))
+            .tooltip(controls::tooltip(
+                "Sign-in expired",
+                Some(reason.clone().into()),
+                None,
+            ))
+            .into_any_element()
     } else {
-        pick.accounts
-            .iter()
-            .map(account_line)
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    (provider_label(state, pick.provider), accounts)
+        line.into_any_element()
+    }
+}
+
+/// Name and status stay together; actions wrap to the right edge on a narrow pane.
+fn identity_row(
+    colors: &ThemeColors,
+    provider: Option<&str>,
+    title: String,
+    status: impl IntoElement,
+    buttons: Vec<AnyElement>,
+) -> gpui::Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x_3()
+        .gap_y_1()
+        .child(
+            div()
+                .flex_1()
+                .flex_basis(ui_rems(140.0))
+                .min_w_0()
+                .max_w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .when_some(provider, |row, id| {
+                    row.child(provider_icon(Some(id), &title, colors))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                        .text_color(color(modal_text_color(colors.muted, colors)))
+                        .child(
+                            div()
+                                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color(colors.foreground))
+                                .child(title),
+                        )
+                        .child(status),
+                ),
+        )
+        .when(!buttons.is_empty(), |row| {
+            row.child(
+                div()
+                    .ml_auto()
+                    .max_w_full()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_1()
+                    .children(buttons),
+            )
+        })
 }
 
 impl CompiApp {
@@ -270,27 +368,17 @@ impl CompiApp {
         state: &ChatState,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        let agent = format!("{} in {}", chat.harness.name(), place(chat));
         if let Some(login) = &state.login {
-            return Some(self.render_sign_in_progress(chat, state, login, &agent, cx));
+            return Some(self.render_sign_in_progress(chat, state, login, cx));
         }
         let offer = sign_in_offer(state)?;
         let name = provider_label(state, offer.provider);
-        let (title, detail) = match offer.expired {
-            Some(lost) => (
-                format!("{name} sign-in expired"),
-                format!(
-                    "{}{}. Sign in again for {agent}.",
-                    lost.label
-                        .as_deref()
-                        .map_or_else(String::new, |account| format!("{account}: ")),
-                    lost.expired.as_deref().unwrap_or_default()
-                ),
-            ),
-            None => (
-                format!("Sign in to {name}"),
-                format!("The last reply failed: {agent} isn't signed in to {name}."),
-            ),
+        let status = match offer.expired {
+            Some(account) => match &account.label {
+                Some(label) => format!("Sign-in expired · {label}").into(),
+                None => "Sign-in expired".into(),
+            },
+            None => "Sign-in required".into(),
         };
         let (id, provider) = (chat.id.clone(), offer.provider.to_owned());
         let sign_in = text_button("chat-sign-in", "Sign in")
@@ -307,8 +395,10 @@ impl CompiApp {
             },
         ));
         Some(self.chat_card(
-            title,
-            detail,
+            Some(offer.provider),
+            name,
+            status,
+            None,
             vec![sign_in.into_any_element(), more.into_any_element()],
         ))
     }
@@ -318,7 +408,6 @@ impl CompiApp {
         chat: &ChatContent,
         state: &ChatState,
         login: &ChatLogin,
-        agent: &str,
         cx: &Context<Self>,
     ) -> AnyElement {
         let name = provider_label(state, &login.provider);
@@ -340,33 +429,33 @@ impl CompiApp {
                 .into_any_element()
         };
         let (doing, done, failed) = if login.sign_out {
-            ("Signing out of", "Signed out of", "Couldn't sign out of")
+            ("Signing out…", "Signed out", "Sign-out failed")
         } else {
-            ("Signing in to", "Signed in to", "Couldn't sign in to")
+            ("Signing in…", "Signed in", "Sign-in failed")
         };
-        let (title, detail, buttons) = match &login.step {
+        let (status, detail, buttons) = match &login.step {
             ChatLoginStep::Waiting { note } => (
-                format!("{doing} {name}"),
-                note.clone().unwrap_or_else(|| {
-                    if login.url.is_some() {
-                        "Sign in on the page that opened, or open it here.".to_owned()
-                    } else {
-                        format!("Starting {agent}'s sign-in…")
-                    }
-                }),
+                if login.url.is_some() && !login.sign_out {
+                    "Waiting for browser sign-in".into()
+                } else {
+                    doing.into()
+                },
+                note.clone(),
                 open.into_iter().chain([dismiss("Cancel")]).collect(),
             ),
             ChatLoginStep::Code { prompt } => (
-                format!("{doing} {name}"),
-                format!("{prompt}: paste it in the message box below and press Enter."),
+                "Waiting for input".into(),
+                Some(format!(
+                    "{prompt}. Use the message box below and press Enter."
+                )),
                 open.into_iter().chain([dismiss("Cancel")]).collect(),
             ),
             ChatLoginStep::Done { account } => (
                 match account {
-                    Some(account) => format!("{done} {name} as {account}"),
-                    None => format!("{done} {name}"),
+                    Some(account) => format!("{done} · {account}").into(),
+                    None => done.into(),
                 },
-                format!("{agent} starts again with it."),
+                None,
                 vec![dismiss("Dismiss")],
             ),
             ChatLoginStep::Failed { message } => {
@@ -384,13 +473,13 @@ impl CompiApp {
                     }))
                     .into_any_element();
                 (
-                    format!("{failed} {name}"),
-                    message.clone(),
+                    failed.into(),
+                    Some(message.clone()),
                     vec![retry, dismiss("Dismiss")],
                 )
             }
         };
-        self.chat_card(title, detail, buttons)
+        self.chat_card(Some(&login.provider), name, status, detail, buttons)
     }
 
     /// The update card while the daemon shows the chat's agent's update and the user
@@ -460,7 +549,7 @@ impl CompiApp {
                 )
             }
         };
-        Some(self.chat_card(title, detail, buttons))
+        Some(self.chat_card(None, title, detail.into(), None, buttons))
     }
 
     /// The providers list (`/providers`), while open: each provider with its accounts and
@@ -515,35 +604,36 @@ impl CompiApp {
                         div()
                             .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                             .text_color(muted)
-                            .child(format!("What {agent} can sign in to")),
+                            .child(agent.clone()),
                     ),
             )
             .child(refresh)
             .child(close);
-        let body = match &state.providers {
-            None => div()
-                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                .text_color(muted)
-                .child(format!("Asking {agent}…"))
-                .into_any_element(),
-            Some(providers) if providers.is_empty() => div()
-                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                .text_color(muted)
-                .child(format!(
-                    "{agent} lists no providers. Sign in with /login and a provider's name."
-                ))
-                .into_any_element(),
-            Some(providers) => div()
-                .id("chat-providers-list")
-                .max_h(ui_rems(280.0))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .children(providers.iter().enumerate().map(|(index, provider)| {
-                    self.render_provider_row(chat, state, index, provider, cx)
-                }))
-                .into_any_element(),
-        };
+        let body =
+            match &state.providers {
+                None => div()
+                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                    .text_color(muted)
+                    .child(format!("Asking {agent}…"))
+                    .into_any_element(),
+                Some(providers) if providers.is_empty() => div()
+                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                    .text_color(muted)
+                    .child(format!(
+                        "{agent} lists no providers. Sign in with /login and a provider's name."
+                    ))
+                    .into_any_element(),
+                Some(providers) => div()
+                    .id("chat-providers-list")
+                    .max_h(ui_rems(280.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .children(providers.iter().enumerate().map(|(index, provider)| {
+                        self.render_provider_row(chat, index, provider, cx)
+                    }))
+                    .into_any_element(),
+            };
         Some(
             div()
                 .flex_none()
@@ -565,13 +655,16 @@ impl CompiApp {
     fn render_provider_row(
         &self,
         chat: &ChatContent,
-        state: &ChatState,
         index: usize,
         provider: &ChatProvider,
         cx: &Context<Self>,
     ) -> AnyElement {
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
+        let name = provider
+            .name
+            .clone()
+            .unwrap_or_else(|| provider_name(&provider.id));
         let signed_in = !provider.accounts.is_empty();
         let mut buttons: Vec<AnyElement> = Vec::new();
         let sign_in = |label: String, method: Option<String>, button: usize| {
@@ -599,85 +692,64 @@ impl CompiApp {
                 ));
             }
         }
-        // One sign-out for the provider, unless its accounts sign out one by one.
-        let one_by_one = provider.accounts.iter().all(|account| account.id.is_some());
-        if provider.sign_out && signed_in && !one_by_one {
-            buttons.push(self.sign_out_button(chat, provider, None, index * 8 + 7, cx));
+        // Keep a single sign-out with the other actions. If multiple accounts can
+        // sign out separately, put the button next to the account it affects.
+        let accounts = &provider.accounts;
+        let separate = accounts.len() > 1 && accounts.iter().all(|account| account.id.is_some());
+        if provider.sign_out && signed_in && !separate {
+            let account = match accounts.as_slice() {
+                [only] => only.id.clone(),
+                _ => None,
+            };
+            buttons.push(self.sign_out_button(chat, provider, account, index * 8 + 7, cx));
         }
-        let accounts: Vec<AnyElement> = if signed_in {
-            provider
-                .accounts
-                .iter()
-                .enumerate()
-                .map(|(number, account)| {
-                    let line = div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(if account.expired.is_some() {
-                            color(colors.error)
-                        } else {
-                            muted
-                        })
-                        .child(account_line(account));
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(line)
-                        .when(provider.sign_out && one_by_one, |row| {
-                            row.child(self.sign_out_button(
-                                chat,
-                                provider,
-                                account.id.clone(),
-                                (index * 8 + 7) * 64 + number,
-                                cx,
-                            ))
-                        })
-                        .into_any_element()
-                })
-                .collect()
-        } else {
-            vec![
-                div()
-                    .text_color(muted)
-                    .child("Not signed in")
-                    .into_any_element(),
-            ]
+        let status = div().child(account_status(accounts));
+        let status = match accounts.as_slice() {
+            [only] => account_hint(status, ("chat-provider-status", index), only, &colors),
+            _ => status.into_any_element(),
         };
         div()
             .flex()
-            .items_start()
-            .gap_3()
+            .flex_col()
             .py_1p5()
             .when(index > 0, |row| {
                 row.border_t_1().border_color(color(colors.border))
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                    .child(
-                        div()
-                            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                            .text_color(color(colors.foreground))
-                            .child(provider_label(state, &provider.id)),
-                    )
-                    .children(accounts),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_wrap()
-                    .justify_end()
-                    .max_w(ui_rems(360.0))
-                    .gap_1()
-                    .children(buttons),
-            )
+            .child(identity_row(
+                &colors,
+                Some(&provider.id),
+                name,
+                status,
+                buttons,
+            ))
+            .when(accounts.len() > 1, |row| {
+                row.children(accounts.iter().enumerate().map(|(number, account)| {
+                    let key = (index * 8 + 7) * 64 + number;
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pl(ui_rems(26.0))
+                        .pt_1()
+                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                        .text_color(muted)
+                        .child(account_hint(
+                            div().flex_1().min_w_0().child(account_line(account)),
+                            ("chat-provider-account", key),
+                            account,
+                            &colors,
+                        ))
+                        .when(provider.sign_out && separate, |row| {
+                            row.child(self.sign_out_button(
+                                chat,
+                                provider,
+                                account.id.clone(),
+                                key,
+                                cx,
+                            ))
+                        })
+                }))
+            })
             .into_any_element()
     }
 
@@ -698,49 +770,36 @@ impl CompiApp {
             .into_any_element()
     }
 
-    /// A card above the message box: a title, a line under it, then its buttons.
-    fn chat_card(&self, title: String, detail: String, buttons: Vec<AnyElement>) -> AnyElement {
+    /// Keep the provider, status and actions together. Only an outstanding step or
+    /// failure needs the extra line spanning the card.
+    fn chat_card(
+        &self,
+        provider: Option<&str>,
+        title: String,
+        status: SharedString,
+        detail: Option<String>,
+        buttons: Vec<AnyElement>,
+    ) -> AnyElement {
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
         div()
             .flex()
-            .items_center()
-            .gap_3()
+            .flex_col()
             .px_3()
             .py_2()
             .rounded(ui_rems(8.0))
             .border_1()
-            .border_color(color(colors.accent).opacity(0.5))
+            .border_color(if provider.is_some() {
+                color(colors.border)
+            } else {
+                color(colors.accent).opacity(0.5)
+            })
             .bg(color(colors.surface))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(color(colors.foreground))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                            .text_color(muted)
-                            .child(detail),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .children(buttons),
-            )
+            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+            .child(identity_row(&colors, provider, title, status, buttons))
+            .when_some(detail, |card, detail| {
+                card.child(div().pt_1().text_color(muted).child(detail))
+            })
             .into_any_element()
     }
 
@@ -882,6 +941,24 @@ impl CompiApp {
 mod tests {
     use super::*;
     use compi_protocol::chat::{ChatChoice, ChatOption, ChatSignInMethod};
+
+    #[test]
+    fn account_status_distinguishes_missing_active_and_expired_accounts() {
+        let active = ChatAccount {
+            label: Some("work".into()),
+            plan: Some("Pro".into()),
+            ..ChatAccount::default()
+        };
+        let expired = ChatAccount {
+            expired: Some("Refresh token revoked".into()),
+            ..ChatAccount::default()
+        };
+        assert_eq!(account_status(&[]), "Not signed in");
+        assert_eq!(account_status(&[ChatAccount::default()]), "Signed in");
+        assert_eq!(account_status(std::slice::from_ref(&active)), "work · Pro");
+        assert_eq!(account_status(std::slice::from_ref(&expired)), "Expired");
+        assert_eq!(account_status(&[active, expired]), "2 accounts · 1 expired");
+    }
 
     fn state(model: &str) -> ChatState {
         ChatState {

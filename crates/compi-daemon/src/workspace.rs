@@ -4868,18 +4868,17 @@ mod tests {
         ));
         let (store, workspace) = WorkspaceStore::open_path(path.clone(), &[]).unwrap();
         let (actor, effects) = WorkspaceActor::start(store, workspace);
-        actor
-            .mutate(request(
-                &actor,
-                "initialize",
-                0,
-                WorkspaceMutation::Initialize {
-                    cols: 80,
-                    rows: 24,
-                    working_directory: None,
-                },
-            ))
-            .unwrap();
+        let initialize = request(
+            &actor,
+            "initialize",
+            0,
+            WorkspaceMutation::Initialize {
+                cols: 80,
+                rows: 24,
+                working_directory: None,
+            },
+        );
+        let initialized = actor.mutate(initialize.clone()).unwrap();
         let WorkspaceEffect::Launch(surface, _) = effects.recv().unwrap() else {
             unreachable!()
         };
@@ -4892,27 +4891,18 @@ mod tests {
         };
         // An existing directory, so the resume check passes on every platform.
         let project = std::env::temp_dir().to_string_lossy().into_owned();
-        let revision = actor.snapshot().unwrap().revision;
         observe_directory("/home/me/first");
         observe_directory(&project);
-        // Each observation is its own write-through save, and the second waits behind the
-        // first. Wait for it on disk: dropping the actor discards anything still queued.
-        let saved = serde_json::to_string(&project).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !std::fs::read_to_string(&path).is_ok_and(|text| text.contains(&saved)) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "last directory never saved"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-        // Directory changes are saved without a client-visible revision.
-        assert_eq!(actor.snapshot().unwrap().revision, revision);
+        // A mutation waits behind both observation commits. Replaying the same request
+        // returns its receipt without writing the manifest or advancing the revision.
+        assert_eq!(actor.mutate(initialize).unwrap(), initialized);
+        assert_eq!(actor.snapshot().unwrap().revision, initialized.revision);
         drop(actor);
         drop(effects);
 
-        // Restarting the daemon loses the shell; restarting it resumes in /home/me/project.
+        // Reopen the real manifest, independently of the actor that saved it.
         let (store, reopened) = WorkspaceStore::open_path(path.clone(), &[]).unwrap();
+        assert_eq!(reopened.last_directories.get(&surface.id), Some(&project));
         assert_eq!(reopened.surfaces[0].status, SurfaceStatus::Lost);
         let (actor, effects) = WorkspaceActor::start(store, reopened);
         // The tab saved without a project gets one from the shell's last directory.
@@ -4932,17 +4922,11 @@ mod tests {
                 },
             ))
             .unwrap();
-        let launched = loop {
-            match effects.recv().unwrap() {
-                WorkspaceEffect::Launch(launched, _) => break launched,
-                WorkspaceEffect::Batch(batch) => {
-                    if let Some(WorkspaceEffect::Launch(launched, _)) = batch.into_iter().next() {
-                        break launched;
-                    }
-                }
-                WorkspaceEffect::End { .. } => panic!("restart must not end anything"),
-            }
+        let WorkspaceEffect::Launch(launched, _) = effects.recv().unwrap() else {
+            panic!("restarting the lost shell must launch only that shell");
         };
+        assert_eq!(launched.id, surface.id);
+        assert_ne!(launched.process_lifetime_id, surface.process_lifetime_id);
         assert_eq!(
             launched.launch.working_directory.as_deref(),
             Some(project.as_str())
@@ -7562,6 +7546,7 @@ mod tests {
             panic!("closing the chat's pane ends its terminal");
         };
         assert_eq!(surface_id, surface.id);
+        assert_eq!(process_lifetime_id, surface.process_lifetime_id);
         assert!(matches!(effects.try_recv(), Err(TryRecvError::Empty)));
         let ending = actor.snapshot().unwrap();
         assert_eq!(
@@ -7573,9 +7558,16 @@ mod tests {
             process_lifetime_id,
             exit_code: 0,
         });
-        let closed = wait_revision(&actor, ending.revision + 1);
+        // Project discovery can also advance the revision; only removal proves exit cleanup.
+        let closed = wait_for(&actor, "the chat terminal's removal", |workspace| {
+            workspace.surface(&surface.id).is_none()
+        });
         assert_eq!(closed.surfaces.len(), 1);
         assert_eq!(closed.surfaces[0].id, plain.id);
+        assert_eq!(
+            closed.surfaces[0].process_lifetime_id,
+            plain.process_lifetime_id
+        );
         assert!(matches!(
             &closed.sessions[0].tabs[0].layout,
             LayoutNode::Pane { surface_id, view: None, .. } if *surface_id == plain.id
