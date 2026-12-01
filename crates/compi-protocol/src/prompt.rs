@@ -38,7 +38,8 @@ impl PromptProvider {
 pub enum PromptShell {
     Bash,
     Zsh,
-    /// Windows PowerShell on a Windows daemon's host.
+    /// PowerShell on a Windows daemon's host: PowerShell 7 when installed, else Windows
+    /// PowerShell.
     PowerShell,
 }
 
@@ -54,14 +55,19 @@ impl PromptShell {
         }
     }
 
-    /// Recognize a supported shell from an executable path such as `/usr/bin/zsh` or
+    /// Recognize a supported shell from an executable path such as `/usr/bin/zsh`,
+    /// `C:\Program Files\PowerShell\7\pwsh.exe` or
     /// `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`.
     pub fn from_path(path: &str) -> Option<Self> {
         let name = path.rsplit(['/', '\\']).next()?;
         match name {
             "bash" => Some(Self::Bash),
             "zsh" => Some(Self::Zsh),
-            _ if name.eq_ignore_ascii_case("powershell.exe") => Some(Self::PowerShell),
+            _ if name.eq_ignore_ascii_case("powershell.exe")
+                || name.eq_ignore_ascii_case("pwsh.exe") =>
+            {
+                Some(Self::PowerShell)
+            }
             _ => None,
         }
     }

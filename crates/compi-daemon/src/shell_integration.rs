@@ -102,7 +102,54 @@ pub(crate) fn windows_folders() -> Option<String> {
         .then(|| list.join("|"))
 }
 
-/// Windows PowerShell's arguments with Compi's integration: it runs after the user's
+/// The user's PowerShell: PowerShell 7 (`pwsh.exe`) on the search path or where its
+/// installers put it, else Windows PowerShell, which every Windows has. Each loads its own
+/// profile, so a tab runs the PowerShell the user set up.
+#[cfg(windows)]
+pub(crate) fn powershell_program() -> std::path::PathBuf {
+    let env = |key| std::env::var_os(key).filter(|value| !value.is_empty());
+    find_powershell(
+        env("PATH").as_deref(),
+        env("ProgramFiles").map(Into::into),
+        env("LOCALAPPDATA").map(Into::into),
+        env("SystemRoot").map(Into::into),
+    )
+}
+
+#[cfg(windows)]
+fn find_powershell(
+    path: Option<&std::ffi::OsStr>,
+    program_files: Option<std::path::PathBuf>,
+    local_app_data: Option<std::path::PathBuf>,
+    system_root: Option<std::path::PathBuf>,
+) -> std::path::PathBuf {
+    let mut folders: Vec<std::path::PathBuf> = path
+        .map(|path| std::env::split_paths(path).collect())
+        .unwrap_or_default();
+    if let Some(program_files) = program_files {
+        folders.extend(
+            ["7", "7-preview"].map(|version| program_files.join("PowerShell").join(version)),
+        );
+    }
+    // A Microsoft Store install is an app execution alias, which only a link's own
+    // metadata finds.
+    folders.extend(local_app_data.map(|folder| folder.join(r"Microsoft\WindowsApps")));
+    folders
+        .into_iter()
+        .map(|folder| folder.join("pwsh.exe"))
+        .find(|program| {
+            program
+                .symlink_metadata()
+                .is_ok_and(|metadata| !metadata.is_dir())
+        })
+        .unwrap_or_else(|| {
+            system_root
+                .unwrap_or_else(|| r"C:\Windows".into())
+                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+        })
+}
+
+/// PowerShell's arguments with Compi's integration: it runs after the user's
 /// profile (`-NoExit`), as an encoded command, which the script execution policy does not
 /// block the way it blocks a script file.
 #[cfg(windows)]
@@ -938,30 +985,26 @@ pub(crate) fn warm_wsl(distribution: &str) -> Result<()> {
     Ok(())
 }
 
-/// Starts Windows PowerShell once, without a profile, so the first terminal's PowerShell
-/// finds its program and libraries already read from disk; encodes Compi's integration.
+/// Starts the user's PowerShell once, without a profile, so the first terminal's
+/// PowerShell finds its program and libraries already read from disk; encodes Compi's
+/// integration.
 #[cfg(windows)]
 pub(crate) fn warm_powershell() {
     use std::os::windows::process::CommandExt;
     powershell_argv();
-    let Some(root) = std::env::var_os("SystemRoot") else {
-        return;
-    };
-    let _ = std::process::Command::new(
-        std::path::PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-    )
-    .args([
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        "exit",
-    ])
-    .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0)
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null())
-    .status();
+    let _ = std::process::Command::new(powershell_program())
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "exit",
+        ])
+        .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 }
 
 /// Links the Windows commands of the current search path into `bridge`'s
@@ -1299,6 +1342,33 @@ mod windows_tests {
             length < 30_000,
             "PowerShell startup needs {length} UTF-16 units"
         );
+    }
+
+    #[test]
+    fn the_users_powershell_7_wins_over_windows_powershell() {
+        let root = std::env::temp_dir().join(format!("compi-pwsh-{}", std::process::id()));
+        let on_path = root.join("bin");
+        let program_files = root.join("Program Files");
+        let installed = program_files.join(r"PowerShell\7");
+        std::fs::create_dir_all(&on_path).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        let windows = root.join("Windows");
+        let fallback = windows.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let path = std::env::join_paths([&on_path]).unwrap();
+        let find = || {
+            find_powershell(
+                Some(&path),
+                Some(program_files.clone()),
+                None,
+                Some(windows.clone()),
+            )
+        };
+        assert_eq!(find(), fallback);
+        std::fs::write(installed.join("pwsh.exe"), "").unwrap();
+        assert_eq!(find(), installed.join("pwsh.exe"));
+        std::fs::write(on_path.join("pwsh.exe"), "").unwrap();
+        assert_eq!(find(), on_path.join("pwsh.exe"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

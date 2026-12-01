@@ -1,4 +1,4 @@
-//! Prompt settings for Windows PowerShell on this host: what the POSIX `PROBE` and
+//! Prompt settings for the user's PowerShell on this host: what the POSIX `PROBE` and
 //! `PREVIEW` scripts do in a Unix account, done natively. Records use the scripts'
 //! formats so both share their parsers. Paths use `/`, as in `C:/Users/me`.
 use super::target::{Target, run};
@@ -18,11 +18,9 @@ fn env_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Windows PowerShell, which Compi starts.
+/// The user's PowerShell, which Compi starts.
 pub(super) fn powershell() -> String {
-    env_path("SystemRoot")
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+    crate::shell_integration::powershell_program()
         .to_string_lossy()
         .into_owned()
 }
@@ -90,6 +88,8 @@ pub(super) fn probe_output(target: &Target) -> Result<String, String> {
         format!("home\t{home}"),
         format!("login_shell\t{}", powershell()),
     ];
+    // The profile folder is the shell's own: `Documents\PowerShell` for PowerShell 7,
+    // `Documents\WindowsPowerShell` for Windows PowerShell.
     let shell = output(
         target,
         Path::new(&powershell()),
@@ -98,12 +98,12 @@ pub(super) fn probe_output(target: &Target) -> Result<String, String> {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "[Environment]::GetFolderPath('MyDocuments'); Get-ExecutionPolicy; Import-Module PSReadLine -ErrorAction Stop; (Get-Command Get-PSReadLineKeyHandler -ErrorAction Stop).Parameters.ContainsKey('Chord')",
+            "Split-Path $PROFILE.CurrentUserCurrentHost; Get-ExecutionPolicy; Import-Module PSReadLine -ErrorAction Stop; (Get-Command Get-PSReadLineKeyHandler -ErrorAction Stop).Parameters.ContainsKey('Chord')",
         ],
     );
     let mut lines = shell.lines().map(str::trim);
-    if let Some(documents) = lines.next().filter(|line| !line.is_empty()) {
-        let folder = format!("{}/WindowsPowerShell", documents.replace('\\', "/"));
+    if let Some(folder) = lines.next().filter(|line| !line.is_empty()) {
+        let folder = folder.replace('\\', "/");
         records.push(format!(
             "profile\t{folder}/Microsoft.PowerShell_profile.ps1"
         ));

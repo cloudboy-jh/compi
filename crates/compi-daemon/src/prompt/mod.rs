@@ -309,7 +309,7 @@ fn probe(target: &Target) -> Result<Facts, Failure> {
     #[cfg(windows)]
     let output = if target.is_windows() {
         windows::probe_output(target)
-            .map_err(|error| internal(format!("could not inspect Windows PowerShell: {error}")))?
+            .map_err(|error| internal(format!("could not inspect PowerShell: {error}")))?
             .into_bytes()
     } else {
         target

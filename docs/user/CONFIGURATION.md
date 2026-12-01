@@ -240,7 +240,7 @@ Floating panes keep their **Keyboard** label with every option. When the system 
 
 ## Shell (Windows)
 
-Compi picks the shell each new tab or split starts: WSL in a folder only Linux has, Windows PowerShell anywhere else. **Settings → General → Shell** overrides it. Open tabs keep their shell. Configurations from before the choice existed stay on WSL. See [Usage](USAGE.md) for what each shell gets.
+Compi picks the shell each new tab or split starts: WSL in a folder only Linux has, PowerShell anywhere else (PowerShell 7 when installed, else Windows PowerShell). **Settings → General → Shell** overrides it. Open tabs keep their shell. Configurations from before the choice existed stay on WSL. See [Usage](USAGE.md) for what each shell gets.
 
 ```toml
 [shell]

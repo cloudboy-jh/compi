@@ -292,7 +292,7 @@ pub fn resolve_profile(
     }
 }
 
-/// Windows PowerShell on the host, in the requested folder or the user's profile folder.
+/// The user's PowerShell on the host, in the requested folder or the user's profile folder.
 #[cfg(windows)]
 fn resolve_powershell(
     profile: &compi_protocol::LaunchProfile,
@@ -300,17 +300,19 @@ fn resolve_powershell(
     context: Option<&compi_protocol::LaunchContext>,
 ) -> Result<LaunchDescription> {
     let executable = match &profile.executable {
-        Some(executable) => PathBuf::from(executable),
-        None => PathBuf::from(std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?)
-            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+        Some(executable) => {
+            let executable = PathBuf::from(executable);
+            if !executable.is_absolute() || !executable.is_file() {
+                return Err(format!(
+                    "configured shell is not an absolute Windows path: {}",
+                    executable.display()
+                )
+                .into());
+            }
+            executable
+        }
+        None => shell_integration::powershell_program(),
     };
-    if !executable.is_absolute() || !executable.is_file() {
-        return Err(format!(
-            "configured shell is not an absolute Windows path: {}",
-            executable.display()
-        )
-        .into());
-    }
     // The default shell gets Compi's integration; a configured one runs as configured.
     let argv = if profile.executable.is_none() && profile.args.is_empty() {
         shell_integration::powershell_argv()
