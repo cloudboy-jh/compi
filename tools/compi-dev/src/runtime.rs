@@ -5,7 +5,7 @@ use crate::classify::Component;
 use crate::controller::{
     BuildOutcome, Controller, DaemonStamp, Effects, Note, Target, count, seconds,
 };
-use crate::layout::{INSTANCE, Layout, executable, is_within, same_file};
+use crate::layout::{Layout, executable, is_within, same_file};
 use crate::log::{self, Tag, Tone};
 use crate::process;
 use crate::watch::{Debouncer, Tree};
@@ -45,19 +45,24 @@ pub fn run(options: Options) -> Result<(), String> {
     }
     let layout = Layout::discover()?;
     layout.prepare()?;
-    let _runner_lock = layout.lock_runner()?;
+    let runner_lock = layout.lock_runner()?;
     // Where ordinary (non-`cargo dev`) previews register their windows, resolved before
     // the override below.
     let shared_data = compi_protocol::paths::data_dir().ok();
     // SAFETY: still single-threaded and no child exists yet. Every dev process, and the
-    // runner's own protocol calls, resolve state from this isolated directory.
-    unsafe { std::env::set_var("COMPI_DATA_DIR", &layout.data) };
+    // runner's own protocol calls, resolve state from this isolated directory. A runner
+    // started in a Compi shell must not hand that Compi's supervisor to the dev daemon.
+    unsafe {
+        std::env::set_var("COMPI_DATA_DIR", &layout.data);
+        std::env::remove_var("COMPI_SUPERVISOR_PID");
+    }
     if options.stop {
-        return stop(layout, shared_data);
+        return stop(layout, shared_data, runner_lock.replaced);
     }
     process::install_interrupt_handler();
     log::init();
-    log::header(INSTANCE, &relative(&layout.root, &layout.workspace));
+    log::header(&layout.instance, &relative(&layout.root, &layout.workspace));
+    note_replaced(runner_lock.replaced);
     let mut dev = Dev::new(layout, shared_data);
     dev.stop_strays();
     dev.close_stale_previews();
@@ -84,7 +89,9 @@ pub fn run(options: Options) -> Result<(), String> {
                     "unknown command {text:?} · ⏎ reopen preview · r⏎ restart dev daemon · q⏎ quit"
                 ),
             ),
-            Err(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            // Input closed (no terminal): keep watching at the same pace, without spinning.
+            Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(POLL),
         }
         let changes = tree.refresh();
         if !changes.paths.is_empty() {
@@ -107,7 +114,7 @@ pub fn run(options: Options) -> Result<(), String> {
     controller.shutdown(&mut dev);
     log::finish();
     log::line(Tag::Preview, Tone::Plain, "closed");
-    if let Ok(status) = DaemonClient::lifecycle_status(Some(INSTANCE)) {
+    if let Ok(status) = DaemonClient::lifecycle_status(Some(&dev.layout.instance)) {
         log::line(
             Tag::Daemon,
             Tone::Plain,
@@ -162,8 +169,9 @@ fn run_on_windows(options: &Options) -> Result<(), String> {
 
 /// `cargo dev --stop`: close dev previews and stray checkout instances, then deliberately
 /// end the dev daemon.
-fn stop(layout: Layout, shared_data: Option<PathBuf>) -> Result<(), String> {
+fn stop(layout: Layout, shared_data: Option<PathBuf>, replaced: Option<u32>) -> Result<(), String> {
     log::init();
+    note_replaced(replaced);
     let mut dev = Dev::new(layout, shared_data);
     dev.stop_strays();
     dev.close_stale_previews();
@@ -175,6 +183,16 @@ fn stop(layout: Layout, shared_data: Option<PathBuf>) -> Result<(), String> {
     let shells = dev.stop_daemon().inspect_err(|_| log::finish())?;
     render(Note::DaemonStopped { shells });
     Ok(())
+}
+
+fn note_replaced(replaced: Option<u32>) {
+    if let Some(pid) = replaced {
+        log::line(
+            Tag::Dev,
+            Tone::Plain,
+            &format!("ended the previous `cargo dev` for this checkout · pid {pid}"),
+        );
+    }
 }
 
 struct Preview {
@@ -235,10 +253,14 @@ impl Dev {
                 return;
             }
         };
-        for daemon in daemons
-            .iter()
-            .filter(|daemon| is_stray(&daemon.executable, &target, &own_daemon))
-        {
+        // This runtime's own daemon binary under another instance is stray too: a daemon
+        // from before the instance was named after the checkout.
+        let own_instance = self.layout.instance.clone();
+        for daemon in daemons.iter().filter(|daemon| {
+            is_stray(&daemon.executable, &target, &own_daemon)
+                || (same_file(&daemon.executable, &own_daemon)
+                    && daemon.instance.as_deref() != Some(own_instance.as_str()))
+        }) {
             let name = daemon.instance.as_deref().unwrap_or("default");
             let ended = match stop_daemon_process(daemon) {
                 Some(shells) => count(shells, "shell"),
@@ -255,22 +277,22 @@ impl Dev {
         }
     }
 
-    /// Refuse to drive a `compi-dev` daemon that this checkout did not start.
+    /// Refuse to drive a dev daemon that this checkout did not start.
     fn inspect_daemon(&mut self) -> Result<Option<DaemonStamp>, String> {
         let stamp = std::fs::read(&self.layout.stamp)
             .ok()
             .filter(|_| self.layout.daemon_exe().is_file())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        match DaemonClient::lifecycle_status(Some(INSTANCE)) {
+        match DaemonClient::lifecycle_status(Some(&self.layout.instance)) {
             Ok(status) => {
                 if !same_file(
                     Path::new(&status.daemon_executable),
                     &self.layout.daemon_exe(),
                 ) {
                     return Err(format!(
-                        "instance `{INSTANCE}` is served by {}, not this checkout's dev runtime. \
+                        "instance `{}` is served by {}, not this checkout's dev runtime. \
                          Stop it deliberately (its shells end) and run `cargo dev` again.",
-                        status.daemon_executable
+                        self.layout.instance, status.daemon_executable
                     ));
                 }
                 log::line(
@@ -327,7 +349,7 @@ impl Dev {
         let mut command = Command::new(self.layout.client_exe());
         command
             .arg("--instance")
-            .arg(INSTANCE)
+            .arg(&self.layout.instance)
             .arg("--config")
             .arg(&self.layout.config)
             .current_dir(&self.layout.workspace)
@@ -368,7 +390,7 @@ impl Dev {
     }
 
     fn open_preview(&mut self) -> Result<(), String> {
-        let signal = ReadySignal::capture();
+        let signal = ReadySignal::capture(&self.layout.instance);
         let mut child = self.spawn_preview()?;
         match Self::wait_until_ready(&mut child, &signal) {
             Ok(()) => {
@@ -389,7 +411,7 @@ struct ReadySignal;
 
 #[cfg(windows)]
 impl ReadySignal {
-    fn capture() -> Self {
+    fn capture(_: &str) -> Self {
         Self
     }
 
@@ -403,25 +425,30 @@ impl ReadySignal {
 /// attaching, so a new daemon session from the preview is the readiness signal.
 #[cfg(not(windows))]
 struct ReadySignal {
+    instance: String,
     before: BTreeSet<u64>,
 }
 
 #[cfg(not(windows))]
 impl ReadySignal {
-    fn connected() -> BTreeSet<u64> {
-        DaemonClient::lifecycle_status(Some(INSTANCE))
+    fn connected(instance: &str) -> BTreeSet<u64> {
+        DaemonClient::lifecycle_status(Some(instance))
             .map(|status| status.connected_clients.into_iter().collect())
             .unwrap_or_default()
     }
 
-    fn capture() -> Self {
+    fn capture(instance: &str) -> Self {
         Self {
-            before: Self::connected(),
+            instance: instance.to_owned(),
+            before: Self::connected(instance),
         }
     }
 
     fn reached(&self, _: &Child) -> bool {
-        Self::connected().difference(&self.before).next().is_some()
+        Self::connected(&self.instance)
+            .difference(&self.before)
+            .next()
+            .is_some()
     }
 }
 
@@ -459,7 +486,7 @@ impl Effects for Dev {
     }
 
     fn daemon_running(&mut self) -> bool {
-        DaemonClient::endpoint_available(Some(INSTANCE), Duration::from_millis(100))
+        DaemonClient::endpoint_available(Some(&self.layout.instance), Duration::from_millis(100))
             .unwrap_or(false)
     }
 
@@ -481,7 +508,7 @@ impl Effects for Dev {
             .map_err(|error| format!("{}: {error}", log_path.display()))?;
         let mut daemon = process::spawn_daemon(
             &self.layout.daemon_exe(),
-            &["--instance", INSTANCE],
+            &["--instance", &self.layout.instance],
             &self.layout.workspace,
             log,
         )
@@ -515,21 +542,44 @@ impl Effects for Dev {
     }
 
     fn stop_daemon(&mut self) -> Result<usize, String> {
+        let instance = self.layout.instance.as_str();
         let status =
-            DaemonClient::lifecycle_status(Some(INSTANCE)).map_err(|error| error.to_string())?;
+            DaemonClient::lifecycle_status(Some(instance)).map_err(|error| error.to_string())?;
         if !same_file(
             Path::new(&status.daemon_executable),
             &self.layout.daemon_exe(),
         ) {
             return Err(format!(
-                "instance `{INSTANCE}` is served by {}, not this checkout",
+                "instance `{instance}` is served by {}, not this checkout",
                 status.daemon_executable
             ));
         }
         let shells = status.live_surfaces.len();
-        DaemonClient::conditional_stop(Some(INSTANCE), &status.consent(), Duration::from_secs(15))
-            .map_err(|error| error.to_string())?;
-        Ok(shells)
+        let Err(error) = DaemonClient::conditional_stop(
+            Some(instance),
+            &status.consent(),
+            Duration::from_secs(15),
+        ) else {
+            return Ok(shells);
+        };
+        // It agreed to stop but is still there, often waiting on a shell that will not
+        // close. It is this checkout's own dev daemon and its shells were already given
+        // up, so end it rather than keep the old build running. Only the daemon itself:
+        // a daemon launched from a Compi shell can report that Compi's supervisor.
+        log::line(
+            Tag::Daemon,
+            Tone::Warn,
+            &format!("did not stop ({error}) · ending pid {}", status.daemon_pid),
+        );
+        process::terminate(status.daemon_pid);
+        if process::wait_pid(status.daemon_pid, Duration::from_secs(5)) {
+            Ok(shells)
+        } else {
+            Err(format!(
+                "dev daemon pid {} would not end",
+                status.daemon_pid
+            ))
+        }
     }
 
     fn preview_running(&mut self) -> bool {

@@ -44,8 +44,8 @@ Latest public release: [0.9.7](https://github.com/cloudboy-jh/compi/releases/tag
 
 - Chat text overlap after resizing a window (reported 2026-11-09). One cause fixed for 0.7.3: tool rows whose title has line breaks drew over the rows below. Not confirmed to be the reported case; needs a screenshot or steps if it comes back.
 - A PowerShell tab in a `\\wsl.localhost` folder does not report it, so splits start in the last Windows folder.
-- `cargo dev` restart often says "did not exit after acknowledged shutdown" and keeps the old daemon (also seen with `cargo dev --stop` when the daemon had exited).
-- Developer/probe daemon launches from a supervised Compi shell inherit `COMPI_SUPERVISOR_PID`.
+- `cargo dev` restart often said "did not exit after acknowledged shutdown" and kept the old daemon. The runner now ends its own daemon when that happens; why the daemon outlives its acknowledged shutdown is still unknown.
+- Probe daemon launches from a supervised Compi shell inherit `COMPI_SUPERVISOR_PID` (`cargo dev` now drops it).
 - `%LOCALAPPDATA%\Compi\update-gui-hosts-v1` keeps a `.lock` per GUI process ever run (hundreds since October).
 
 ## CI and release
