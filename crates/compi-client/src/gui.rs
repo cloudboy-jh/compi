@@ -1062,6 +1062,8 @@ struct CompiApp {
     settings: workspace::settings::SettingsUi,
     /// Monitor panes and the window's process samples; see `monitor`.
     monitor: workspace::monitor::MonitorUi,
+    /// Review panes' lists; see `review`.
+    review: workspace::review::ReviewUi,
     /// Browser panes' pages; see `browser`.
     browser: workspace::browser::BrowserUi,
     /// Chat panes' transcripts, drafts and watchers; see `chat`.

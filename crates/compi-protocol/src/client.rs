@@ -1192,6 +1192,30 @@ impl DaemonClient {
         }
     }
 
+    /// Each of `projects`' commits since it was last reviewed, in the same order.
+    pub fn read_review(
+        &mut self,
+        projects: Vec<crate::Project>,
+    ) -> Result<Vec<crate::review::ProjectReview>> {
+        match self.request(ClientMessage::ReadReview { projects })? {
+            ServerMessage::ReviewRead { projects } => Ok(projects),
+            message => Err(unexpected_response(message)),
+        }
+    }
+
+    /// Marks `project` reviewed up to `commit`, the HEAD its review showed, and returns
+    /// its review from there.
+    pub fn mark_reviewed(
+        &mut self,
+        project: crate::Project,
+        commit: String,
+    ) -> Result<Option<crate::review::ProjectReview>> {
+        match self.request(ClientMessage::MarkReviewed { project, commit })? {
+            ServerMessage::ReviewRead { projects } => Ok(projects.into_iter().next()),
+            message => Err(unexpected_response(message)),
+        }
+    }
+
     /// A Git write in the repository whose top level is `repo`. Git's failure text is the
     /// error message.
     pub fn git_write(

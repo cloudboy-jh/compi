@@ -12,6 +12,7 @@ mod lists;
 mod metrics;
 mod notes;
 mod palette;
+mod review;
 #[cfg(windows)]
 mod screenshot;
 mod targets;
@@ -45,6 +46,7 @@ const COMMANDS: &[&str] = &[
     "diff",
     "settings",
     "monitor",
+    "review",
     "browse",
     "chat",
     "threads",
@@ -674,6 +676,9 @@ fn execute(options: &Options) -> std::result::Result<Output, CliError> {
     if command == "threads" {
         return threads::run(&mut client, options);
     }
+    if command == "review" && action == Some("list") {
+        return review::list(&mut client, options, &config);
+    }
     let mut state = client.workspace()?;
     if command == "tab" && action == Some("move") {
         targets::validate_context(
@@ -1128,7 +1133,9 @@ fn execute(options: &Options) -> std::result::Result<Output, CliError> {
         "files" | "edit" => return content::run(&mut client, &state, &target, options),
         "notes" => return notes::run(&mut client, &state, &target, options),
         "diff" => return diff::run(&mut client, &state, &target, options),
-        "settings" | "monitor" => return view::run(&mut client, &state, &target, options),
+        "settings" | "monitor" | "review" => {
+            return view::run(&mut client, &state, &target, options, &config);
+        }
         "browse" => return browse::run(&mut client, &state, &target, options),
         "chat" => return chat::run(&mut client, &state, &target, options, &config),
         "command" => return palette::run(&state, &target, options),
@@ -1808,6 +1815,8 @@ fn validate(
         ("monitor", Some("inspect")) => (3, 3, &["--source"], &[]),
         ("monitor", Some("quit")) => (3, 3, &["--source"], &["--force"]),
         ("monitor", _) => (1, 2, &["--source"], &[]),
+        ("review", Some("list")) => (2, 3, &[], &[]),
+        ("review", _) => (1, 2, &[], &[]),
         ("files" | "edit" | "settings", _) => (1, 2, &[], &[]),
         ("browse", _) => (1, 2, &[], &["--down"]),
         ("chat", None) => (1, 1, &["--agent", "--folder", "--prompt"], &[]),
@@ -2572,11 +2581,12 @@ mod tests {
     }
 
     #[test]
-    fn content_rows_report_files_settings_monitor_browser_and_chat_panes() {
+    fn content_rows_report_files_settings_monitor_browser_chat_and_review_panes() {
         use compi_protocol::chat::{ChatContent, ChatHarness};
+        use compi_protocol::review::ReviewContent;
         use compi_protocol::{
             BrowserContent, ContentEnvironment, FolderContent, MonitorContent, PaneContent,
-            SessionId, SettingsContent, SettingsSection, TabId,
+            Project, SessionId, SettingsContent, SettingsSection, TabId,
         };
         let files = PaneContent::Files(FolderContent {
             environment: ContentEnvironment::Host,
@@ -2654,5 +2664,18 @@ mod tests {
         assert_eq!(row["content"]["kind"], "chat");
         assert_eq!(row["content"]["id"], "chat-1");
         assert_eq!(row["content"]["folder"], "/work");
+        let review = PaneContent::Review(ReviewContent {
+            project: Some(Project {
+                environment: ContentEnvironment::Host,
+                root: "/work".into(),
+            }),
+        });
+        let row = content_row(&session, &tab, &PaneId::new("review"), &review);
+        assert_eq!(row["type"], "review");
+        assert_eq!(row["content"]["kind"], "review");
+        assert_eq!(row["content"]["project"]["root"], "/work");
+        let all = PaneContent::Review(ReviewContent::default());
+        let row = content_row(&session, &tab, &PaneId::new("review"), &all);
+        assert_eq!(row["content"], json!({"kind": "review"}));
     }
 }

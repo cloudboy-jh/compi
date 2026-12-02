@@ -1267,7 +1267,11 @@ pub(super) fn truncate_middle(text: &str, max: usize) -> Cow<'_, str> {
 }
 
 /// `+a −r` as two runs in the diff colors; nothing when both are zero.
-fn line_counts(added: u64, removed: u64, colors: &ThemeColors) -> Option<impl IntoElement> {
+pub(super) fn line_counts(
+    added: u64,
+    removed: u64,
+    colors: &ThemeColors,
+) -> Option<impl IntoElement> {
     (added > 0 || removed > 0).then(|| {
         div()
             .flex_none()
@@ -4726,7 +4730,7 @@ impl CompiApp {
 }
 
 /// A section's or folder's fold mark: pointing right while folded, down while open.
-fn fold_chevron(collapsed: bool, tint: Hsla) -> gpui::Div {
+pub(super) fn fold_chevron(collapsed: bool, tint: Hsla) -> gpui::Div {
     div()
         .w(px(14.0))
         .flex_none()

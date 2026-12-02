@@ -3,10 +3,12 @@
 //! time per repository.
 
 mod commit;
+mod history;
 mod worktree;
 mod write;
 
 pub use commit::read_commit;
+pub(crate) use history::{History, read_history};
 pub use worktree::{PROMPT_SLUG_WORDS, TITLE_SLUG_WORDS, branch_slug, rename_worktree_branch};
 pub use write::write;
 
@@ -209,7 +211,7 @@ pub fn read_changes(
     Ok(Some(GitChanges {
         repo,
         branch: parsed.branch,
-        head: parsed.head,
+        head: parsed.head.map(|head| head.chars().take(7).collect()),
         upstream: parsed.upstream,
         ahead: parsed.ahead,
         behind: parsed.behind,
@@ -657,6 +659,7 @@ struct Entry {
 #[derive(Debug, PartialEq, Eq)]
 struct Status {
     branch: Option<String>,
+    /// The full id of HEAD.
     head: Option<String>,
     upstream: Option<String>,
     ahead: u32,
@@ -688,7 +691,7 @@ fn parse_status(output: &[u8]) -> Status {
                     unborn = head == "(initial)";
                     if !unborn {
                         oid = head;
-                        status.head = Some(head.chars().take(7).collect());
+                        status.head = Some(head.to_owned());
                     }
                 } else if let Some(name) = rest.strip_prefix("branch.head ") {
                     status.branch = (name != "(detached)").then(|| name.to_owned());
@@ -1135,7 +1138,7 @@ mod tests {
             ? notes/todo.md\0! target/out\0? cut";
         let status = parse_status(output);
         assert_eq!(status.branch.as_deref(), Some("main"));
-        assert_eq!(status.head.as_deref(), Some("0123456"));
+        assert_eq!(status.head.as_deref(), Some("0123456789abcdef"));
         let summary: Vec<_> = status
             .entries
             .iter()

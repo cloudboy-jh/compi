@@ -7,6 +7,7 @@ Latest public release: [0.9.7](https://github.com/cloudboy-jh/compi/releases/tag
 ## Next
 
 - **Pi agent-smoke in WSL** (`--agent pi --env wsl`). Pi in WSL needs a sign-in first (`pi`, then `/login`); until then the chat shows Pi's "No API key found" and the smoke fails. npm's newest Pi is 1.7.0; the driver was recorded against 0.84.1.
+- **Review, step 1 on screen** (built 2026-12-02, protocol 47; see [Completed work](COMPLETED.md)): click Mark reviewed, a commit row, the uncommitted row and an agent mark; see chat credit on a real thread's commit, a WSL-only repository, and the "Pushed to" divider on a branch with an upstream. Then step 2 per [Review view](REVIEW_PANE.md): terminal credit and **you**, task cards, the project line's one diff.
 
 ## Release follow-through
 

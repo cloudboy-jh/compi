@@ -34,8 +34,8 @@ use windows::core::PCWSTR;
 /// on a tab and a merge record); older daemons ignore the keys and reach their format check.
 /// Format 10 (protocol 38) adds the Chat kind, stored the way Monitor is. Format 11
 /// (protocol 41) adds a tab's `project`; older daemons ignore the key and reach their
-/// format check.
-const FORMAT_VERSION: u32 = 11;
+/// format check. Format 12 (protocol 47) adds the Review kind, stored the way Monitor is.
+const FORMAT_VERSION: u32 = 12;
 
 #[derive(Clone)]
 pub struct WorkspaceStore {
@@ -177,6 +177,9 @@ impl WorkspaceStore {
                         value["format_version"] = 11.into();
                     }
                     if value.get("format_version") == Some(&serde_json::Value::from(11)) {
+                        value["format_version"] = 12.into();
+                    }
+                    if value.get("format_version") == Some(&serde_json::Value::from(12)) {
                         restore_newer_kinds(&mut value);
                         restore_commit_diffs(&mut value);
                         restore_newer_sections(&mut value);
@@ -573,7 +576,7 @@ fn walk_settings(
 }
 
 /// Content kinds newer than Settings, written as marked Settings leaves.
-const NEWER_KINDS: [&str; 3] = ["monitor", "browser", "chat"];
+const NEWER_KINDS: [&str; 4] = ["monitor", "browser", "chat", "review"];
 
 /// A format-3 daemon (protocol 26) reads every content leaf as a folder: it needs an
 /// `environment` and a `root` and ignores other keys. A format-4 daemon (protocol 27) knows
@@ -614,7 +617,7 @@ fn mark_newer_kinds(value: &mut serde_json::Value) {
 }
 
 /// Undoes `mark_newer_kinds`, keeping a leaf's own fields (Monitor's page, Browser's
-/// URL, a chat's environment). Every layout copy is walked.
+/// URL, a chat's environment, a review's project). Every layout copy is walked.
 fn restore_newer_kinds(value: &mut serde_json::Value) {
     use serde_json::Value;
     match value {
@@ -1007,7 +1010,7 @@ fn wide(path: &Path) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-fn replace_file(temporary: &Path, path: &Path) -> Result<()> {
+pub(crate) fn replace_file(temporary: &Path, path: &Path) -> Result<()> {
     let temporary = wide(temporary);
     let destination = wide(path);
     unsafe {
@@ -1021,7 +1024,7 @@ fn replace_file(temporary: &Path, path: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn replace_file(temporary: &Path, path: &Path) -> Result<()> {
+pub(crate) fn replace_file(temporary: &Path, path: &Path) -> Result<()> {
     fs::rename(temporary, path)?;
     if let Some(parent) = path.parent() {
         std::fs::File::open(parent)?.sync_all()?;
@@ -1540,9 +1543,9 @@ mod tests {
         let _ = fs::remove_file(path);
     }
 
-    /// `content_workspace` with Settings, Monitor, Browser and Chat panes beside the files
-    /// pane, in both arrangements; the Monitor watches and the chat runs in a WSL
-    /// distribution.
+    /// `content_workspace` with Settings, Monitor, Browser, Chat and Review panes beside the
+    /// files pane, in both arrangements; the Monitor watches and the chat runs in a WSL
+    /// distribution, and one Review shows every project, the other one project.
     fn content_kinds_workspace() -> StoredWorkspace {
         let (mut workspace, files) = content_workspace(SurfaceStatus::Lost);
         let settings = LayoutNode::Content {
@@ -1581,6 +1584,21 @@ mod tests {
                 draft_location: None,
             }),
         };
+        let review = LayoutNode::Content {
+            pane_id: PaneId::new("pane-7"),
+            content: PaneContent::Review(compi_protocol::review::ReviewContent::default()),
+        };
+        let project_review = LayoutNode::Content {
+            pane_id: PaneId::new("pane-8"),
+            content: PaneContent::Review(compi_protocol::review::ReviewContent {
+                project: Some(compi_protocol::Project {
+                    environment: ContentEnvironment::Wsl {
+                        distribution: "Ubuntu".into(),
+                    },
+                    root: "/home/me/project".into(),
+                }),
+            }),
+        };
         let terminal = LayoutNode::terminal(PaneId::new("pane-1"), SurfaceId::new("surface-1"));
         let split = |first: &LayoutNode, second: &LayoutNode| LayoutNode::Split {
             axis: SplitAxis::Horizontal,
@@ -1593,12 +1611,18 @@ mod tests {
             &terminal,
             &split(
                 &files,
-                &split(&settings, &split(&monitor, &split(&browser, &chat))),
+                &split(
+                    &settings,
+                    &split(
+                        &monitor,
+                        &split(&browser, &split(&chat, &split(&review, &project_review))),
+                    ),
+                ),
             ),
         );
         tab.previous_layout = Some(Box::new(split(
             &split(
-                &split(&chat, &browser),
+                &split(&split(&chat, &browser), &split(&project_review, &review)),
                 &split(&monitor, &split(&settings, &files)),
             ),
             &terminal,
@@ -1607,7 +1631,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_monitor_browser_and_chat_panes_survive_reopen() {
+    fn settings_monitor_browser_chat_and_review_panes_survive_reopen() {
         let path = test_path("content-kinds");
         let (store, _) = WorkspaceStore::open_path(path.clone(), &[]).unwrap();
         let workspace = content_kinds_workspace();
@@ -1616,12 +1640,14 @@ mod tests {
         let panes = &saved["workspace"]["sessions"][0]["tabs"][0]["layout"]["second"]["second"];
         assert_eq!(panes["first"]["content"]["kind"], "settings");
         assert_eq!(panes["first"]["content"]["section"], "terminal");
-        // Monitor, Browser and Chat are stored as marked Settings leaves for older daemons,
-        // and the placeholders written for them are ignored when loading.
+        // Monitor, Browser, Chat and Review are stored as marked Settings leaves for older
+        // daemons, and the placeholders written for them are ignored when loading.
         let monitor = &panes["second"]["first"];
-        let (browser, chat) = (
-            &panes["second"]["second"]["first"],
-            &panes["second"]["second"]["second"],
+        let browser = &panes["second"]["second"]["first"];
+        let chat = &panes["second"]["second"]["second"]["first"];
+        let (review, project_review) = (
+            &panes["second"]["second"]["second"]["second"]["first"],
+            &panes["second"]["second"]["second"]["second"]["second"],
         );
         assert_eq!(monitor["content"]["kind"], "settings");
         assert_eq!(monitor["content"]["shows"], "monitor");
@@ -1632,6 +1658,14 @@ mod tests {
             "http://localhost:3000/docs?page=2"
         );
         assert_eq!(chat["content"]["shows"], "chat");
+        for review in [review, project_review] {
+            assert_eq!(review["content"]["kind"], "settings");
+            assert_eq!(review["content"]["shows"], "review");
+        }
+        assert_eq!(
+            project_review["content"]["project"]["root"],
+            "/home/me/project"
+        );
         assert_eq!(panes["first"]["content"]["root"], "/");
         let (_, reopened) = WorkspaceStore::open_path(path.clone(), &[]).unwrap();
         assert_eq!(reopened.sessions, workspace.sessions);
@@ -1862,11 +1896,11 @@ mod tests {
         let tab = &old.workspace.sessions[0].tabs[0];
         assert_eq!(
             roots(&tab.layout),
-            ["/home/user/project", "/", "/", "/", "/"]
+            ["/home/user/project", "/", "/", "/", "/", "/", "/"]
         );
         assert_eq!(
             roots(tab.previous_layout.as_ref().unwrap()),
-            ["/", "/", "/", "/", "/home/user/project"]
+            ["/", "/", "/", "/", "/", "/", "/home/user/project"]
         );
         let _ = fs::remove_file(path);
     }
@@ -1937,11 +1971,11 @@ mod tests {
     }
 
     #[test]
-    fn format_5_to_10_files_load_as_the_current_format() {
+    fn format_5_to_11_files_load_as_the_current_format() {
         let expected = content_kinds_workspace();
-        for format in [5, 6, 7, 8, 9, 10] {
+        for format in [5, 6, 7, 8, 9, 10, 11] {
             let path = test_path(&format!("format-{format}"));
-            // As a format-5 to format-10 daemon wrote it: newer kinds marked for older
+            // As a format-5 to format-11 daemon wrote it: newer kinds marked for older
             // daemons.
             let mut manifest = serde_json::to_value(Manifest {
                 format_version: format,

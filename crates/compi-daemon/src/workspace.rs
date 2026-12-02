@@ -1,4 +1,5 @@
 use crate::workspace_store::{PendingRemoval, RemovalTarget, StoredWorkspace, WorkspaceStore};
+use compi_protocol::review::ReviewContent;
 use compi_protocol::{
     ContentEnvironment, ErrorCode, LaunchRequest, LayoutNode, MAX_MUTATION_RECEIPTS, MAX_TAB_PANES,
     MergedTab, MutationId, MutationReceipt, MutationRequest, PaneContent, PaneId, PaneReplacement,
@@ -2115,7 +2116,10 @@ fn tab_folders(
             LayoutNode::Content { content, .. } => match content {
                 PaneContent::Files(folder) => add(&folder.environment, &folder.root),
                 PaneContent::Chat(chat) => add(&chat.environment, chat.project_folder()),
-                PaneContent::Settings(_) | PaneContent::Monitor(_) | PaneContent::Browser(_) => {}
+                PaneContent::Settings(_)
+                | PaneContent::Monitor(_)
+                | PaneContent::Browser(_)
+                | PaneContent::Review(_) => {}
             },
             LayoutNode::Pane {
                 surface_id, view, ..
@@ -2711,7 +2715,7 @@ fn validate_split_geometry(
 
 /// Content paths must be absolute where they live: on this host, or inside a WSL
 /// distribution, which only a Windows host can reach. Settings, Monitor and Browser carry
-/// no paths.
+/// no paths; Review carries its project's folder when it shows one project.
 fn validate_content(content: &PaneContent) -> Result<(), String> {
     content.validate()?;
     let (environment, mut paths): (_, Box<dyn Iterator<Item = &str>>) = match content {
@@ -2723,7 +2727,16 @@ fn validate_content(content: &PaneContent) -> Result<(), String> {
             &chat.environment,
             Box::new(std::iter::once(chat.folder.as_str())),
         ),
-        PaneContent::Settings(_) | PaneContent::Monitor(_) | PaneContent::Browser(_) => {
+        PaneContent::Review(ReviewContent {
+            project: Some(project),
+        }) => (
+            &project.environment,
+            Box::new(std::iter::once(project.root.as_str())),
+        ),
+        PaneContent::Settings(_)
+        | PaneContent::Monitor(_)
+        | PaneContent::Browser(_)
+        | PaneContent::Review(ReviewContent { project: None }) => {
             return Ok(());
         }
     };
@@ -2752,6 +2765,7 @@ fn content_kind(content: &PaneContent) -> &'static str {
         PaneContent::Settings(_) => "settings",
         PaneContent::Monitor(_) => "monitor",
         PaneContent::Browser(_) => "browser",
+        PaneContent::Review(_) => "review",
         PaneContent::Chat(_) => "chat",
     }
 }

@@ -1775,6 +1775,33 @@ impl LoadedConfig {
         project_folder_key(project) == project_folder_key(&self.home_project())
     }
 
+    /// The projects Review lists: every saved project not archived, and Home; pinned
+    /// first, then in their dragged order, then by key.
+    pub fn review_projects(&self) -> Vec<compi_protocol::Project> {
+        let home = self.home_project();
+        let home_folder = project_folder_key(&home);
+        let mut entries: Vec<_> = self
+            .projects
+            .iter()
+            .filter_map(|(key, settings)| {
+                let project = project_from_key(key)?;
+                let is_home = project_folder_key(&project) == home_folder;
+                (is_home || !settings.archived).then_some((
+                    !settings.pinned,
+                    settings.order.unwrap_or(u32::MAX),
+                    key.as_str(),
+                    is_home,
+                    project,
+                ))
+            })
+            .collect();
+        if !entries.iter().any(|entry| entry.3) {
+            entries.push((false, u32::MAX, "", true, home));
+        }
+        entries.sort_unstable_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+        entries.into_iter().map(|entry| entry.4).collect()
+    }
+
     /// What `project` has before anything is set for it: nothing, but Home is pinned.
     fn new_project_settings(&self, project: &compi_protocol::Project) -> ProjectSettings {
         ProjectSettings {

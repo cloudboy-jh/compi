@@ -1805,8 +1805,9 @@ impl CompiApp {
     /// Keyboard focus follows the focused pane: a content pane keeps it on its editor
     /// (or on the pane while it has no editor, or the user left it), a Settings pane on
     /// its search field or highlighted control, a Monitor pane on its table or
-    /// search field, while terminals, overlays and the file tree use `focus_handle`,
-    /// which carries their text input. Focus held by anything else is left alone.
+    /// search field, a Review pane on itself, while terminals, overlays and the file tree
+    /// use `focus_handle`, which carries their text input. Focus held by anything else is
+    /// left alone.
     pub(super) fn reconcile_keyboard_focus(&mut self, window: &mut Window, cx: &mut App) {
         let ours = window.focused(cx).is_none_or(|focused| {
             focused == self.focus_handle
@@ -1817,6 +1818,7 @@ impl CompiApp {
                     .any(|ui| ui.owns(&focused, window, cx))
                 || self.settings_owns(&focused, window, cx)
                 || self.monitor_owns(&focused, window, cx)
+                || self.review_owns(&focused, window, cx)
                 || self.browser_owns(&focused, cx)
                 || self.chat_owns(&focused, window, cx)
         });
@@ -1848,6 +1850,13 @@ impl CompiApp {
             Some(pane_id) if self.monitor_pane_focus(pane_id).is_some() => {
                 let Some(wanted) = self.monitor_keyboard(pane_id, window, cx) else {
                     // Its search field or the pane already has the keyboard.
+                    return;
+                };
+                wanted
+            }
+            Some(pane_id) if self.review_pane_focus(pane_id).is_some() => {
+                let Some(wanted) = self.review_keyboard(pane_id, window, cx) else {
+                    // The pane already has the keyboard.
                     return;
                 };
                 wanted
@@ -3596,6 +3605,7 @@ impl CompiApp {
         let settings =
             visiting_settings || pane_content.is_some_and(|content| content.settings().is_some());
         let monitor = pane_content.is_some_and(PaneContent::is_monitor);
+        let review = pane_content.is_some_and(|content| content.review().is_some());
         let menu_id = pane_id.clone();
         let focus_id = pane_id.clone();
         let click_id = pane_id.clone();
@@ -3643,6 +3653,9 @@ impl CompiApp {
             })
             .when(monitor, |pane| {
                 pane.child(self.render_monitor_pane(&pane_id, rect.width, cx))
+            })
+            .when(review, |pane| {
+                pane.child(self.render_review_pane(&pane_id, cx))
             })
             .when_some(
                 pane_content.and_then(|content| content.browser()),

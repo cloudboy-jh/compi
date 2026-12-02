@@ -22,7 +22,7 @@ use compi_protocol::chat::{
     MAX_CHAT_PROMPT_BYTES, MAX_CHAT_QUEUED, ThreadActivity, ThreadInfo,
 };
 use compi_protocol::program_status::{BlockedKind, ProgramState, ProgramStatusRecord};
-use compi_protocol::{ContentEnvironment, LayoutNode, SurfaceId, WorkspaceSnapshot};
+use compi_protocol::{ContentEnvironment, LayoutNode, Project, SurfaceId, WorkspaceSnapshot};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -35,6 +35,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod acp;
 mod claude;
 mod codex;
+mod commits;
 mod handoff;
 mod launch;
 mod login;
@@ -52,6 +53,8 @@ use opencode::OpenCode;
 use pi::Pi;
 use threads::{ThreadRecord, ThreadStore};
 
+pub(crate) use commits::{ChatCommits, CommitSpan};
+
 /// Standard error kept to explain an exit.
 const STDERR_TAIL_BYTES: usize = 2048;
 /// How long a stopping harness may take to exit on its own once its input closes.
@@ -68,6 +71,10 @@ const MAX_THREAD_TITLE_CHARS: usize = 200;
 #[cfg(windows)]
 pub(crate) const WSL_EXE: &str = r"C:\Windows\System32\wsl.exe";
 
+/// Per saved thread, the calls that ran `git commit` and the change of the thread they
+/// were read at.
+type SavedCommits = HashMap<String, (u64, Arc<[CommitSpan]>)>;
+
 /// Every chat this daemon runs.
 #[derive(Default)]
 pub struct ChatHub {
@@ -78,6 +85,7 @@ pub struct ChatHub {
     /// The daemon's instance, which harnesses get as a terminal's shell does.
     instance: OnceLock<Option<String>>,
     threads: Arc<ThreadStore>,
+    commits: Mutex<SavedCommits>,
 }
 
 /// The daemon's chats.
@@ -453,6 +461,62 @@ impl ChatHub {
         threads
     }
 
+    /// The threads of `project` that ran `git commit` while `[from_ms, to_ms]` was not far
+    /// off, with when those calls ran.
+    pub(crate) fn commits(&self, project: &Project, from_ms: u64, to_ms: u64) -> Vec<ChatCommits> {
+        let now = now_ms();
+        self.threads
+            .list()
+            .into_iter()
+            .filter_map(|stored| {
+                let running = lock(&self.chats).get(&stored.chat.id).cloned();
+                let until_ms = if running.is_some() {
+                    now
+                } else {
+                    stored.updated_ms
+                };
+                if !commits::overlaps((stored.created_ms, until_ms), (from_ms, to_ms))
+                    || crate::project::project_of(
+                        &stored.chat.environment,
+                        stored.chat.project_folder(),
+                    )
+                    .is_none_or(|found| found.project != *project)
+                {
+                    return None;
+                }
+                let spans = match running {
+                    Some(chat) => {
+                        commits::commit_spans(&lock(&chat.inner).state.entries, now).into()
+                    }
+                    None => self.saved_commits(&stored.chat.id, stored.updated_ms),
+                };
+                (!spans.is_empty()).then_some(ChatCommits {
+                    chat: stored.chat.id,
+                    harness: stored.chat.harness,
+                    spans,
+                })
+            })
+            .collect()
+    }
+
+    /// The calls of saved thread `id`, last changed at `updated_ms`, that ran `git commit`;
+    /// read from its transcript once per change.
+    fn saved_commits(&self, id: &str, updated_ms: u64) -> Arc<[CommitSpan]> {
+        if let Some((read_at, spans)) = lock(&self.commits).get(id)
+            && *read_at == updated_ms
+        {
+            return spans.clone();
+        }
+        let spans: Arc<[CommitSpan]> = self
+            .threads
+            .load(id)
+            .map(|record| commits::commit_spans(&record.entries, record.updated_ms))
+            .unwrap_or_default()
+            .into();
+        lock(&self.commits).insert(id.to_owned(), (updated_ms, spans.clone()));
+        spans
+    }
+
     /// Deletes thread `id`: its harness stops and its transcript goes. A thread a pane or
     /// view of `workspace` holds is kept.
     pub fn delete_thread(&self, id: &str, workspace: &WorkspaceSnapshot) -> Result<(), String> {
@@ -467,6 +531,7 @@ impl ChatHub {
             chat.close();
         }
         self.threads.delete(id);
+        lock(&self.commits).remove(id);
         Ok(())
     }
 

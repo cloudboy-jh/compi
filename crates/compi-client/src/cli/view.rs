@@ -1,9 +1,12 @@
-//! `compi settings [SECTION]` and `compi monitor [PAGE]`: Settings or Monitor in the pane
-//! they run from. A terminal shows it as its view, in place of its shell, which keeps
-//! running underneath; a Settings or Monitor content pane changes its own section or page.
+//! `compi settings [SECTION]`, `compi monitor [PAGE]` and `compi review [PROJECT]`:
+//! Settings, Monitor or Review in the pane they run from. A terminal shows it as its
+//! view, in place of its shell, which keeps running underneath; a Settings, Monitor or
+//! Review content pane changes its own section, page or project.
 use super::content::{self, Placed};
-use super::{CliError, Options, Output, metrics, submit, targets};
+use super::{CliError, Options, Output, metrics, review, submit, targets};
+use crate::config::LoadedConfig;
 use crate::{DaemonClient, cli_window::Action, connection::ConnectionTarget};
+use compi_protocol::review::ReviewContent;
 use compi_protocol::system_metrics::MonitorSource;
 use compi_protocol::{
     LayoutNode, MonitorContent, MonitorPage, PaneContent, PaneSide, SettingsContent,
@@ -27,6 +30,7 @@ pub(super) fn run(
     state: &WorkspaceSnapshot,
     target: &ConnectionTarget,
     options: &Options,
+    config: &LoadedConfig,
 ) -> Result<Output, CliError> {
     let command = options.args[0].as_str();
     let (_, _, leaf) = targets::pane(state, options)?;
@@ -40,12 +44,22 @@ pub(super) fn run(
         .get("--source")
         .map(|name| metrics::source(name))
         .transpose()?;
-    let content = wanted(
-        command,
-        options.args.get(1).map(String::as_str),
-        source.clone(),
-        current,
-    )?;
+    let content = if command == "review" {
+        PaneContent::Review(ReviewContent {
+            project: options
+                .args
+                .get(1)
+                .map(|name| review::project(client, state, options, config, name))
+                .transpose()?,
+        })
+    } else {
+        wanted(
+            command,
+            options.args.get(1).map(String::as_str),
+            source.clone(),
+            current,
+        )?
+    };
     if let Some(source) = &source {
         metrics::known(client, source)?;
     }
@@ -111,8 +125,15 @@ pub(super) fn run(
                 }),
             )
         }
+        PaneContent::Review(shown) => (
+            match &shown.project {
+                Some(project) => format!("Review · {}", review::name(config, project)),
+                None => "Review".to_owned(),
+            },
+            json!({"project": shown.project}),
+        ),
         PaneContent::Files(_) | PaneContent::Browser(_) | PaneContent::Chat(_) => {
-            unreachable!("only Settings and Monitor are asked for")
+            unreachable!("only Settings, Monitor and Review are asked for")
         }
     };
     let (text, mut value) = content::report(

@@ -13,6 +13,7 @@ mod program_status;
 mod project;
 mod prompt;
 pub mod pty;
+mod review;
 pub mod screen;
 mod shell_integration;
 #[cfg(windows)]

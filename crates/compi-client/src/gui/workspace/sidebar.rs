@@ -396,6 +396,7 @@ impl CardAction {
 enum ProjectAction {
     NewTerminal,
     NewThread,
+    Review,
     CopyPath,
     Settings,
 }
@@ -405,6 +406,7 @@ impl ProjectAction {
         match self {
             Self::NewTerminal => "New terminal here",
             Self::NewThread => "New thread here",
+            Self::Review => "Review",
             Self::CopyPath => "Copy path",
             Self::Settings => "Project settings…",
         }
@@ -470,6 +472,7 @@ fn project_menu_rows(has_workspace: bool) -> MenuRows<ProjectAction> {
     vec![
         Some((ProjectAction::NewTerminal, reason)),
         Some((ProjectAction::NewThread, reason)),
+        Some((ProjectAction::Review, reason)),
         None,
         Some((ProjectAction::CopyPath, None)),
         None,
@@ -1307,6 +1310,9 @@ impl CompiApp {
                             if let Some(session) = &session {
                                 this.new_project_thread(session.clone(), &project);
                             }
+                        }
+                        ProjectAction::Review => {
+                            this.open_project_review(project.clone(), window, cx)
                         }
                         ProjectAction::Settings => this.open_project_settings(&project, window, cx),
                         ProjectAction::CopyPath => {}
@@ -2441,6 +2447,7 @@ mod tests {
             [
                 Some((ProjectAction::NewTerminal, None)),
                 Some((ProjectAction::NewThread, None)),
+                Some((ProjectAction::Review, None)),
                 None,
                 Some((ProjectAction::CopyPath, None)),
                 None,
@@ -2455,6 +2462,7 @@ mod tests {
             [
                 "New terminal here",
                 "New thread here",
+                "Review",
                 "Copy path",
                 "Project settings…"
             ]
@@ -2466,7 +2474,11 @@ mod tests {
             .collect();
         assert_eq!(
             unavailable,
-            [ProjectAction::NewTerminal, ProjectAction::NewThread]
+            [
+                ProjectAction::NewTerminal,
+                ProjectAction::NewThread,
+                ProjectAction::Review
+            ]
         );
     }
 

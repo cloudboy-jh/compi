@@ -202,16 +202,21 @@ impl MonitorUi {
     }
 }
 
-/// The Monitor panes of `node`: content panes, and terminal views on either side.
-fn monitor_leaves<'a>(node: &'a LayoutNode, output: &mut Vec<&'a PaneId>) {
+/// The panes of `node` whose content `is` picks: content panes, and terminal views on
+/// either side.
+fn kind_leaves<'a>(
+    node: &'a LayoutNode,
+    is: fn(&PaneContent) -> bool,
+    output: &mut Vec<&'a PaneId>,
+) {
     match node {
         LayoutNode::Split { first, second, .. } => {
-            monitor_leaves(first, output);
-            monitor_leaves(second, output);
+            kind_leaves(first, is, output);
+            kind_leaves(second, is, output);
         }
         leaf => {
-            if let (Some(pane_id), Some(PaneContent::Monitor(_))) =
-                (leaf.leaf_pane(), leaf.content())
+            if let (Some(pane_id), Some(content)) = (leaf.leaf_pane(), leaf.content())
+                && is(content)
             {
                 output.push(pane_id);
             }
@@ -250,15 +255,8 @@ impl CompiApp {
             self.dismiss_overlay();
         }
         self.popup = None;
-        if let Some((session, tab, pane_id)) = self.window_monitor_pane() {
-            if self.selected_tab().map(|tab| &tab.id) != Some(&tab) {
-                if let Some(workspace) = &self.workspace {
-                    self.state.select_session(workspace, &session);
-                }
-                self.select_terminal(tab, false);
-            }
-            self.reveal_view(&pane_id);
-            self.focus_pane(pane_id.clone());
+        if let Some((session, tab, pane_id)) = self.window_kind_pane(PaneContent::is_monitor) {
+            self.show_kind_pane(&session, tab, &pane_id);
             match target {
                 Some(target) if self.monitor.panes.contains_key(&pane_id) => {
                     // Settings → Monitor's cards are the host's.
@@ -270,8 +268,37 @@ impl CompiApp {
             return;
         }
         self.monitor.pending = target;
-        let content = PaneContent::Monitor(MonitorContent::default());
-        if let Some(terminal) = self.focused_terminal() {
+        self.place_content(
+            PaneContent::Monitor(MonitorContent::default()),
+            true,
+            window,
+            cx,
+        );
+    }
+
+    /// Selects tab `tab` of workspace `session` and focuses its pane `pane_id`, showing
+    /// it where a terminal carries it.
+    pub(super) fn show_kind_pane(&mut self, session: &SessionId, tab: TabId, pane_id: &PaneId) {
+        if self.selected_tab().map(|tab| &tab.id) != Some(&tab) {
+            if let Some(workspace) = &self.workspace {
+                self.state.select_session(workspace, session);
+            }
+            self.select_terminal(tab, false);
+        }
+        self.reveal_view(pane_id);
+        self.focus_pane(pane_id.clone());
+    }
+
+    /// Opens `content` in place of the focused terminal when `in_place`, else beside the
+    /// focused pane (in a tab of its own when the window has none).
+    pub(super) fn place_content(
+        &mut self,
+        content: PaneContent,
+        in_place: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if in_place && let Some(terminal) = self.focused_terminal() {
             self.show_view(&terminal, content, window, cx);
             return;
         }
@@ -284,7 +311,7 @@ impl CompiApp {
             Some(beside) => {
                 self.open_content_beside(&beside, content);
             }
-            // No tab to open beside: Monitor gets a tab of its own.
+            // No tab to open beside: the content gets a tab of its own.
             None => {
                 let Some(session_id) = self
                     .state
@@ -307,16 +334,19 @@ impl CompiApp {
         }
     }
 
-    /// The Monitor pane of this window: in the selected tab if it has one, else in
-    /// another tab the window shows.
-    fn window_monitor_pane(&self) -> Option<(SessionId, TabId, PaneId)> {
+    /// The pane of this window whose content `is` picks: in the selected tab if it has
+    /// one, else in another tab the window shows.
+    pub(super) fn window_kind_pane(
+        &self,
+        is: fn(&PaneContent) -> bool,
+    ) -> Option<(SessionId, TabId, PaneId)> {
         let workspace = self.workspace.as_ref()?;
         let selected = self.selected_tab().map(|tab| &tab.id);
         let mut found = None;
         for session in &workspace.sessions {
             for tab in self.state.visible_tabs(session) {
                 let mut panes = Vec::new();
-                monitor_leaves(&tab.layout, &mut panes);
+                kind_leaves(&tab.layout, is, &mut panes);
                 let Some(pane) = panes.first() else {
                     continue;
                 };

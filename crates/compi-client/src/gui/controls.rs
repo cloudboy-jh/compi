@@ -125,6 +125,12 @@ gpui_kit_assets::icon_assets!(
         ArchiveRestore,
         Trash,
         CornerDownLeft,
+        GitCommitHorizontal,
+        GitMerge,
+        Tag,
+        Undo2,
+        Pencil,
+        CloudUpload,
     ]
 );
 
@@ -2467,6 +2473,13 @@ mod tests {
             IconName::ChevronLeft,
             IconName::ChevronRight,
             IconName::Ellipsis,
+            IconName::GitCommitHorizontal,
+            IconName::GitMerge,
+            IconName::Tag,
+            IconName::Undo2,
+            IconName::Pencil,
+            IconName::CloudUpload,
+            IconName::ArrowUp,
         ] {
             let path = icon.path();
             assert!(

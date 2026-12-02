@@ -69,6 +69,7 @@ impl PaneAction {
             Self::ShowSide => match facts.view {
                 Some("Settings") => "Show Settings",
                 Some("Monitor") => "Show Monitor",
+                Some("Review") => "Show Review",
                 Some("Browser") => "Show Browser",
                 _ => "Show Files",
             },
@@ -80,6 +81,7 @@ impl PaneAction {
             Self::CloseView => match facts.view {
                 Some("Settings") => "Close Settings",
                 Some("Monitor") => "Close Monitor",
+                Some("Review") => "Close Review",
                 Some("Browser") => "Close Browser",
                 _ => "Close Files",
             },
@@ -317,9 +319,10 @@ impl CompiApp {
                     None => folder.root.clone(),
                 }),
                 PaneContent::Chat(chat) => Some(chat.folder.clone()),
-                PaneContent::Settings(_) | PaneContent::Monitor(_) | PaneContent::Browser(_) => {
-                    None
-                }
+                PaneContent::Settings(_)
+                | PaneContent::Monitor(_)
+                | PaneContent::Browser(_)
+                | PaneContent::Review(_) => None,
             });
         if let Some(path) = shown
             && paths.iter().all(|(_, copied)| *copied != path)
