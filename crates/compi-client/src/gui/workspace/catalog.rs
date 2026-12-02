@@ -570,6 +570,7 @@ impl CompiApp {
         terminal_font: crate::config::FontSettings,
         chat_text_size: f32,
         file_text_size: Option<f32>,
+        ui_text_sizes: crate::config::UiTextSizes,
         window: &mut Window,
     ) {
         // The family and size follow live; line height and fallbacks do not.
@@ -585,6 +586,7 @@ impl CompiApp {
             && !font_size_changed
             && !chat_text_size_changed
             && !file_text_size_changed
+            && self.config.ui_text_sizes == ui_text_sizes
         {
             return;
         }
@@ -594,6 +596,7 @@ impl CompiApp {
         }
         // Files pick their typography up when they next draw (`prepare_content`).
         self.config.file_text_size = file_text_size;
+        self.config.ui_text_sizes = ui_text_sizes;
         self.config.configured_appearance = appearance.clone();
         self.config.theme_favorites = favorites;
         self.config.ui_font = ui_font;
@@ -673,6 +676,7 @@ impl CompiApp {
                         self.config.configured_font.clone(),
                         self.config.chat_text_size,
                         self.config.file_text_size,
+                        self.config.ui_text_sizes,
                         target_window,
                     );
                     target_cx.notify();
@@ -1165,8 +1169,8 @@ impl CompiApp {
                 div()
                     .relative()
                     .flex_1()
-                    .min_w(px(120.0))
-                    .max_w(px(280.0))
+                    .min_w(ui_rems(120.0))
+                    .max_w(ui_rems(280.0))
                     .child(
                         gpui_component::input::Input::new(search)
                             .appearance(true)
@@ -1202,8 +1206,8 @@ impl CompiApp {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .text_size(px(UI_SMALL_TEXT_SIZE))
-                    .line_height(px(UI_SMALL_LINE_HEIGHT))
+                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                    .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
                     .text_color(muted)
                     .when(locked, |notes| notes.child("Colors are fixed by --theme."))
                     .when(override_note && !locked, |notes| {
@@ -1228,8 +1232,8 @@ impl CompiApp {
             settings_card(&colors)
                 .p_4()
                 .gap_4()
-                .text_size(px(UI_SMALL_TEXT_SIZE))
-                .line_height(px(UI_SMALL_LINE_HEIGHT))
+                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
                 .child(settings_group_label("Selected theme attribution", &colors))
                 .child(attribution.attribution().to_owned())
                 .child(settings_group_label("Bundled theme licenses", &colors))
@@ -1286,11 +1290,11 @@ impl CompiApp {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(THEME_GROUP_LABEL_GAP))
+                        .gap(ui_rems(THEME_GROUP_LABEL_GAP))
                         .child(
                             div()
-                                .text_size(px(UI_SMALL_TEXT_SIZE))
-                                .line_height(px(UI_SMALL_LINE_HEIGHT))
+                                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                                .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(muted)
                                 .child(group.label),
@@ -1323,8 +1327,8 @@ impl CompiApp {
                 settings_card(&colors)
                     .relative()
                     .overflow_hidden()
-                    .when(terminal_page, |area| area.flex_1().min_h(px(160.0)))
-                    .when(!terminal_page, |area| area.h(px(THEME_GRID_HEIGHT)))
+                    .when(terminal_page, |area| area.flex_1().min_h(ui_rems(160.0)))
+                    .when(!terminal_page, |area| area.h(ui_rems(THEME_GRID_HEIGHT)))
                     // GPUI hands a wheel to every scroll under the pointer, so the page
                     // would scroll along with the grid. The grid keeps the wheel while it
                     // has room to move; past either end the page takes it.
@@ -1342,9 +1346,9 @@ impl CompiApp {
                             .track_scroll(grid)
                             // Room for a tile's ring on every edge, and on the right for
                             // the scrollbar.
-                            .pl(px(THEME_GRID_PADDING))
-                            .py(px(THEME_GRID_PADDING))
-                            .pr(px(THEME_GRID_PADDING + THEME_GRID_SCROLLBAR))
+                            .pl(ui_rems(THEME_GRID_PADDING))
+                            .py(ui_rems(THEME_GRID_PADDING))
+                            .pr(ui_rems(THEME_GRID_PADDING + THEME_GRID_SCROLLBAR))
                             .child(content),
                     )
                     .child(
@@ -1419,9 +1423,9 @@ impl CompiApp {
                         swatch.child(
                             div()
                                 .absolute()
-                                .top(px(6.0))
-                                .right(px(6.0))
-                                .size(px(16.0))
+                                .top(ui_rems(6.0))
+                                .right(ui_rems(6.0))
+                                .size(ui_rems(16.0))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1444,8 +1448,8 @@ impl CompiApp {
                             .overflow_hidden()
                             .text_ellipsis()
                             .whitespace_nowrap()
-                            .text_size(px(UI_SMALL_TEXT_SIZE))
-                            .line_height(px(UI_SMALL_LINE_HEIGHT))
+                            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                            .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
                             .text_color(color(modal_text_color(
                                 if selected || current {
                                     colors.foreground
@@ -1482,7 +1486,7 @@ impl CompiApp {
                 tile.child(
                     div()
                         .absolute()
-                        .top(px(-above))
+                        .top(ui_rems(-above))
                         .left_0()
                         .right_0()
                         .bottom_0()
@@ -1547,6 +1551,7 @@ impl CompiApp {
                 .flex()
                 .items_center()
                 .gap_2()
+                .text_size(ui_rems(UI_BODY_TEXT_SIZE))
                 .border_t_1()
                 .border_color(color(colors.border))
                 .bg(color(colors.surface))
@@ -1557,7 +1562,7 @@ impl CompiApp {
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .text_size(px(UI_SMALL_TEXT_SIZE))
+                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                         .text_color(color(modal_text_color(colors.muted, &colors)))
                         .child(status),
                 )
@@ -1586,12 +1591,13 @@ impl CompiApp {
     }
 }
 
-/// The narrowest a theme tile gets; the grid fits as many columns as this allows.
-const THEME_TILE_MIN_WIDTH: f32 = 200.0;
+/// The narrowest a theme tile gets at the default size; the grid fits as many columns
+/// as this allows.
+const THEME_TILE_MIN_WIDTH: f32 = 172.0;
 /// The gap between theme tiles.
 const THEME_TILE_GAP: f32 = 12.0;
-/// The most columns the theme grid has, however wide.
-const THEME_GRID_MAX_COLUMNS: usize = 4;
+/// The most columns the theme grid has, however wide: a full-width page fits five.
+const THEME_GRID_MAX_COLUMNS: usize = 5;
 /// Between a group's label and its first row of tiles.
 const THEME_GROUP_LABEL_GAP: f32 = 8.0;
 /// The height of the theme grid's own scroll on the Appearance page, above its cards.
@@ -1612,8 +1618,9 @@ fn grid_keeps_wheel(offset: Pixels, max: Pixels) -> bool {
     offset <= Pixels::ZERO && offset >= -max
 }
 
-/// How many columns the theme grid has `width` pixels across: as many tiles of the
-/// minimum width as fit, at least one and at most four. They share the row.
+/// How many columns the theme grid has `width` pixels across at the default size: as
+/// many tiles of the minimum width as fit, at least one and at most five. They share
+/// the row.
 pub(super) fn theme_grid_columns(width: f32) -> usize {
     let fit = ((width + THEME_TILE_GAP) / (THEME_TILE_MIN_WIDTH + THEME_TILE_GAP)).floor();
     (fit.max(1.0) as usize).min(THEME_GRID_MAX_COLUMNS)
@@ -1736,7 +1743,7 @@ fn theme_swatch(theme: &ThemeDefinition, height: f32) -> Stateful<Div> {
         .relative()
         .flex_none()
         .w_full()
-        .h(px(height))
+        .h(ui_rems(height))
         .flex()
         .items_center()
         .justify_center()
@@ -1749,13 +1756,13 @@ fn theme_swatch(theme: &ThemeDefinition, height: f32) -> Stateful<Div> {
         .child(
             div()
                 .absolute()
-                .left(px(8.0))
-                .bottom(px(7.0))
+                .left(ui_rems(8.0))
+                .bottom(ui_rems(7.0))
                 .flex()
-                .gap(px(3.0))
+                .gap(ui_rems(3.0))
                 .children([1, 2, 3, 4, 5].map(|index| {
                     div()
-                        .size(px(6.0))
+                        .size(ui_rems(6.0))
                         .rounded_full()
                         .bg(color(terminal.ansi[index]))
                 })),
@@ -1930,10 +1937,10 @@ mod tests {
         assert_eq!(grid_step(&rows, None, GridStep::Up), Some(7));
         assert_eq!(grid_step(&rows, None, GridStep::Down), Some(0));
         assert_eq!(grid_step(&[], None, GridStep::Next), None);
-        // Columns: tiles of at least 200 px, one to four of them.
+        // Columns: tiles of at least 172 px, one to five of them.
         assert_eq!(theme_grid_columns(0.0), 1);
-        assert_eq!(theme_grid_columns(411.0), 1);
-        assert_eq!(theme_grid_columns(412.0), 2);
-        assert_eq!(theme_grid_columns(5000.0), 4);
+        assert_eq!(theme_grid_columns(355.0), 1);
+        assert_eq!(theme_grid_columns(356.0), 2);
+        assert_eq!(theme_grid_columns(5000.0), 5);
     }
 }

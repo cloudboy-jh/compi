@@ -1089,7 +1089,8 @@ impl CompiApp {
             .gap_y_2()
             .child(
                 div()
-                    .text_size(px(18.0))
+                    .text_size(ui_rems(18.0))
+                    .line_height(ui_rems(24.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Projects"),
             )
@@ -1104,7 +1105,7 @@ impl CompiApp {
             div()
                 .relative()
                 .w_full()
-                .max_w(px(360.0))
+                .max_w(ui_rems(360.0))
                 .child(
                     Input::new(&fields.search)
                         .appearance(true)
@@ -1225,8 +1226,8 @@ impl CompiApp {
             .overflow_hidden()
             .whitespace_nowrap()
             .text_ellipsis()
-            .text_size(px(UI_SMALL_TEXT_SIZE))
-            .line_height(px(UI_SMALL_LINE_HEIGHT))
+            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+            .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
             .text_color(muted)
             .child(project_place(project).into_owned());
         let text = div()
@@ -1244,7 +1245,7 @@ impl CompiApp {
                 .child(
                     gpui::img(super::chat::harness_mark(agent))
                         .flex_none()
-                        .size(px(ROW_MARK_SIZE)),
+                        .size(ui_rems(ROW_MARK_SIZE)),
                 )
                 .tooltip(controls::tooltip(
                     format!("New threads start with {}", agent.name()),
@@ -1258,8 +1259,8 @@ impl CompiApp {
             .relative()
             .min_w_0()
             .w_full()
-            .px_3()
-            .py_2()
+            .px_4()
+            .py_2p5()
             .flex()
             .items_center()
             .gap_3()
@@ -1348,18 +1349,19 @@ impl CompiApp {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap_1()
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(18.0))
+                            .text_size(ui_rems(18.0))
+                            .line_height(ui_rems(24.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(self.project_name(project)),
                     )
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(UI_SMALL_TEXT_SIZE))
+                            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                             .text_color(muted)
                             .child(project_place(project).into_owned()),
                     ),
@@ -1374,7 +1376,9 @@ impl CompiApp {
             let focused = self.settings_focused(row, action(Control::Name));
             div()
                 .relative()
-                .w(px(220.0))
+                // A stacked row gives the field the row's width, its Reset beside it.
+                .when(row.compact, |field| field.flex_1().min_w(ui_rems(120.0)))
+                .when(!row.compact, |field| field.w(ui_rems(220.0)))
                 .child(
                     Input::new(&fields.name)
                         .appearance(true)
@@ -1390,6 +1394,7 @@ impl CompiApp {
             None => "Its folder's name. Type another; Enter saves, Escape puts it back.".to_owned(),
         };
         let name_controls = buttons()
+            .when(row.compact, |controls| controls.w_full())
             .children(name_field)
             .when(settings.name.is_some(), |controls| {
                 controls.child(reset(

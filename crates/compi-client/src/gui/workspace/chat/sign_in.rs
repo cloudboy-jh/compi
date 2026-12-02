@@ -583,13 +583,17 @@ impl CompiApp {
                 cx.notify();
             },
         ));
+        // The title keeps its width; Refresh and Close wrap under it on a narrow pane.
         let header = div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap_2()
+            .gap_x_2()
+            .gap_y_1()
             .child(
                 div()
                     .flex_1()
+                    .flex_basis(ui_rems(140.0))
                     .min_w_0()
                     .flex()
                     .flex_col()
@@ -607,8 +611,15 @@ impl CompiApp {
                             .child(agent.clone()),
                     ),
             )
-            .child(refresh)
-            .child(close);
+            .child(
+                div()
+                    .ml_auto()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(refresh)
+                    .child(close),
+            );
         let body =
             match &state.providers {
                 None => div()
@@ -637,6 +648,8 @@ impl CompiApp {
         Some(
             div()
                 .flex_none()
+                .w_full()
+                .max_w(ui_rems(rows::CARD_MAX_WIDTH))
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -670,6 +683,7 @@ impl CompiApp {
         let sign_in = |label: String, method: Option<String>, button: usize| {
             let (id, provider) = (chat.id.clone(), provider.id.clone());
             text_button(("chat-provider-sign-in", index * 8 + button), label)
+                .shrink()
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.sign_in_chat(&id, provider.clone(), method.clone(), window, cx);
                     cx.notify();
@@ -783,6 +797,8 @@ impl CompiApp {
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
         div()
+            .w_full()
+            .max_w(ui_rems(rows::CARD_MAX_WIDTH))
             .flex()
             .flex_col()
             .px_3()

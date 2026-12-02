@@ -1178,7 +1178,8 @@ impl CompiApp {
     /// A question the harness asks: its message, then each field in the form's order
     /// under its title (shown once, not repeated by the message): a row of choices (one or
     /// several) with an Other chip that opens a text field where the harness takes one, a
-    /// text field for a field without choices, then Submit and Skip.
+    /// text field for a field without choices, then Submit and Skip. Choices wrap onto
+    /// more lines and a long one ends in "…" where the pane is narrow.
     fn render_chat_question(
         &self,
         chat: &ChatContent,
@@ -1207,6 +1208,7 @@ impl CompiApp {
                                 ("chat-choice", index * 1000 + choice_index),
                                 choice.name.clone(),
                             )
+                            .shrink()
                             .selected(answer.picked.contains(&choice.value))
                             .when_some(choice.description.clone(), |button, description| {
                                 button.detail(description)
@@ -1243,7 +1245,14 @@ impl CompiApp {
                             )
                         })
                         .when(!field.choices.is_empty(), |column| {
-                            column.child(div().flex().flex_wrap().gap_1().children(choices))
+                            column.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .children(choices),
+                            )
                         })
                         .when_some(text, |column, text| {
                             column.child(Input::new(text).appearance(true))
@@ -1251,19 +1260,31 @@ impl CompiApp {
                 });
         let (submit_id, skip_id) = (chat.id.clone(), chat.id.clone());
         div()
-            .p_2()
+            .w_full()
+            .max_w(ui_rems(rows::CARD_MAX_WIDTH))
+            .min_w_0()
+            .px_3()
+            .py_2p5()
             .flex()
             .flex_col()
             .gap_2()
-            .rounded(ui_rems(6.0))
+            .rounded(ui_rems(8.0))
             .bg(color(colors.surface))
             .when(!heading.is_empty(), |card| {
-                card.child(div().text_size(ui_rems(UI_SMALL_TEXT_SIZE)).child(heading))
+                card.child(
+                    div()
+                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(heading),
+                )
             })
             .children(fields)
             .child(
                 div()
+                    .pt_0p5()
                     .flex()
+                    .flex_wrap()
+                    .items_center()
                     .gap_2()
                     .child(
                         text_button("chat-question-submit", "Submit")

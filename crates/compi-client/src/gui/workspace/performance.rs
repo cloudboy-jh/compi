@@ -217,27 +217,35 @@ impl CompiApp {
         let colors = *self.colors();
         let cache = self.cache_metrics();
         let latest = self.performance.latest.as_ref();
+        // A figure's name on the left and its value on the right edge, as a setting's
+        // row reads; a long value goes under the name when the card is narrow.
         let metric = |label: &'static str, value: String, divided: bool| {
             div()
                 .w_full()
                 .min_w_0()
                 .py_2()
                 .flex()
-                .flex_col()
-                .gap_1()
+                .flex_wrap()
+                .items_baseline()
+                .justify_between()
+                .gap_x_6()
+                .gap_y_0p5()
                 .when(divided, |metric| {
                     metric.border_b_1().border_color(color(colors.border))
                 })
                 .child(
                     div()
+                        .flex_none()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(color(modal_text_color(colors.muted, &colors)))
                         .child(label),
                 )
                 .child(
                     div()
                         .min_w_0()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_right()
+                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                        .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
+                        .text_color(color(modal_text_color(colors.muted, &colors)))
                         .child(value),
                 )
         };
@@ -258,20 +266,23 @@ impl CompiApp {
         div()
             .w_full()
             .min_w_0()
-            .py_3()
+            .py_2()
             .flex()
             .flex_col()
-            .gap_4()
             .child(metric(
                 "Frame rate",
                 render.map_or_else(
                     || "Waiting for measurements…".into(),
                     |render| format!("{:.0} FPS", render.updates_per_second),
                 ),
-                true,
+                false,
             ))
             .child(self.render_sparkline(&self.performance.fps_history))
-            .child(settings_group_label("Resources", self.colors()))
+            .child(
+                settings_group_label("Resources", self.colors())
+                    .pt_5()
+                    .pb_1(),
+            )
             .child(metric(
                 "Compi window",
                 process_summary(latest.and_then(|latest| latest.client_cpu), client),
@@ -296,9 +307,13 @@ impl CompiApp {
                         )
                     },
                 ),
-                true,
+                false,
             ))
-            .child(settings_group_label("Renderer", self.colors()))
+            .child(
+                settings_group_label("Renderer", self.colors())
+                    .pt_5()
+                    .pb_1(),
+            )
             .child(metric(
                 "Cached text rows",
                 format!("{} / {}", cache.shaped_rows, cache.shaped_capacity),
@@ -322,7 +337,8 @@ impl CompiApp {
                 section.child(
                     div()
                         .min_w_0()
-                        .text_size(px(UI_SMALL_TEXT_SIZE))
+                        .pt_2()
+                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                         .text_color(color(modal_text_color(colors.error, &colors)))
                         .child(error),
                 )
@@ -364,7 +380,7 @@ impl CompiApp {
             .child(
                 div()
                     .min_w_0()
-                    .text_size(px(UI_SMALL_TEXT_SIZE))
+                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                     .text_color(color(modal_text_color(colors.muted, &colors)))
                     .child(notice),
             )
@@ -378,18 +394,18 @@ impl CompiApp {
         div()
             .min_w_0()
             .overflow_hidden()
-            .h(px(24.0))
+            .h(ui_rems(24.0))
             .pt_2()
             .flex()
             .items_end()
             .justify_end()
-            .gap(px(2.0))
+            .gap(ui_rems(2.0))
             .children(values.iter().enumerate().map(|(index, value)| {
                 div()
                     .id(("performance-spark", index))
-                    .w(px(4.0))
+                    .w(ui_rems(4.0))
                     .flex_none()
-                    .h(px(2.0 + 14.0 * (*value / max).clamp(0.0, 1.0)))
+                    .h(ui_rems(2.0 + 14.0 * (*value / max).clamp(0.0, 1.0)))
                     .rounded_sm()
                     .bg(color(colors.muted).opacity(0.55))
             }))

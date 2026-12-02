@@ -52,6 +52,16 @@ Terminal presets include the platform default, JetBrains Mono, IBM Plex Mono, an
 text_size = 15 # 8 through 32; unset follows font.size
 ```
 
+**Settings → Appearance → Sidebar size** and **Interface size** size the rest of the window with −, + and **Reset**, in every window. Sidebar size covers the sidebar's text, icons, cards and footer; its width stays where you drag it. Interface size covers Settings, the Files and diff tab strips and headers, dialogs, menus, the palette and notification cards. Pop-up lists follow the area they open from. Both are saved as `text_size` (11 through 20, default 14); Reset removes the key.
+
+```toml
+[sidebar]
+text_size = 14 # 11 through 20
+
+[interface]
+text_size = 14 # 11 through 20
+```
+
 ## Chat
 
 **Settings → General** holds **New tabs** and **Default agent**, **Settings → Agents** each agent's card and how agents ask before running tools, and **Settings → Chat** how the conversation looks and behaves; the model, thinking level and mode are picked in each chat's model picker. A change made in Settings applies to every open window.

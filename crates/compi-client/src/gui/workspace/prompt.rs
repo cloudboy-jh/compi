@@ -1330,7 +1330,8 @@ impl CompiApp {
         let text: SharedString = text.into();
         div()
             .min_w_0()
-            .text_size(px(UI_SMALL_TEXT_SIZE))
+            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+            .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
             .text_color(color(modal_text_color(colors.muted, &colors)))
             .child(text)
             .into_any_element()
@@ -1493,20 +1494,16 @@ impl CompiApp {
         }
         let mut column = div()
             .min_w_0()
-            .py_3()
+            .pb_3()
             .flex()
             .flex_col()
             .gap_2()
-            .child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(group.title))
-                    .child(self.prompt_note(row_description(group.row))),
-            )
-            .child(header);
+            .child(self.settings_row(
+                group.title,
+                row_description(group.row).into(),
+                header.into_any_element(),
+                compact,
+            ));
         if let Some(Err(error)) = &state.environment {
             column = column
                 .child(self.prompt_error(format!("Cannot inspect the shell prompt: {error}")));
@@ -1591,7 +1588,7 @@ impl CompiApp {
                         .unwrap_or_default()
                 ),
                 None => format!(
-                    "{}: not installed — Compi does not install prompt providers; install it yourself from {}, then Refresh.",
+                    "{}: not installed. Compi does not install prompt providers; install it yourself from {}, then Refresh.",
                     info.provider.label(),
                     provider_site(info.provider)
                 ),
@@ -1610,7 +1607,7 @@ impl CompiApp {
                         .min_w_0()
                         .flex()
                         .gap_2()
-                        .text_size(px(UI_SMALL_TEXT_SIZE))
+                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                         .child(
                             div()
                                 .min_w_0()
@@ -1751,7 +1748,7 @@ impl CompiApp {
         div()
             .relative()
             .min_w_0()
-            .h(px(360.0))
+            .h(ui_rems(360.0))
             .overflow_hidden()
             .rounded_sm()
             .border_1()
@@ -1856,7 +1853,7 @@ impl CompiApp {
                                 .rounded_sm()
                                 .border_1()
                                 .border_color(color(colors.accent))
-                                .text_size(px(UI_MICRO_TEXT_SIZE))
+                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child("Current"),
                         )
@@ -1896,7 +1893,7 @@ impl CompiApp {
             .child(
                 div()
                     .opacity(0.5)
-                    .text_size(px(UI_SMALL_TEXT_SIZE))
+                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                     .child("Rendering…"),
             )
             .into_any_element()
@@ -2001,7 +1998,7 @@ impl CompiApp {
             .rounded_sm()
             .bg(color(background))
             .font(self.typography.font.clone())
-            .text_size(px(UI_SMALL_TEXT_SIZE))
+            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
             .child(
                 div()
                     .min_w_0()
@@ -2059,12 +2056,12 @@ impl CompiApp {
             })
         };
         let confirm_focused = state.popover_focus == 0;
-        let mut panel = div().w(px(420.0)).flex().flex_col().gap_2();
+        let mut panel = div().w(ui_rems(420.0)).flex().flex_col().gap_2();
         if !user_files.is_empty() {
             panel = panel.child(
                 div()
                     .id("prompt-plan")
-                    .max_h(px(320.0))
+                    .max_h(ui_rems(320.0))
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()

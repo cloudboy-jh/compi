@@ -133,8 +133,8 @@ fn tile(text: SharedString, color: u32, size: f32) -> gpui::AnyElement {
     let scale = if text.chars().count() > 1 { 0.46 } else { 0.62 };
     div()
         .flex_none()
-        .size(px(size))
-        .rounded(px(4.0))
+        .size(ui_rems(size))
+        .rounded(ui_rems(4.0))
         .bg(gpui::rgba((color << 8) | 0x2e))
         .flex()
         .items_center()
@@ -142,8 +142,8 @@ fn tile(text: SharedString, color: u32, size: f32) -> gpui::AnyElement {
         .overflow_hidden()
         .text_color(rgb(color))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_size(px(size * scale))
-        .line_height(px(size))
+        .text_size(ui_rems(size * scale))
+        .line_height(ui_rems(size))
         .child(text)
         .into_any_element()
 }
@@ -167,19 +167,19 @@ impl CompiApp {
         Some(match icon {
             ProjectIcon::Lucide { name, color } => gpui::svg()
                 .flex_none()
-                .size(px(size))
+                .size(ui_rems(size))
                 .path(lucide_icons::path(name)?)
                 .text_color(rgb(self.icon_color(usize::from(*color))?))
                 .into_any_element(),
             ProjectIcon::Emoji { emoji } => div()
                 .flex_none()
-                .size(px(size))
+                .size(ui_rems(size))
                 .flex()
                 .items_center()
                 .justify_center()
                 .overflow_hidden()
-                .text_size(px(size * 0.8))
-                .line_height(px(size))
+                .text_size(ui_rems(size * 0.8))
+                .line_height(ui_rems(size))
                 .child(SharedString::from(emoji.clone()))
                 .into_any_element(),
             ProjectIcon::Monogram { text, color } => tile(
@@ -189,8 +189,8 @@ impl CompiApp {
             ),
             ProjectIcon::File { path } => gpui::img(std::path::PathBuf::from(path))
                 .flex_none()
-                .size(px(size))
-                .rounded(px(4.0))
+                .size(ui_rems(size))
+                .rounded(ui_rems(4.0))
                 .object_fit(gpui::ObjectFit::Contain)
                 .with_loading(fallback.clone())
                 .with_fallback(fallback)
@@ -218,7 +218,7 @@ impl CompiApp {
             let tint = modal_text_color(self.theme.colors().muted, self.theme.colors());
             return gpui::svg()
                 .flex_none()
-                .size(px(size))
+                .size(ui_rems(size))
                 .path(house)
                 .text_color(rgb(tint))
                 .into_any_element();
@@ -248,8 +248,8 @@ impl CompiApp {
         match image {
             Some(image) => gpui::img(gpui::ImageSource::Image(image))
                 .flex_none()
-                .size(px(size))
-                .rounded(px(4.0))
+                .size(ui_rems(size))
+                .rounded(ui_rems(4.0))
                 .object_fit(gpui::ObjectFit::Contain)
                 .with_loading(automatic.clone())
                 .with_fallback(automatic)
@@ -290,7 +290,7 @@ impl CompiApp {
         move || {
             gpui::svg()
                 .flex_none()
-                .size(px(size))
+                .size(ui_rems(size))
                 .path(controls::IconName::Folder.path())
                 .text_color(rgb(folder_color))
                 .into_any_element()

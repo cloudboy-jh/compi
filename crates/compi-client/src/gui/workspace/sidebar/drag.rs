@@ -14,6 +14,7 @@
 //! Escape cancels.
 use super::*;
 use crate::gui::workspace::project_settings::ListedProject;
+use crate::gui::workspace::rem_scope::WithRemSize;
 use compi_protocol::{SessionId, SplitAxis, WorkspaceSnapshot};
 use gpui::DragMoveEvent;
 
@@ -37,27 +38,33 @@ struct CardFace {
     background: u32,
     foreground: u32,
     border: u32,
+    /// The sidebar's rem: the copy follows the pointer outside the sidebar, at its size.
+    rem: Pixels,
 }
 
 impl CardFace {
     /// What a dragged card or heading looks like under the pointer: `title` on the card's
     /// colours.
-    fn render(self, title: SharedString) -> Div {
-        div()
-            .w(px(220.0))
+    fn render(self, title: SharedString) -> WithRemSize {
+        let face = div()
+            .w(ui_rems(220.0))
             .px_2p5()
             .py_1p5()
-            .rounded(px(8.0))
+            .rounded(ui_rems(8.0))
             .bg(color(self.background))
             .border_1()
             .border_color(color(self.border))
             .shadow_md()
-            .text_size(px(UI_SMALL_TEXT_SIZE))
+            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
             .text_color(color(self.foreground))
             .whitespace_nowrap()
             .overflow_hidden()
             .text_ellipsis()
-            .child(title)
+            .child(title);
+        WithRemSize {
+            rem: self.rem,
+            child: face.into_any_element(),
+        }
     }
 }
 
@@ -190,6 +197,7 @@ impl CompiApp {
             background: blend_rgb(colors.surface, colors.foreground, 0.09),
             foreground: colors.foreground,
             border: colors.accent,
+            rem: px(DEFAULT_REM * self.ui_scale(crate::config::UiTextArea::Sidebar)),
         }
     }
 

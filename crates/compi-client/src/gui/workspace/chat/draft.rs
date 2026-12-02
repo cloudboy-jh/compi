@@ -1401,7 +1401,7 @@ impl CompiApp {
                 .border_color(color(colors.border))
                 .bg(color(colors.surface))
                 .shadow_lg()
-                .text_size(px(UI_SMALL_TEXT_SIZE))
+                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()

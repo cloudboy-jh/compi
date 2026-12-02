@@ -732,14 +732,18 @@ impl CompiApp {
         let shelf_height = window.viewport_size().height * 0.32;
         div()
             .absolute()
-            .right(px(12.0))
-            .bottom(px(12.0))
+            .right(ui_rems(12.0))
+            .bottom(ui_rems(12.0))
             .max_w(gpui::relative(0.9))
             .flex()
             .flex_col()
             .items_end()
             .gap_2()
-            .children(self.render_toasts(cx))
+            .children(
+                self.render_toasts(cx)
+                    .into_iter()
+                    .map(|toast| self.scaled(crate::config::UiTextArea::Interface, toast)),
+            )
             .when(self.overlay.is_none(), |corner| {
                 corner.child(self.render_image_previews(shelf_height, cx))
             })
@@ -1114,8 +1118,9 @@ impl CompiApp {
             let target = notice.target.clone();
             div()
                 .id(("notification-toast", id as usize))
-                .w(px(300.0))
+                .w(ui_rems(300.0))
                 .max_w_full()
+                .text_size(ui_rems(UI_BODY_TEXT_SIZE))
                 .p_3()
                 .flex()
                 .items_start()
@@ -1136,7 +1141,7 @@ impl CompiApp {
                 }))
                 .child(
                     gpui_component::Icon::new(icon)
-                        .size(px(16.0))
+                        .size(ui_rems(16.0))
                         .text_color(color(tint)),
                 )
                 .child(
@@ -1145,7 +1150,7 @@ impl CompiApp {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(ui_rems(2.0))
                         .child(
                             div()
                                 .font_weight(FontWeight::MEDIUM)
@@ -1156,8 +1161,8 @@ impl CompiApp {
                         .when(!notice.message.is_empty(), |text| {
                             text.child(
                                 div()
-                                    .text_size(px(UI_SMALL_TEXT_SIZE))
-                                    .line_height(px(UI_SMALL_LINE_HEIGHT))
+                                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                                    .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
                                     .text_color(color(modal_text_color(colors.muted, &colors)))
                                     .child(notice.message.clone()),
                             )
@@ -1165,7 +1170,7 @@ impl CompiApp {
                         .when(!notice.place.is_empty(), |text| {
                             text.child(
                                 div()
-                                    .text_size(px(UI_MICRO_TEXT_SIZE))
+                                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                                     .text_color(color(modal_text_color(colors.muted, &colors)))
                                     .overflow_hidden()
                                     .text_ellipsis()

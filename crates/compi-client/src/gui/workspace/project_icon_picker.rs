@@ -247,7 +247,7 @@ fn picker_cell(
     div()
         .id(id)
         .flex_none()
-        .size(px(CELL - 4.0))
+        .size(ui_rems(CELL - 4.0))
         .flex()
         .items_center()
         .justify_center()
@@ -536,7 +536,7 @@ impl CompiApp {
     ) -> AnyElement {
         let colors = *self.colors();
         div()
-            .h(px(36.0))
+            .h(ui_rems(36.0))
             .px_3()
             .flex()
             .items_center()
@@ -562,7 +562,7 @@ impl CompiApp {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h(px(20.0))
+                    .h(ui_rems(20.0))
                     .child(self.render_query_text(placeholder, true, cx)),
             )
             .into_any_element()
@@ -573,7 +573,7 @@ impl CompiApp {
         let colors = *self.colors();
         div()
             .min_w_0()
-            .text_size(px(UI_SMALL_TEXT_SIZE))
+            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
             .text_color(color(modal_text_color(colors.muted, &colors)))
             .child(text.into())
             .into_any_element()
@@ -591,7 +591,7 @@ impl CompiApp {
                 Some(
                     div()
                         .id(("project-icon-color", usize::from(index)))
-                        .size(px(24.0))
+                        .size(ui_rems(24.0))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -615,7 +615,7 @@ impl CompiApp {
                             }
                             cx.notify();
                         }))
-                        .child(div().size(px(16.0)).rounded_full().bg(rgb(swatch))),
+                        .child(div().size(ui_rems(16.0)).rounded_full().bg(rgb(swatch))),
                 )
             }))
             .into_any_element()
@@ -628,7 +628,7 @@ impl CompiApp {
         let found: Rc<[(&'static str, &'static str)]> = lucide_icons::search(&self.ime_text).into();
         if found.is_empty() {
             return div()
-                .h(px(CELL * VISIBLE_ROWS))
+                .h(ui_rems(CELL * VISIBLE_ROWS))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -648,7 +648,7 @@ impl CompiApp {
                     .map(|row| {
                         let icons = &found[row * COLUMNS..((row + 1) * COLUMNS).min(found.len())];
                         div()
-                            .h(px(CELL))
+                            .h(ui_rems(CELL))
                             .flex()
                             .items_center()
                             .gap_1()
@@ -660,7 +660,7 @@ impl CompiApp {
                                     name,
                                     gpui::svg()
                                         .flex_none()
-                                        .size(px(20.0))
+                                        .size(ui_rems(20.0))
                                         .path(path)
                                         .text_color(rgb(tint)),
                                     move |picker| picker.icon = name.to_owned(),
@@ -673,7 +673,7 @@ impl CompiApp {
             }),
         )
         .w_full()
-        .h(px(CELL * VISIBLE_ROWS))
+        .h(ui_rems(CELL * VISIBLE_ROWS))
         .track_scroll(&picker.grid)
         .into_any_element()
     }
@@ -685,19 +685,25 @@ impl CompiApp {
             .flex()
             .flex_col()
             .children(EMOJIS.chunks(COLUMNS).enumerate().map(|(row, emojis)| {
-                div().h(px(CELL)).flex().items_center().gap_1().children(
-                    emojis.iter().enumerate().map(|(column, &(emoji, label))| {
+                div()
+                    .h(ui_rems(CELL))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .children(emojis.iter().enumerate().map(|(column, &(emoji, label))| {
                         picker_cell(
                             colors,
                             ("project-icon-emoji", row * COLUMNS + column),
                             picker.emoji == emoji,
                             label,
-                            div().text_size(px(22.0)).line_height(px(28.0)).child(emoji),
+                            div()
+                                .text_size(ui_rems(22.0))
+                                .line_height(ui_rems(28.0))
+                                .child(emoji),
                             move |picker| picker.emoji = emoji.to_owned(),
                             cx,
                         )
-                    }),
-                )
+                    }))
             }))
             .into_any_element()
     }
@@ -758,7 +764,7 @@ impl CompiApp {
                 .child(self.render_icon_picker_field("One or two letters or numbers", false, cx))
                 .child(
                     div()
-                        .text_size(px(UI_SMALL_TEXT_SIZE))
+                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                         .text_color(color(modal_text_color(
                             if choice.is_ok() {
                                 colors.muted
@@ -791,7 +797,10 @@ impl CompiApp {
         };
         self.render_centered_scrim(
             div()
-                .w(px((viewport_width - 32.0).clamp(1.0, 520.0)))
+                .w(px((viewport_width - 32.0).clamp(
+                    1.0,
+                    520.0 * self.ui_scale(crate::config::UiTextArea::Interface),
+                )))
                 .flex()
                 .flex_col()
                 .rounded_md()
@@ -847,7 +856,7 @@ impl CompiApp {
                 )
                 .child(
                     div()
-                        .min_h(px(48.0))
+                        .min_h(ui_rems(48.0))
                         .px_4()
                         .flex()
                         .items_center()
@@ -858,7 +867,7 @@ impl CompiApp {
                         .child(
                             div()
                                 .min_w_0()
-                                .text_size(px(UI_MICRO_TEXT_SIZE))
+                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                                 .text_color(muted)
                                 .child("Tab switches kind · arrows pick · Enter saves"),
                         )

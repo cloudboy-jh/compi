@@ -624,6 +624,7 @@ enum UiEvent {
         terminal_font: FontSettings,
         chat_text_size: f32,
         file_text_size: Option<f32>,
+        ui_text_sizes: crate::config::UiTextSizes,
         diagnostics: Vec<String>,
     },
     ImagePrepared {
@@ -950,6 +951,7 @@ type AppearanceReload = (
     FontSettings,
     f32,
     Option<f32>,
+    crate::config::UiTextSizes,
 );
 
 struct CompiApp {

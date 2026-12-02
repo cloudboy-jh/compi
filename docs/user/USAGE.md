@@ -63,6 +63,8 @@ On Windows/WSL2, Compi's default shell finds Windows commands (`pwsh.exe`, `code
 
 On Windows/WSL2, the tree can browse a shell directory linked into a mounted Windows drive. If the WSL share cannot follow the link, Compi resolves that directory in WSL and retries through its Windows path.
 
+Drag the right edge of the folder tree beside an open file to resize it; every Files pane in the window uses that width, and it is kept after a restart. Double-click the edge to go back to the default width.
+
 ## Scrolling
 
 - Scroll over a terminal pane without changing keyboard focus. While output continues, Compi keeps the text you are reading in place while it remains in retained history, including when older rows are evicted or a program redraws its history.

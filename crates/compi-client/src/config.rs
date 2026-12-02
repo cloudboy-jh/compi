@@ -175,6 +175,69 @@ fn default_chat_text_size() -> f32 {
     DEFAULT_CHAT_TEXT_SIZE
 }
 
+/// Sidebar size, `[sidebar] text_size`, and interface size, `[interface] text_size`, in
+/// logical pixels: the body text of the sidebar, and of Settings, Files' header and tabs
+/// and dialogs. Their icons, rows and spacing scale with it.
+pub const DEFAULT_UI_TEXT_SIZE: f32 = 14.0;
+pub const MIN_UI_TEXT_SIZE: f32 = 11.0;
+pub const MAX_UI_TEXT_SIZE: f32 = 20.0;
+
+/// The sidebar's and the interface's text sizes; see [`DEFAULT_UI_TEXT_SIZE`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct UiTextSizes {
+    pub sidebar: f32,
+    pub interface: f32,
+}
+
+impl Default for UiTextSizes {
+    fn default() -> Self {
+        Self {
+            sidebar: DEFAULT_UI_TEXT_SIZE,
+            interface: DEFAULT_UI_TEXT_SIZE,
+        }
+    }
+}
+
+impl UiTextSizes {
+    pub fn get(&self, area: UiTextArea) -> f32 {
+        match area {
+            UiTextArea::Sidebar => self.sidebar,
+            UiTextArea::Interface => self.interface,
+        }
+    }
+
+    fn get_mut(&mut self, area: UiTextArea) -> &mut f32 {
+        match area {
+            UiTextArea::Sidebar => &mut self.sidebar,
+            UiTextArea::Interface => &mut self.interface,
+        }
+    }
+}
+
+/// Which of [`UiTextSizes`] a setting changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiTextArea {
+    Sidebar,
+    Interface,
+}
+
+impl UiTextArea {
+    /// Its configuration table.
+    const fn table(self) -> &'static str {
+        match self {
+            Self::Sidebar => "sidebar",
+            Self::Interface => "interface",
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Sidebar => "Sidebar size",
+            Self::Interface => "Interface size",
+        }
+    }
+}
+
 /// File text size, `[files] text_size`, in logical pixels: the monospace text of editors,
 /// diffs, large text and folder trees. Unset, it follows the terminal font size.
 pub const MIN_FILE_TEXT_SIZE: f32 = 8.0;
@@ -943,6 +1006,9 @@ pub struct LoadedConfig {
     /// see [`MIN_FILE_TEXT_SIZE`].
     #[serde(default)]
     pub file_text_size: Option<f32>,
+    /// The sidebar's and the rest of the interface's text sizes.
+    #[serde(default)]
+    pub ui_text_sizes: UiTextSizes,
     /// How chats' harnesses ask before running tools; see [`CHAT_APPROVALS`].
     #[serde(default)]
     pub chat_approval: ChatApproval,
@@ -1008,6 +1074,7 @@ impl Default for LoadedConfig {
             tab_bar_visibility: TabBarVisibility::default(),
             chat_text_size: DEFAULT_CHAT_TEXT_SIZE,
             file_text_size: None,
+            ui_text_sizes: UiTextSizes::default(),
             chat_approval: ChatApproval::Harness,
             chat_enter: ChatEnter::Steer,
             chat_open: ChatOpen::InPlace,
@@ -1386,6 +1453,33 @@ impl LoadedConfig {
             }
         })?;
         self.file_text_size = size;
+        Ok(())
+    }
+
+    /// Persist the text size of `area`, or remove it (`None`) to use the default.
+    pub fn save_ui_text_size(&mut self, area: UiTextArea, size: Option<f32>) -> Result<(), String> {
+        if size.is_some_and(|size| {
+            !valid_number(
+                f64::from(size),
+                MIN_UI_TEXT_SIZE.into(),
+                MAX_UI_TEXT_SIZE.into(),
+            )
+        }) {
+            return Err(format!(
+                "{} must be from {MIN_UI_TEXT_SIZE} through {MAX_UI_TEXT_SIZE}",
+                area.label()
+            ));
+        }
+        update_table(&self.path, area.table(), |table| match size {
+            Some(size) if size.fract() == 0.0 => {
+                set_table_value(table, "text_size", i64::from(size as i32).into());
+            }
+            Some(size) => set_table_value(table, "text_size", f64::from(size).into()),
+            None => {
+                table.remove("text_size");
+            }
+        })?;
+        *self.ui_text_sizes.get_mut(area) = size.unwrap_or(DEFAULT_UI_TEXT_SIZE);
         Ok(())
     }
 
@@ -2815,6 +2909,23 @@ fn apply_source(source: &str, loaded: &mut LoadedConfig) {
                 "a finite number from 8 through 32",
                 "configuration",
             ),
+        }
+    }
+    for area in [UiTextArea::Sidebar, UiTextArea::Interface] {
+        if let Some(section) = table(&document, area.table(), loaded)
+            && let Some(value) = section.get("text_size")
+        {
+            match number(value).filter(|value| {
+                valid_number(*value, MIN_UI_TEXT_SIZE.into(), MAX_UI_TEXT_SIZE.into())
+            }) {
+                Some(size) => *loaded.ui_text_sizes.get_mut(area) = size as f32,
+                None => invalid(
+                    loaded,
+                    &format!("{}.text_size", area.table()),
+                    "a finite number from 11 through 20",
+                    "configuration",
+                ),
+            }
         }
     }
     if let Some(chat) = table(&document, "chat", loaded) {
@@ -4784,6 +4895,63 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|message| message.contains("files.text_size"))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sidebar_and_interface_sizes_save_apart_and_reject_invalid_values() {
+        let root = std::env::temp_dir().join(format!(
+            "compi-ui-text-size-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.toml");
+        fs::write(&path, "version = 1\n[sidebar]\n# retain me\n").unwrap();
+
+        let mut loaded = load(Some(&path), FontOverrides::default());
+        assert_eq!(loaded.ui_text_sizes, UiTextSizes::default());
+        loaded
+            .save_ui_text_size(UiTextArea::Sidebar, Some(18.0))
+            .unwrap();
+        loaded
+            .save_ui_text_size(UiTextArea::Interface, Some(12.5))
+            .unwrap();
+        let reloaded = load(Some(&path), FontOverrides::default());
+        assert_eq!(
+            reloaded.ui_text_sizes,
+            UiTextSizes {
+                sidebar: 18.0,
+                interface: 12.5
+            }
+        );
+        assert!(fs::read_to_string(&path).unwrap().contains("# retain me"));
+        assert!(
+            loaded
+                .save_ui_text_size(UiTextArea::Sidebar, Some(MAX_UI_TEXT_SIZE + 1.0))
+                .is_err()
+        );
+        loaded.save_ui_text_size(UiTextArea::Sidebar, None).unwrap();
+        let reset = load(Some(&path), FontOverrides::default()).ui_text_sizes;
+        assert_eq!(
+            (reset.sidebar, reset.interface),
+            (DEFAULT_UI_TEXT_SIZE, 12.5)
+        );
+
+        let invalid = parse(
+            "version = 1\n[interface]\ntext_size = 40",
+            FontOverrides::default(),
+        );
+        assert_eq!(invalid.ui_text_sizes, UiTextSizes::default());
+        assert!(
+            invalid
+                .diagnostics
+                .iter()
+                .any(|message| message.contains("interface.text_size"))
         );
         fs::remove_dir_all(root).unwrap();
     }

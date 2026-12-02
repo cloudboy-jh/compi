@@ -1379,6 +1379,7 @@ impl CompiApp {
         let context = self.command_context(cx);
         div()
             .w(px(self.sidebar_extent()))
+            .text_size(ui_rems(UI_BODY_TEXT_SIZE))
             .h_full()
             .flex_none()
             .flex()
@@ -1634,7 +1635,7 @@ impl CompiApp {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h(px(FOOTER_BUTTON_HEIGHT))
+                    .h(ui_rems(FOOTER_BUTTON_HEIGHT))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1680,10 +1681,10 @@ impl CompiApp {
                     .flex_1()
                     .min_w_0()
                     .w_full()
-                    .h(px(FOOTER_BUTTON_HEIGHT))
+                    .h(ui_rems(FOOTER_BUTTON_HEIGHT))
             })
-            .when(!cell, |button| button.flex_none().size(px(26.0)))
-            .rounded(px(6.0))
+            .when(!cell, |button| button.flex_none().size(ui_rems(26.0)))
+            .rounded(ui_rems(6.0))
             .flex()
             .items_center()
             .justify_center()
@@ -1766,7 +1767,7 @@ impl CompiApp {
                 div()
                     .px_4()
                     .py_2()
-                    .text_size(px(UI_SMALL_TEXT_SIZE))
+                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                     .text_color(color(modal_text_color(colors.muted, &colors)))
                     .child(if searching(&self.sidebar.query) {
                         "No matches"
@@ -1833,7 +1834,7 @@ impl CompiApp {
                     .py_1()
                     .flex()
                     .items_center()
-                    .text_size(px(UI_MICRO_TEXT_SIZE))
+                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(color(colors.foreground))
                     .child(self.render_label_input(rename, cx))
@@ -1894,7 +1895,7 @@ impl CompiApp {
             div()
                 .id(("sidebar-project-status", row))
                 .flex_none()
-                .size(px(7.0))
+                .size(ui_rems(7.0))
                 .rounded_full()
                 .bg(color(self.program_state_color(state)))
                 .tooltip(controls::tooltip(
@@ -1913,14 +1914,14 @@ impl CompiApp {
             .relative()
             .mx_2()
             // Room between one project's cards and the next heading.
-            .mt(px(if row == 0 { 4.0 } else { 14.0 }))
+            .mt(ui_rems(if row == 0 { 4.0 } else { 14.0 }))
             .px_2p5()
             .py_1()
-            .rounded(px(8.0))
+            .rounded(ui_rems(8.0))
             .flex()
             .items_center()
             .gap_2()
-            .text_size(px(UI_SMALL_TEXT_SIZE))
+            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(color(if section.folded {
                 muted
@@ -1981,7 +1982,7 @@ impl CompiApp {
                 header.child(
                     div()
                         .flex_none()
-                        .text_size(px(UI_MICRO_TEXT_SIZE))
+                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                         .font_weight(FontWeight::NORMAL)
                         .text_color(color(muted))
                         .child(section.cards.len().to_string()),
@@ -2037,7 +2038,7 @@ impl CompiApp {
         let kind = if let Some(harness) = card.chat {
             img(super::chat::harness_mark(harness))
                 .flex_none()
-                .size(px(14.0))
+                .size(ui_rems(14.0))
                 .into_any_element()
         } else {
             controls::glyph(IconName::SquareTerminal, muted).into_any_element()
@@ -2046,7 +2047,7 @@ impl CompiApp {
             div()
                 .id(("sidebar-card-status", index))
                 .flex_none()
-                .size(px(7.0))
+                .size(ui_rems(7.0))
                 .rounded_full()
                 .bg(color(self.program_state_color(state)))
                 .tooltip(controls::tooltip(
@@ -2093,7 +2094,7 @@ impl CompiApp {
             .relative()
             .px_2()
             .py_1p5()
-            .rounded(px(8.0))
+            .rounded(ui_rems(8.0))
             .flex()
             .items_center()
             .gap_2()
@@ -2147,7 +2148,7 @@ impl CompiApp {
             .child(
                 div()
                     .flex_none()
-                    .w(px(14.0))
+                    .w(ui_rems(14.0))
                     .flex()
                     .justify_center()
                     .child(kind),
@@ -2165,7 +2166,7 @@ impl CompiApp {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_size(px(UI_SMALL_TEXT_SIZE))
+                            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                             .child(card.title.clone())
                             // A double click on the title renames the tab.
                             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
@@ -2194,9 +2195,11 @@ impl CompiApp {
                             .items_center()
                             .gap_1()
                             .min_w_0()
-                            .text_size(px(UI_MICRO_TEXT_SIZE))
+                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                             .text_color(muted)
-                            .children(mark.map(|path| svg().path(path).flex_none().size(px(11.0))))
+                            .children(
+                                mark.map(|path| svg().path(path).flex_none().size(ui_rems(11.0))),
+                            )
                             .child(
                                 div()
                                     .min_w_0()
@@ -2212,7 +2215,7 @@ impl CompiApp {
                             .items_center()
                             .gap_1()
                             .min_w_0()
-                            .text_size(px(UI_MICRO_TEXT_SIZE))
+                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                             .text_color(muted)
                             .child(controls::glyph(IconName::GitBranch, muted))
                             .child(
@@ -2228,14 +2231,14 @@ impl CompiApp {
             .children(card.count.clone().map(|count| {
                 div()
                     .flex_none()
-                    .text_size(px(UI_MICRO_TEXT_SIZE))
+                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                     .text_color(muted)
                     .child(count)
             }))
             .children(card_note(&card, now).map(|note| {
                 div()
                     .flex_none()
-                    .text_size(px(UI_MICRO_TEXT_SIZE))
+                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                     .text_color(muted)
                     .when(card.draft, |shown| shown.italic())
                     .child(note)
@@ -2244,13 +2247,13 @@ impl CompiApp {
         // Indented under its project's heading, along a faint line from its icon.
         div()
             .relative()
-            .pl(px(CARD_INDENT))
+            .pl(ui_rems(CARD_INDENT))
             .pr_2()
             .pb_0p5()
             .child(
                 div()
                     .absolute()
-                    .left(px(CARD_GUIDE_X))
+                    .left(ui_rems(CARD_GUIDE_X))
                     .top_0()
                     .bottom_0()
                     .w(px(1.0))

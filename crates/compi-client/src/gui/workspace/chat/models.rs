@@ -875,6 +875,7 @@ impl CompiApp {
         Some(
             text_button("chat-approval", label)
                 .ghost()
+                .shrink()
                 .icon(icon)
                 .tooltip("Permissions for this chat")
                 .detail(format!(
@@ -1511,7 +1512,7 @@ impl CompiApp {
                         .pb_1p5()
                         .flex()
                         .flex_col()
-                        .gap(px(ROW_PITCH - ROW_HEIGHT))
+                        .gap(ui_rems(ROW_PITCH - ROW_HEIGHT))
                         .children(rows),
                 )
         });
@@ -1567,7 +1568,7 @@ impl CompiApp {
                     div()
                         .flex()
                         .rounded_lg()
-                        .p(px(2.0))
+                        .p(ui_rems(2.0))
                         .bg(shade)
                         .children(segments),
                 )
@@ -1702,7 +1703,7 @@ impl CompiApp {
                 div()
                     .flex()
                     .rounded_lg()
-                    .p(px(2.0))
+                    .p(ui_rems(2.0))
                     .bg(shade)
                     .when(refusal.is_some(), |group| group.opacity(0.55))
                     .children(segments),
@@ -1954,7 +1955,7 @@ impl CompiApp {
                             .justify_center()
                             .rounded_md()
                             .cursor_pointer()
-                            .gap(px(2.0))
+                            .gap(ui_rems(2.0))
                             .child(img(harness_mark(agent)).flex_none().size(ui_rems(18.0)))
                             .when(current && others, |button| {
                                 button.child(controls::glyph(
@@ -2208,7 +2209,7 @@ impl CompiApp {
                         };
                         div()
                             .h(ui_rems(ROW_PITCH))
-                            .pb(px(ROW_PITCH - ROW_HEIGHT))
+                            .pb(ui_rems(ROW_PITCH - ROW_HEIGHT))
                             .child(body)
                             .into_any_element()
                     })
