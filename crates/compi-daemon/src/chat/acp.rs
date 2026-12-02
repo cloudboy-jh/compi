@@ -251,12 +251,19 @@ impl Chat {
                             }
                             return;
                         }
-                        (inner.state.session.clone(), open)
+                        // Where the session's file is, until it is found.
+                        let session = file.is_none().then(|| {
+                            let session = inner.state.session.clone()?;
+                            Some((session, inner.agent_environment()))
+                        });
+                        (session.flatten(), open)
                     };
                     match &mut file {
                         None => {
                             file = session
-                                .and_then(|session| saved::session_file(&chat.content, &session))
+                                .and_then(|(session, environment)| {
+                                    saved::session_file(&environment, &session)
+                                })
                                 .map(|path| (path, offset));
                         }
                         Some((path, offset)) => {

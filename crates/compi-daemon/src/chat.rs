@@ -213,8 +213,11 @@ impl ChatHub {
         };
         // RFC 3339 times in UTC, as every agent's listing gives them, sort as text.
         sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
-        let fill = lock(&chat.inner).driver.wire().fill_sessions;
-        fill(&chat.content, &mut sessions);
+        let (fill, environment) = {
+            let inner = lock(&chat.inner);
+            (inner.driver.wire().fill_sessions, inner.agent_environment())
+        };
+        fill(&environment, &mut sessions);
         Ok(sessions)
     }
 
@@ -815,8 +818,8 @@ struct Wire {
     /// The agent's sessions in the chat's folder.
     list_sessions: fn(&Chat, &mut Inner) -> Result<SessionsReply, String>,
     /// Adds what the agent's files tell of each listed session (first prompt, last
-    /// reply) when its listing lacks it.
-    fill_sessions: fn(&ChatContent, &mut [ChatSessionInfo]),
+    /// reply) when its listing lacks it, from the side the program runs on.
+    fill_sessions: fn(&ContentEnvironment, &mut [ChatSessionInfo]),
     /// Opens a session, or a new one, in the running program, for an agent that can
     /// switch sessions (OMP); one that can't starts again on it.
     switch_session: Option<fn(&Chat, &mut Inner, Option<String>)>,
@@ -902,6 +905,9 @@ struct Inner {
     /// The running program, as its launch reports it: a Windows one, and the chat's
     /// folder as it names it. Until it says, the chat's folder.
     started: Option<launch::Started>,
+    /// The distribution the chat's Linux program runs in: a WSL chat's own, or the one
+    /// a chat in a Windows folder falls back to.
+    distribution: Option<String>,
     /// What the running program is told at start: the Linux program's note and the
     /// Windows program's (WSL chats).
     notes: (Option<String>, Option<String>),
@@ -1093,6 +1099,7 @@ impl Chat {
         }
         inner.notes = (prepared.linux_note.clone(), prepared.windows_note.clone());
         inner.started = None;
+        inner.distribution = prepared.distribution(&self.content);
         let own = (wire.environment)(inner);
         let wsl = prepared.runs_in_wsl(&self.content);
         let mut child = match crate::shell_integration::cli_environment(
@@ -2045,6 +2052,20 @@ impl Inner {
             (Some(started), _) => &started.folder,
             (None, Some((_, folder))) => folder,
             (None, None) => "",
+        }
+    }
+
+    /// Where the running program keeps its own files: Windows for a Windows program,
+    /// else the distribution its Linux program runs in. A chat in a Windows folder can
+    /// run the Linux program, and a WSL chat the Windows one.
+    fn agent_environment(&self) -> ContentEnvironment {
+        match &self.distribution {
+            Some(distribution) if !self.started.as_ref().is_some_and(|started| started.windows) => {
+                ContentEnvironment::Wsl {
+                    distribution: distribution.clone(),
+                }
+            }
+            _ => ContentEnvironment::Host,
         }
     }
 
@@ -4441,5 +4462,41 @@ mod tests {
         assert_eq!(listed[0].chat.id, "chat-sent");
         assert_eq!(listed[0].title.as_deref(), Some("go"));
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_agent_keeps_its_files_on_the_side_its_program_runs() {
+        let started = |windows| {
+            Some(launch::Started {
+                windows,
+                folder: String::new(),
+            })
+        };
+        let wsl = ContentEnvironment::Wsl {
+            distribution: "Ubuntu".into(),
+        };
+        // A chat in a Windows folder running the Linux program, before and after its
+        // launch says so; a WSL chat likewise.
+        for started in [None, started(false)] {
+            let inner = Inner {
+                distribution: Some("Ubuntu".into()),
+                started,
+                ..Inner::default()
+            };
+            assert_eq!(inner.agent_environment(), wsl);
+        }
+        // The Windows program, in a WSL chat or a Windows folder.
+        let inner = Inner {
+            distribution: Some("Ubuntu".into()),
+            started: started(true),
+            ..Inner::default()
+        };
+        assert_eq!(inner.agent_environment(), ContentEnvironment::Host);
+        // No distribution: the program runs where the daemon does.
+        let inner = Inner {
+            started: started(false),
+            ..Inner::default()
+        };
+        assert_eq!(inner.agent_environment(), ContentEnvironment::Host);
     }
 }

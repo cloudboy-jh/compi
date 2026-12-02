@@ -4,11 +4,12 @@
 //! runs, and the calls only as the latest few). OMP keeps a session as
 //! `<agent folder>/sessions/<folder>/<time>_<id>.jsonl`, one JSON entry a line, and its
 //! sub-agents' own sessions as `<time>_<id>/<agent>.jsonl` beside it; its agent folder is
-//! `$PI_CODING_AGENT_DIR`, else `~/.omp/agent`. A session whose file is not found keeps
-//! what the harness reported.
+//! `$PI_CODING_AGENT_DIR`, else `~/.omp/agent`, on the side the program runs: a chat in
+//! a Windows folder can run WSL's OMP. A session whose file is not found keeps what the
+//! harness reported.
 use compi_protocol::ContentEnvironment;
 use compi_protocol::chat::{
-    ChatAgentStep, ChatContent, ChatSessionInfo, ChatToolStatus, MAX_CHAT_AGENT_STEPS,
+    ChatAgentStep, ChatSessionInfo, ChatToolStatus, MAX_CHAT_AGENT_STEPS,
     MAX_CHAT_SESSION_PREVIEW_CHARS,
 };
 use serde_json::Value;
@@ -25,12 +26,13 @@ const TAIL_BYTES: u64 = 512 * 1024;
 /// How much of a file one look for sub-agents' news reads.
 const AGENTS_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Fills in each session's first prompt and last reply from its file.
-pub(super) fn fill(content: &ChatContent, sessions: &mut [ChatSessionInfo]) {
+/// Fills in each session's first prompt and last reply from its file, OMP running in
+/// `environment`.
+pub(super) fn fill(environment: &ContentEnvironment, sessions: &mut [ChatSessionInfo]) {
     if sessions.is_empty() {
         return;
     }
-    let Some(root) = sessions_folder(&content.environment) else {
+    let Some(root) = sessions_folder(environment) else {
         return;
     };
     let wanted: HashSet<&str> = sessions.iter().map(|session| session.id.as_str()).collect();
@@ -44,9 +46,9 @@ pub(super) fn fill(content: &ChatContent, sessions: &mut [ChatSessionInfo]) {
     }
 }
 
-/// The file OMP keeps `session` in, where the chat's harness runs.
-pub(super) fn session_file(content: &ChatContent, session: &str) -> Option<PathBuf> {
-    let root = sessions_folder(&content.environment)?;
+/// The file OMP, running in `environment`, keeps `session` in.
+pub(super) fn session_file(environment: &ContentEnvironment, session: &str) -> Option<PathBuf> {
+    let root = sessions_folder(environment)?;
     session_files(&root, &HashSet::from([session])).remove(session)
 }
 
@@ -204,7 +206,7 @@ fn task_result<'a>(notice: &'a str, id: &str) -> Option<&'a str> {
     })
 }
 
-/// Where the harness's environment keeps OMP's sessions, as this daemon reaches it.
+/// Where OMP running in `environment` keeps its sessions, as this daemon reaches it.
 fn sessions_folder(environment: &ContentEnvironment) -> Option<PathBuf> {
     match environment {
         ContentEnvironment::Host => {

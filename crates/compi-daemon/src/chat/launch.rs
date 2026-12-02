@@ -150,6 +150,18 @@ impl Prepared {
             ContentEnvironment::Host => false,
         }
     }
+
+    /// The distribution the agent's Linux program runs in: a WSL chat's own, or the one
+    /// a chat in a Windows folder falls back to.
+    pub(super) fn distribution(&self, content: &ChatContent) -> Option<String> {
+        match &content.environment {
+            ContentEnvironment::Wsl { distribution } => Some(distribution.clone()),
+            #[cfg(windows)]
+            ContentEnvironment::Host => self.fallback.clone(),
+            #[cfg(unix)]
+            ContentEnvironment::Host => None,
+        }
+    }
 }
 
 /// Where the agent's programs are for `content`: enough to start it, as the approval
@@ -212,11 +224,7 @@ pub(super) fn prepare(content: &ChatContent) -> Prepared {
     };
     #[cfg(windows)]
     {
-        let distribution = match &content.environment {
-            ContentEnvironment::Wsl { distribution } => Some(distribution.clone()),
-            ContentEnvironment::Host => prepared.fallback.clone(),
-        };
-        if let Some(distribution) = distribution {
+        if let Some(distribution) = prepared.distribution(content) {
             match crate::shell_integration::install_wsl_bridge(&distribution) {
                 Ok(()) => prepared.bridge = true,
                 Err(error) => log("install the shell bridge", &error),
