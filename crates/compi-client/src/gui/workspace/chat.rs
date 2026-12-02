@@ -1355,6 +1355,20 @@ impl CompiApp {
         };
         model.requests += 1;
         model.error = None;
+        // A rejected OMP pick must not become the default for the next conversation.
+        let remember = match &message {
+            ClientMessage::SetChatOption { option, value, .. }
+                if model.harness() == ChatHarness::Omp
+                    && model
+                        .state
+                        .as_ref()
+                        .and_then(|state| state.option("model"))
+                        .is_some_and(|models| &models.id == option) =>
+            {
+                Some(value.clone())
+            }
+            _ => None,
+        };
         let target = self.target.clone();
         let chat = chat.to_owned();
         cx.spawn_in(window, async move |this, cx| {
@@ -1375,6 +1389,11 @@ impl CompiApp {
                         Ok(()) => {
                             if let Some(draft) = draft {
                                 model.clear_sent(&draft, window, cx);
+                            }
+                            if let Some(value) = remember {
+                                this.remember_models(ChatHarness::Omp, |models| {
+                                    models.picked_model(&value)
+                                });
                             }
                         }
                         Err(error) => model.error = Some(error),

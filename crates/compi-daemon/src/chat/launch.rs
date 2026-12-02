@@ -526,7 +526,7 @@ pub(super) fn windows_install(harness: ChatHarness) -> Option<AgentProgram> {
         let mut command = windows_program(harness.entry())?.command();
         command.arg("--version");
         Some(AgentProgram {
-            version: output_within(command, LOOKUP_TIMEOUT)
+            version: output_within(command, LOOKUP_TIMEOUT, None)
                 .as_deref()
                 .and_then(version),
         })
@@ -553,7 +553,7 @@ pub(super) fn linux_install(
         let _ = distribution;
         unix_command(&[], &lookup)
     };
-    let output = output_within(command, LOOKUP_TIMEOUT)?;
+    let output = output_within(command, LOOKUP_TIMEOUT, None)?;
     let (_, said) = output.split_once(VERSION_MARK)?;
     Some(AgentProgram {
         version: version(said),
@@ -582,16 +582,27 @@ pub(super) fn version(output: &str) -> Option<String> {
 }
 
 /// What `command` writes to its standard output within `timeout`, after which it is
-/// killed; `None` when it can't start.
-fn output_within(mut command: Command, timeout: Duration) -> Option<String> {
-    use std::io::Read as _;
+/// killed; `None` when it can't start. A short request can be sent before closing stdin.
+pub(super) fn output_within(
+    mut command: Command,
+    timeout: Duration,
+    request: Option<&[u8]>,
+) -> Option<String> {
+    use std::io::{Read as _, Write as _};
     use std::sync::{Arc, Mutex, PoisonError, mpsc};
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(if request.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    if let (Some(request), Some(mut input)) = (request, child.stdin.take()) {
+        let _ = input.write_all(request);
+    }
     let written = Arc::new(Mutex::new(Vec::new()));
     // The reader drops `reading` once the output ends, which ends the wait below.
     let (reading, ended) = mpsc::channel::<()>();
@@ -680,7 +691,7 @@ pub(super) fn latest_version(harness: ChatHarness) -> Option<String> {
     let command = Command::new("curl");
     let mut command = command;
     command.args(["-fsSL", "--max-time", &seconds, &url]);
-    let answer = output_within(command, LOOKUP_TIMEOUT + Duration::from_secs(1))?;
+    let answer = output_within(command, LOOKUP_TIMEOUT + Duration::from_secs(1), None)?;
     let package: serde_json::Value = serde_json::from_str(&answer).ok()?;
     package["version"].as_str().map(str::to_owned)
 }

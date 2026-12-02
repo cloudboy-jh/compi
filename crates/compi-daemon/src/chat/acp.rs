@@ -48,10 +48,19 @@ pub(super) struct Acp {
     reading_plans: bool,
     next_request: u64,
     pub(super) pending: HashMap<u64, Pending>,
+    model: Option<ModelSelection>,
+    /// A model switch cannot steer a turn already running on the previous model.
+    switched_during_turn: bool,
     /// The JSON-RPC ID of the permission request `state.permission` shows.
     permission_request: Option<Value>,
     /// The JSON-RPC ID of the form `state.question` shows, and how to send its answers.
     question_request: Option<(Value, Vec<FieldShape>)>,
+}
+
+enum ModelSelection {
+    Switching,
+    Required(String),
+    Rejected(String),
 }
 
 /// OMP's driver, as the chat core calls it.
@@ -76,7 +85,17 @@ pub(super) const WIRE: Wire = Wire {
     cancel_asks,
     forget_asks,
     fail_pending,
-    forget_transcript: |_| {},
+    forget_transcript: |inner| {
+        let acp = inner.acp();
+        acp.model = None;
+        acp.switched_during_turn = false;
+        acp.pending.retain(|_, request| {
+            !matches!(
+                request,
+                Pending::SwitchModel { .. } | Pending::Pick { .. } | Pending::SetOption
+            )
+        });
+    },
 };
 
 impl Inner {
@@ -92,6 +111,46 @@ impl Inner {
         match &self.driver {
             Driver::Acp(acp) => acp,
             _ => unreachable!("an OMP chat speaks ACP"),
+        }
+    }
+
+    pub(super) fn switching_model(&self) -> bool {
+        matches!(&self.driver, Driver::Acp(acp) if matches!(acp.model, Some(ModelSelection::Switching)))
+    }
+
+    /// A model request that failed or is still outstanding holds *all* delivery paths,
+    /// including steering and automatic queue drains after the previous turn.
+    pub(super) fn model_refusal(&self) -> Option<&str> {
+        let Driver::Acp(acp) = &self.driver else {
+            return None;
+        };
+        match acp.model.as_ref()? {
+            ModelSelection::Switching => Some("Wait for OMP to confirm the model change."),
+            ModelSelection::Rejected(message) => Some(message),
+            ModelSelection::Required(model)
+                if self.state.status != ChatStatus::Starting
+                    && self
+                        .state
+                        .option("model")
+                        .is_none_or(|option| option.current != *model) =>
+            {
+                Some("OMP is no longer using the selected model. Choose a model before sending.")
+            }
+            ModelSelection::Required(_) => None,
+        }
+    }
+
+    pub(super) fn require_model(&mut self, model: String) {
+        self.acp().model = Some(ModelSelection::Required(model));
+    }
+
+    pub(super) fn required_model(&self) -> Option<&str> {
+        let Driver::Acp(acp) = &self.driver else {
+            return None;
+        };
+        match acp.model.as_ref()? {
+            ModelSelection::Required(model) => Some(model),
+            _ => None,
         }
     }
 }
@@ -138,6 +197,7 @@ pub(super) enum Pending {
     Pick {
         session: String,
         option: String,
+        category: &'static str,
         value: String,
         rest: VecDeque<(&'static str, String)>,
     },
@@ -146,6 +206,10 @@ pub(super) enum Pending {
     /// OMP's subscription plans and what is left of them (`_omp/usage`).
     Plans,
     SetOption,
+    SwitchModel {
+        value: String,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
     /// The harness's sessions for a window, page by page (`nextCursor`).
     List {
         reply: mpsc::Sender<Result<Vec<ChatSessionInfo>, String>>,
@@ -336,6 +400,7 @@ impl Chat {
                     model,
                     thought_level,
                 } = inner.picks.clone();
+                let model = inner.required_model().map(str::to_owned).or(model);
                 // The model first: the thinking levels on offer may depend on it.
                 let picks = [("model", model), ("thought_level", thought_level)]
                     .into_iter()
@@ -373,10 +438,31 @@ impl Chat {
                 },
             }),
             (Pending::SetOption, Ok(result)) => inner.options(&result["configOptions"]),
+            (Pending::SwitchModel { value, reply }, result) => {
+                let confirmed = inner.confirm_model(&value, result);
+                // A caller that timed out cannot acknowledge this switch. Its queued
+                // prompts stay unsent even if OMP eventually reports success.
+                let confirmed = if reply.send(confirmed.clone()).is_err() && confirmed.is_ok() {
+                    Err(format!(
+                        "OMP confirmed {value} too late. Choose a model before sending."
+                    ))
+                } else {
+                    confirmed
+                };
+                match confirmed {
+                    Ok(()) => {
+                        inner.require_model(value);
+                        inner.acp().switched_during_turn = inner.state.working();
+                        inner.send_queued();
+                    }
+                    Err(message) => inner.reject_model(message),
+                }
+            }
             (
                 Pending::Pick {
                     session,
                     option,
+                    category,
                     value,
                     rest,
                 },
@@ -386,12 +472,18 @@ impl Chat {
                 if inner.state.session.as_deref() != Some(session.as_str()) {
                     return;
                 }
-                match result {
-                    Ok(result) => inner.options(&result["configOptions"]),
-                    Err(error) => eprintln!(
-                        "compi-daemon: chat {} kept its {option} setting, not {value}: {error}",
-                        inner.chat_id
-                    ),
+                if category == "model" {
+                    if let Err(message) = inner.confirm_model(&value, result) {
+                        inner.reject_model(message);
+                    }
+                } else {
+                    match result {
+                        Ok(result) => inner.options(&result["configOptions"]),
+                        Err(error) => eprintln!(
+                            "compi-daemon: chat {} kept its {option} setting, not {value}: {error}",
+                            inner.chat_id
+                        ),
+                    }
                 }
                 inner.apply_picks(rest);
             }
@@ -476,6 +568,7 @@ impl Chat {
                 }
             }
             (Pending::Prompt, result) => {
+                inner.acp().switched_during_turn = false;
                 inner.prompt_ended(result);
                 self.read_plans(inner);
             }
@@ -553,7 +646,8 @@ pub(super) fn prompt(inner: &mut Inner, prompt: &Prompt) {
 
 /// The harness takes prompts into a running turn.
 pub(super) fn can_steer(inner: &Inner) -> bool {
-    inner.acp_state().can_steer
+    let acp = inner.acp_state();
+    acp.can_steer && !acp.switched_during_turn
 }
 
 /// Hands `prompt` to the running turn (`_session/steering`); it waits its turn when the
@@ -687,9 +781,72 @@ pub(super) fn fail_pending(inner: &mut Inner) {
         }
     }
     acp.reading_plans = false;
+    acp.switched_during_turn = false;
+    if matches!(acp.model, Some(ModelSelection::Switching)) {
+        acp.model = Some(ModelSelection::Rejected(
+            "OMP stopped before confirming the model. Choose a model before sending.".into(),
+        ));
+    }
 }
 
 impl Inner {
+    pub(super) fn switch_model(
+        &mut self,
+        option: String,
+        value: String,
+    ) -> Result<mpsc::Receiver<Result<(), String>>, String> {
+        if !matches!(
+            self.state.status,
+            ChatStatus::Ready | ChatStatus::Working { .. }
+        ) {
+            return Err("Wait for OMP to be ready before changing its model.".into());
+        }
+        if self.switching_model() {
+            return Err("An OMP model change is already in progress.".into());
+        }
+        let session = self
+            .state
+            .session
+            .as_deref()
+            .ok_or("OMP has no session yet")?;
+        let params = json!({ "sessionId": session, "configId": option, "value": value });
+        let (reply, receiver) = mpsc::channel();
+        self.acp().model = Some(ModelSelection::Switching);
+        self.request(
+            "session/set_config_option",
+            params,
+            Pending::SwitchModel { value, reply },
+        );
+        Ok(receiver)
+    }
+
+    fn confirm_model(&mut self, value: &str, result: Result<Value, String>) -> Result<(), String> {
+        let result = result.map_err(|reason| {
+            format!("OMP couldn't switch to {value}: {reason}. Choose a model before sending.")
+        })?;
+        let options = &result["configOptions"];
+        self.options(options);
+        if options.is_array()
+            && self
+                .state
+                .option("model")
+                .is_some_and(|option| option.current == value)
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "OMP didn't confirm the model {value}. Choose a model before sending."
+            ))
+        }
+    }
+
+    pub(super) fn reject_model(&mut self, message: String) {
+        self.acp().model = Some(ModelSelection::Rejected(message.clone()));
+        self.emit(ChatEvent::Entry {
+            entry: ChatEntry::Error { message },
+        });
+    }
+
     /// A session is loading.
     fn loading(&self) -> bool {
         self.acp_state()
@@ -708,31 +865,52 @@ impl Inner {
                 session: Some(session.to_owned()),
             });
         }
-        self.options(&result["configOptions"]);
+        let options = &result["configOptions"];
+        if options.is_array() {
+            self.options(options);
+        } else if !self.state.options.is_empty() {
+            // A prior session's options are not evidence about the one just opened.
+            self.emit(ChatEvent::Options {
+                options: Vec::new(),
+            });
+        }
         self.save_thread(false);
     }
 
     /// Sets the first of `picks` (category, value) the session offers and does not have
     /// yet, the rest once the harness answers, as one may change the choices of the
-    /// next. A setting the session lacks, or a value it does not list, is passed over.
-    /// The chat stays `Starting`, prompts queued, until none is left.
+    /// next. Unlisted defaults are skipped, but a model explicitly required by a
+    /// transferred draft cannot fall back. Prompts queue while the chat is `Starting`.
     fn apply_picks(&mut self, mut picks: VecDeque<(&'static str, String)>) {
         while let Some((category, value)) = picks.pop_front() {
-            let Some(option) = self.state.option(category).filter(|option| {
-                option.current != value && option.choices.iter().any(|c| c.value == value)
-            }) else {
+            let option = self.state.option(category);
+            if option.is_some_and(|o| o.current == value) {
+                continue;
+            }
+            let Some(option) = option.filter(|o| o.choices.iter().any(|c| c.value == value)) else {
+                if category == "model" && self.required_model() == Some(value.as_str()) {
+                    self.reject_model(format!(
+                        "OMP doesn't offer the selected model {value} here. Choose a model before sending."
+                    ));
+                }
                 continue;
             };
             let option = option.id.clone();
             let Some(session) = self.state.session.clone() else {
                 break;
             };
+            if category == "model" {
+                // A draft moving to a worktree before the answer needs the requested
+                // model, not the old currentValue still shown in its options.
+                self.require_model(value.clone());
+            }
             self.request(
                 "session/set_config_option",
                 json!({ "sessionId": session, "configId": option, "value": value }),
                 Pending::Pick {
                     session,
                     option,
+                    category,
                     value,
                     rest: picks,
                 },

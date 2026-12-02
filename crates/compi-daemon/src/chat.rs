@@ -61,6 +61,8 @@ const STDERR_TAIL_BYTES: usize = 2048;
 const STOP_GRACE: Duration = Duration::from_millis(500);
 /// How long a window waits for the harness to list its sessions.
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the caller waits for OMP to confirm a live model selection.
+const MODEL_SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// A whole state sent to a window stays this small; tool output and diffs of the oldest
 /// calls are left out beyond it, so a long session still fits one control frame.
 const WATCH_STATE_BYTES: usize = 6 * 1024 * 1024;
@@ -143,6 +145,7 @@ impl ChatHub {
                     self.instance.get().cloned().flatten(),
                     approval,
                     picks.clone(),
+                    None,
                     surface,
                     thread,
                 );
@@ -1071,6 +1074,7 @@ impl Chat {
         instance: Option<String>,
         approval: ChatApproval,
         picks: ChatPicks,
+        required_model: Option<String>,
         surface: Option<SurfaceId>,
         thread: Option<ThreadRecord>,
     ) -> Arc<Self> {
@@ -1089,6 +1093,9 @@ impl Chat {
             driver: Driver::new(content.harness),
             ..Inner::default()
         };
+        if let Some(model) = required_model {
+            inner.require_model(model);
+        }
         if let Some(thread) = thread {
             inner.seed(thread);
         }
@@ -1328,6 +1335,15 @@ impl Chat {
         if inner.closed {
             return Err("The chat was closed before the message was sent.".into());
         }
+        // A pick immediately followed by Send waits as a queued turn, never a steer
+        // into a turn that started on another provider.
+        let delivery = if inner.switching_model() {
+            ChatDelivery::Queue
+        } else if let Some(message) = inner.model_refusal() {
+            return Err(message.to_owned());
+        } else {
+            delivery
+        };
         let steer = delivery == ChatDelivery::Steer;
         // An agent that takes prompts only as turns of their own queues a steer.
         let steer_now = inner
@@ -1407,8 +1423,34 @@ impl Chat {
         let Some(shown) = inner.state.options.iter().find(|shown| shown.id == option) else {
             return Err(format!("the harness has no setting {option}"));
         };
+        let omp_model =
+            matches!(inner.driver, Driver::Acp(_)) && shown.category.as_deref() == Some("model");
         if !shown.choices.iter().any(|choice| choice.value == value) {
-            return Err(format!("{value} is not a choice of {}", shown.name));
+            let message = format!("{value} is not a choice of {}", shown.name);
+            if omp_model && !inner.switching_model() {
+                inner.reject_model(format!("{message}. Choose a model before sending."));
+            }
+            return Err(message);
+        }
+        if omp_model {
+            let receiver = inner.switch_model(option, value)?;
+            drop(inner);
+            return match receiver.recv_timeout(MODEL_SWITCH_TIMEOUT) {
+                Ok(result) => result,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    Err("The OMP session ended before confirming the model.".into())
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Serialize retiring the waiter with an answer right at the deadline.
+                    let _inner = self.lock();
+                    let result = receiver.try_recv().unwrap_or_else(|_| {
+                        Err("OMP hasn't confirmed the model change. Wait for it or restart the chat."
+                            .into())
+                    });
+                    drop(receiver);
+                    result
+                }
+            };
         }
         (inner.driver.wire().set_option)(self, &mut inner, option, value)
     }
@@ -1783,32 +1825,8 @@ impl Chat {
         let _ = thread::Builder::new()
             .name("compi-chat-providers".into())
             .spawn(move || {
-                let harness = chat.content.harness;
-                let prepared = launch::programs(&chat.content);
-                let status = |args: &[&str]| {
-                    let args: Vec<_> = args.iter().map(|arg| Arg::word(*arg)).collect();
-                    let (mut command, _) =
-                        launch::command(&chat.content, &[], &args, &prepared).ok()?;
-                    let output = command.stdin(Stdio::null()).output().ok()?;
-                    // Codex writes its status to stderr. OMP writes JSON to stdout
-                    // and may also print unrelated extension warnings to stderr.
-                    let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
-                    if harness == ChatHarness::Codex {
-                        said.push('\n');
-                        said.push_str(&String::from_utf8_lossy(&output.stderr));
-                    }
-                    Some(said)
-                };
-                let Some(said) = status(login::status_args(harness)) else {
-                    return;
-                };
                 let model_providers = chat.lock().model_providers();
-                if let Some(mut providers) = login::providers(harness, &said, &model_providers) {
-                    if harness == ChatHarness::Omp {
-                        login::check_unreported_accounts(&mut providers, |id| {
-                            status(&["usage", "--json", "--provider", id])
-                        });
-                    }
+                if let Some(providers) = login::check_providers(&chat.content, &model_providers) {
                     chat.show_providers(providers);
                 }
             });
@@ -2340,7 +2358,7 @@ impl Inner {
         if self.queue_held || !matches!(self.state.status, ChatStatus::Ready) {
             return;
         }
-        if !self.has_session() {
+        if !self.has_session() || self.model_refusal().is_some() {
             return;
         }
         let Some((_, prompt)) = self.queue.pop_front() else {
@@ -4061,6 +4079,146 @@ mod tests {
         assert!(picks_sent(&inner).is_empty());
         assert_eq!(current(&inner, "model").as_deref(), Some("sonnet"));
         assert_eq!(inner.state.status, ChatStatus::Ready);
+    }
+
+    /// Two providers advertise the same model name; only their ACP values distinguish them.
+    fn provider_options(provider: &str) -> Value {
+        json!([{
+            "type": "select", "id": "active_model", "name": "Model", "category": "model",
+            "currentValue": format!("{provider}/gemini"),
+            "options": [
+                { "value": "google/gemini", "name": "Gemini" },
+                { "value": "openrouter/gemini", "name": "Gemini" }
+            ]
+        }])
+    }
+
+    fn provider_chat(id: &str) -> Arc<Chat> {
+        let chat = Arc::new(Chat {
+            content: thread_chat(id),
+            instance: None,
+            inner: Mutex::new(Inner::default()),
+        });
+        chat.answered(
+            &mut chat.lock(),
+            Pending::NewSession,
+            Ok(json!({ "sessionId": "s1", "configOptions": provider_options("google") })),
+        );
+        chat
+    }
+
+    fn finish_model_switch(chat: &Chat, result: Result<Value, String>) {
+        let mut inner = chat.lock();
+        let id = *inner
+            .acp_state()
+            .pending
+            .iter()
+            .find(|(_, request)| matches!(request, Pending::SwitchModel { .. }))
+            .unwrap()
+            .0;
+        let request = inner.acp().pending.remove(&id).unwrap();
+        chat.answered(&mut inner, request, result);
+    }
+
+    #[test]
+    fn immediate_send_waits_for_the_provider_qualified_model_on_the_same_session() {
+        let chat = provider_chat("provider-switch");
+        chat.send(text_prompt("first"), ChatDelivery::Prompt)
+            .unwrap();
+        let reply = chat
+            .lock()
+            .switch_model("active_model".into(), "openrouter/gemini".into())
+            .unwrap();
+        chat.send(text_prompt("second"), ChatDelivery::Steer)
+            .unwrap();
+        {
+            let mut inner = chat.lock();
+            inner.prompt_ended(Ok(json!({})));
+            assert!(!inner.state.working());
+            assert_eq!(inner.state.queued[0].text, "second");
+        }
+
+        finish_model_switch(
+            &chat,
+            Ok(json!({ "configOptions": provider_options("openrouter") })),
+        );
+        assert_eq!(reply.try_recv().unwrap(), Ok(()));
+        let inner = chat.lock();
+        assert!(inner.state.working());
+        assert!(inner.state.queued.is_empty());
+        assert_eq!(inner.state.session.as_deref(), Some("s1"));
+        assert_eq!(
+            inner.state.option("model").unwrap().current,
+            "openrouter/gemini"
+        );
+        let users: Vec<_> = inner
+            .state
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["first", "second"]);
+    }
+
+    #[test]
+    fn rejected_or_unconfirmed_model_holds_the_queue_and_refuses_new_prompts() {
+        for (result, reason) in [
+            (Err("provider signed out".into()), "provider signed out"),
+            (
+                Ok(json!({ "configOptions": provider_options("google") })),
+                "didn't confirm",
+            ),
+            (Ok(json!({})), "didn't confirm"),
+        ] {
+            let chat = provider_chat("provider-rejected");
+            let reply = chat
+                .lock()
+                .switch_model("active_model".into(), "openrouter/gemini".into())
+                .unwrap();
+            chat.send(text_prompt("wait for the switch"), ChatDelivery::Prompt)
+                .unwrap();
+            finish_model_switch(&chat, result);
+            let error = reply.try_recv().unwrap().unwrap_err();
+            assert!(error.contains(reason) && error.contains("openrouter/gemini"));
+            assert_eq!(
+                chat.send(text_prompt("new"), ChatDelivery::Queue),
+                Err(error.clone())
+            );
+            let inner = chat.lock();
+            assert_eq!(inner.state.queued[0].text, "wait for the switch");
+            assert!(
+                matches!(inner.state.entries.as_slice(), [ChatEntry::Error { message }] if *message == error)
+            );
+            assert!(
+                !inner
+                    .acp_state()
+                    .pending
+                    .values()
+                    .any(|p| matches!(p, Pending::Prompt | Pending::Steer(_)))
+            );
+        }
+    }
+
+    #[test]
+    fn moved_draft_does_not_send_on_a_worktrees_fallback_model() {
+        let chat = provider_chat("moved-draft");
+        let mut inner = chat.lock();
+        inner.require_model("custom/gemini".into());
+        inner.enqueue(text_prompt("first message in the worktree"), false);
+        chat.answered(
+            &mut inner,
+            Pending::NewSession,
+            Ok(json!({ "sessionId": "worktree", "configOptions": provider_options("google") })),
+        );
+        assert_eq!(inner.state.queued[0].text, "first message in the worktree");
+        assert!(matches!(
+            inner.state.entries.as_slice(),
+            [ChatEntry::Error { message }] if message.contains("custom/gemini")
+        ));
+        assert!(!inner.state.working());
     }
 
     #[test]
