@@ -16,6 +16,7 @@
 //! decides. Monitor's page is Overview's cards, drawn on the page itself.
 use super::catalog::{CatalogTarget, GridStep};
 use super::chat::SECONDARY_KEY;
+use super::notifications::{COMPI_PREVIEWS, SoundPreview};
 use super::project_settings::{PROJECTS_ROW, ProjectControl, ProjectFields};
 use super::*;
 use crate::config::{ChatEnter, ChatOpen, ChatWorktreeMode, DevServer, NewTab, TabBarVisibility};
@@ -187,7 +188,7 @@ pub(super) enum SettingsAction {
     NotificationAttention,
     OtherShellCommands,
     NotificationFinished,
-    PlayNotificationSound,
+    PlayNotificationSound(SoundPreview),
     OpenNotificationSystemSettings,
     TestNotification,
     /// A control of a project's row, or of its detail, on the Projects page.
@@ -1291,15 +1292,33 @@ static ROWS: &[Row] = &[
             SettingsSection::Notifications,
             "Notification sound",
             "The sound a notification plays, when the system's sound and quiet settings allow it.",
-            "notify audio chime bell play preview",
+            "notify audio chime bell play preview compi system",
             |app| {
                 let mut stops = vec![SettingsAction::Select(Popup::NotificationSound)];
-                if app.config.notifications.sound != crate::config::NotificationSound::Off {
-                    stops.push(SettingsAction::PlayNotificationSound);
+                if SoundPreview::offers_selected(app.config.notifications.sound) {
+                    stops.push(SettingsAction::PlayNotificationSound(
+                        SoundPreview::Selected,
+                    ));
                 }
                 stops
             },
             |app, row, cx| app.render_notification_sound_row(row, cx),
+        ),
+    ),
+    grouped(
+        "Sound",
+        row(
+            "compi-sound-previews",
+            SettingsSection::Notifications,
+            "Preview Compi sounds",
+            "Listen without changing your notification settings.",
+            "notify audio chime bell play needs you attention finished",
+            |_| {
+                COMPI_PREVIEWS
+                    .map(|(_, preview)| SettingsAction::PlayNotificationSound(preview))
+                    .into()
+            },
+            |app, row, cx| app.render_compi_sound_previews(row, cx),
         ),
     ),
     status_row(
@@ -3255,7 +3274,9 @@ impl CompiApp {
                 settings.finished = !settings.finished;
                 self.set_notification_settings(settings, cx);
             }
-            SettingsAction::PlayNotificationSound => self.play_notification_sound(cx),
+            SettingsAction::PlayNotificationSound(preview) => {
+                self.play_notification_sound(preview, cx)
+            }
             SettingsAction::OpenNotificationSystemSettings => {
                 if let Some(url) = crate::gui::os_notifications::SETTINGS_URL {
                     cx.open_url(url);

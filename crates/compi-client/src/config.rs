@@ -730,16 +730,15 @@ impl NotificationDelivery {
     }
 }
 
-/// The sound a notification plays: one of the system's own sounds. Windows offers its
-/// sound scheme's notification events, macOS its alert sounds (`/System/Library/Sounds`);
-/// a sound of the other system plays the default sound. A custom sound file would be
-/// another variant here.
+/// The sound a notification plays: Compi's own cues or a system sound. Windows offers
+/// sound scheme events, macOS its alert sounds; a foreign system sound plays the default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationSound {
     #[default]
     Off,
     Default,
+    Compi,
     // Windows.
     Message,
     Mail,
@@ -763,6 +762,7 @@ pub enum NotificationSound {
 }
 
 impl NotificationSound {
+    const SHARED: [Self; 3] = [Self::Off, Self::Default, Self::Compi];
     const WINDOWS: [Self; 4] = [Self::Message, Self::Mail, Self::Reminder, Self::TextMessage];
     const MACOS: [Self; 14] = [
         Self::Basso,
@@ -783,28 +783,25 @@ impl NotificationSound {
 
     /// Every sound a configuration may name, on any system.
     pub fn all() -> impl Iterator<Item = Self> {
-        [Self::Off, Self::Default]
+        Self::SHARED
             .into_iter()
             .chain(Self::WINDOWS)
             .chain(Self::MACOS)
     }
 
-    /// What Settings offers on this system: Off, Default and the system's own sounds.
-    pub fn choices() -> Vec<Self> {
+    /// The cross-platform choices followed by this system's own sounds.
+    pub fn choices() -> impl Iterator<Item = Self> {
         let own: &[Self] = if cfg!(target_os = "macos") {
             &Self::MACOS
         } else {
             &Self::WINDOWS
         };
-        [Self::Off, Self::Default]
-            .into_iter()
-            .chain(own.iter().copied())
-            .collect()
+        Self::SHARED.into_iter().chain(own.iter().copied())
     }
 
     /// The sound this system plays for `self`: another system's sound plays the default.
     pub fn on_this_system(self) -> Self {
-        if Self::choices().contains(&self) {
+        if Self::choices().any(|sound| sound == self) {
             self
         } else {
             Self::Default
@@ -815,6 +812,7 @@ impl NotificationSound {
         match self {
             Self::Off => "off",
             Self::Default => "default",
+            Self::Compi => "compi",
             Self::Message => "message",
             Self::Mail => "mail",
             Self::Reminder => "reminder",
@@ -840,6 +838,7 @@ impl NotificationSound {
         match self {
             Self::Off => "Off",
             Self::Default => "Default",
+            Self::Compi => "Compi",
             Self::Message => "Message",
             Self::Mail => "Mail",
             Self::Reminder => "Reminder",
@@ -2950,7 +2949,7 @@ fn apply_source(source: &str, loaded: &mut LoadedConfig) {
                 None => invalid(
                     loaded,
                     "notifications.sound",
-                    "\"off\", \"default\" or a Windows or macOS sound name",
+                    "\"off\", \"default\", \"compi\" or a Windows or macOS sound name",
                     "configuration",
                 ),
             }
@@ -4141,11 +4140,19 @@ mod tests {
             sound: NotificationSound::Reminder,
             focused_pane_after: 0,
         };
-        loaded.save_notification_settings(changed).unwrap();
-        assert_eq!(
-            load(Some(&path), FontOverrides::default()).notifications,
-            changed
-        );
+        for changed in [
+            changed,
+            NotificationSettings {
+                sound: NotificationSound::Compi,
+                ..changed
+            },
+        ] {
+            loaded.save_notification_settings(changed).unwrap();
+            assert_eq!(
+                load(Some(&path), FontOverrides::default()).notifications,
+                changed
+            );
+        }
         assert!(fs::read_to_string(&path).unwrap().contains("# retain me"));
 
         let invalid = parse(
@@ -4184,6 +4191,7 @@ mod tests {
         // A configuration shared between systems keeps either system's sound.
         assert_eq!(read("mail"), NotificationSound::Mail);
         assert_eq!(read("glass"), NotificationSound::Glass);
+        assert_eq!(read("compi").on_this_system(), NotificationSound::Compi);
         let (own, other) = if cfg!(target_os = "macos") {
             (NotificationSound::Glass, NotificationSound::Mail)
         } else {
@@ -4195,7 +4203,7 @@ mod tests {
             NotificationSound::Off.on_this_system(),
             NotificationSound::Off
         );
-        assert!(!NotificationSound::choices().contains(&other));
+        assert!(!NotificationSound::choices().any(|sound| sound == other));
     }
 
     #[test]

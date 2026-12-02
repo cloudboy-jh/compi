@@ -13,10 +13,9 @@
 //! when Compi runs from its app bundle. Compi owns the center's delegate, so GPUI's
 //! system notification calls must stay unused.
 //!
-//! The notification sound travels inside the system notification, so Focus Assist,
-//! Do Not Disturb and Focus silence or hold it together with the banner. A toast shown
-//! only in Compi plays it through [`play_sound`], with the same quiet checks where the
-//! system allows them.
+//! Native sounds travel in the system notification. Unpackaged Windows apps cannot
+//! attach a custom audio file to a toast: for Compi's own cues we submit a silent
+//! toast and play the WAV only when Windows reports that notifications are unrestricted.
 //!
 //! On both platforms a successful [`show`] means the OS took the notification,
 //! not that it was presented: the user or a quiet mode may still hide it.
@@ -32,6 +31,8 @@ pub(in crate::gui) struct OsNotice {
     pub body: String,
     /// What it plays; `Off` is silent.
     pub sound: NotificationSound,
+    /// Selects the Finished cue rather than Needs you when `sound` is Compi.
+    pub finished: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,17 +124,19 @@ pub(in crate::gui) fn status() -> OsStatus {
     }
 }
 
-/// Plays `sound` for a notification shown only in Compi (a system notification carries
-/// its own), unless the system wants quiet now: `Err` says why it did not play.
-pub(in crate::gui) fn play_sound(sound: NotificationSound) -> Result<SoundPlayed, String> {
+/// Plays `sound` for an in-app-only toast or preview. `Err` says why it did not play.
+pub(in crate::gui) fn play_sound(
+    sound: NotificationSound,
+    finished: bool,
+) -> Result<SoundPlayed, String> {
     let sound = sound.on_this_system();
     #[cfg(windows)]
     {
-        toast::play_sound(sound).map(|()| SoundPlayed::Played)
+        toast::play_sound(sound, finished).map(|()| SoundPlayed::Played)
     }
     #[cfg(target_os = "macos")]
     {
-        mac::play_sound(sound)
+        mac::play_sound(sound, finished)
     }
 }
 
@@ -223,7 +226,7 @@ mod mac {
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(&notice.title));
         content.setBody(&NSString::from_str(&notice.body));
-        content.setSound(notification_sound(notice.sound).as_deref());
+        content.setSound(notification_sound(notice.sound, notice.finished).as_deref());
         match post(&notice.tag, &content) {
             Ok(()) => OsSubmit::Submitted,
             Err(why) => OsSubmit::Unavailable(why),
@@ -233,9 +236,13 @@ mod mac {
     /// While Compi is the active app the sound travels in a notification presented as
     /// sound alone, so Focus and Compi's notification sound switch in System Settings
     /// still silence it. A notification can't be sound alone while Compi is in the
-    /// background, so then Compi plays the alert sound itself.
-    pub(super) fn play_sound(sound: NotificationSound) -> Result<SoundPlayed, String> {
-        let Some(notification_sound) = notification_sound(sound) else {
+    /// background. Retain direct playback for legacy alerts, but never play a Compi
+    /// cue outside Notification Center, where it would bypass Focus.
+    pub(super) fn play_sound(
+        sound: NotificationSound,
+        finished: bool,
+    ) -> Result<SoundPlayed, String> {
+        let Some(notification_sound) = notification_sound(sound, finished) else {
             return Ok(SoundPlayed::Played);
         };
         if app_active() && in_app_bundle() {
@@ -254,6 +261,14 @@ mod mac {
             });
             return Ok(SoundPlayed::Handed);
         }
+        if sound == NotificationSound::Compi {
+            let why = if in_app_bundle() {
+                "Compi stays quiet for in-app alerts while it is in the background"
+            } else {
+                NOT_BUNDLED
+            };
+            return Err(why.to_owned());
+        }
         let id = alert_sound(sound)?;
         // SAFETY: `id` is a sound AudioServices created or a constant it defines.
         unsafe { AudioServicesPlayAlertSound(id) };
@@ -261,10 +276,21 @@ mod mac {
     }
 
     /// The system's default notification sound, or an alert sound by its file name.
-    fn notification_sound(sound: NotificationSound) -> Option<Retained<UNNotificationSound>> {
+    fn notification_sound(
+        sound: NotificationSound,
+        finished: bool,
+    ) -> Option<Retained<UNNotificationSound>> {
         match sound {
             NotificationSound::Off => None,
             NotificationSound::Default => Some(UNNotificationSound::defaultSound()),
+            NotificationSound::Compi => {
+                let name = if finished {
+                    "finished.wav"
+                } else {
+                    "needs-you.wav"
+                };
+                Some(UNNotificationSound::soundNamed(&NSString::from_str(name)))
+            }
             named => Some(UNNotificationSound::soundNamed(&NSString::from_str(
                 named.label(),
             ))),
@@ -427,12 +453,13 @@ mod toast {
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
     use windows::UI::Notifications::{
-        NotificationSetting, ToastNotification, ToastNotificationManager, ToastNotifier,
+        NotificationSetting, ToastNotification, ToastNotificationManager, ToastNotificationMode,
+        ToastNotifier,
     };
-    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD,
-        RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW,
+        RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW,
     };
     use windows::core::{HSTRING, IInspectable, PCWSTR, h};
 
@@ -523,6 +550,11 @@ mod toast {
         }
         match post(&notifier, &notice, clicks, serial) {
             Ok(toast) => {
+                if notice.sound == NotificationSound::Compi {
+                    // Submitted does not mean visible. Don't retry or play another
+                    // sound if Windows is quiet, including in Both delivery.
+                    let _ = play_compi(notice.finished, true);
+                }
                 STATE.with_borrow_mut(|state| {
                     if let Some(state) = state {
                         // Replaces, and so drops, the toast this one superseded.
@@ -594,14 +626,16 @@ mod toast {
         {
             return OsStatus::Off("Notifications are turned off in Windows settings".into());
         }
-        let app =
-            format!(r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\{aumid}");
-        if user_dword(&app, "Enabled") == Some(0) {
+        if user_dword(&sender_settings(aumid), "Enabled") == Some(0) {
             return OsStatus::Off(
                 "Notifications from Compi are turned off in Windows settings".into(),
             );
         }
         OsStatus::On
+    }
+
+    fn sender_settings(aumid: &str) -> String {
+        format!(r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\{aumid}")
     }
 
     /// A DWORD under `HKEY_CURRENT_USER`, when it is set.
@@ -630,7 +664,7 @@ mod toast {
     /// (`on_this_system`).
     fn sound_event(sound: NotificationSound) -> Option<&'static str> {
         match sound {
-            NotificationSound::Off => None,
+            NotificationSound::Off | NotificationSound::Compi => None,
             NotificationSound::Message => Some("Notification.IM"),
             NotificationSound::Mail => Some("Notification.Mail"),
             NotificationSound::Reminder => Some("Notification.Reminder"),
@@ -641,14 +675,17 @@ mod toast {
 
     /// Plays `sound`'s event of the sound scheme at the system sounds volume, unless
     /// Windows says Compi should keep quiet now.
-    pub(super) fn play_sound(sound: NotificationSound) -> Result<(), String> {
+    pub(super) fn play_sound(sound: NotificationSound, finished: bool) -> Result<(), String> {
         use windows::Win32::Media::Audio::{
             PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT, SND_SYSTEM,
         };
+        if sound == NotificationSound::Compi {
+            return play_compi(finished, false);
+        }
         let Some(event) = sound_event(sound) else {
             return Ok(());
         };
-        if let Some(reason) = quiet() {
+        if let Some(reason) = quiet(false) {
             return Err(reason);
         }
         let event = HSTRING::from(event);
@@ -668,16 +705,93 @@ mod toast {
         }
     }
 
+    /// Unpackaged desktop toasts can reference system sound events, not WAV files.
+    /// Play the embedded WAV at system sounds volume, failing quiet on Windows
+    /// versions that cannot positively report Focus Assist / Do Not Disturb.
+    fn play_compi(finished: bool, system_banner: bool) -> Result<(), String> {
+        use windows::Win32::Media::Audio::{
+            PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_SYSTEM,
+        };
+        if let Some(reason) = quiet(true) {
+            return Err(reason);
+        }
+        let key = STATE
+            .with_borrow(|state| state.as_ref().map(|state| sender_settings(&state.aumid)))
+            .ok_or("System notifications are not set up yet")?;
+        if system_banner && user_dword(&key, "ShowBanner") == Some(0) {
+            return Err("Compi notification banners are off in Windows settings".into());
+        }
+        if !sender_sound_enabled(&key) {
+            return Err("Windows is not allowing notification sounds from Compi".into());
+        }
+        require_audible_mode(
+            ToastNotificationManager::GetDefault()
+                .and_then(|manager| manager.NotificationMode())
+                .ok(),
+        )?;
+        let wav: &'static [u8] = if finished {
+            include_bytes!("../../../../assets/sounds/finished.wav")
+        } else {
+            include_bytes!("../../../../assets/sounds/needs-you.wav")
+        };
+        // SAFETY: SND_MEMORY takes a complete WAV, not a UTF-16 string. Both
+        // buffers are static and remain valid until asynchronous playback finishes.
+        let played = unsafe {
+            PlaySoundW(
+                PCWSTR(wav.as_ptr().cast()),
+                None,
+                SND_MEMORY | SND_ASYNC | SND_SYSTEM | SND_NODEFAULT,
+            )
+        };
+        if played.as_bool() {
+            Ok(())
+        } else {
+            Err("Windows could not play the Compi sound".into())
+        }
+    }
+
+    fn require_audible_mode(mode: Option<ToastNotificationMode>) -> Result<(), &'static str> {
+        match mode {
+            Some(ToastNotificationMode::Unrestricted) => Ok(()),
+            Some(_) => Err("Windows is in Do Not Disturb or Focus Assist"),
+            None => Err("Windows could not report its Do Not Disturb setting"),
+        }
+    }
+
+    /// The per-sender sound switch is off when `SoundFile` is an empty string.
+    fn sender_sound_enabled(key: &str) -> bool {
+        let mut size = 0;
+        // SAFETY: query just the byte size of the UTF-16 value; no buffer needed.
+        let result = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                &HSTRING::from(key),
+                h!("SoundFile"),
+                RRF_RT_REG_SZ,
+                None,
+                None,
+                Some(&raw mut size),
+            )
+        };
+        match result {
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => true,
+            ERROR_SUCCESS => size > 2, // Includes the terminating NUL.
+            _ => false,
+        }
+    }
+
     /// Why Windows wants no notification sound from Compi now, if it doesn't: Compi's
     /// notifications or all notification sounds turned off, Do Not Disturb or quiet
     /// hours, a presentation, a full-screen app, or a locked screen.
-    fn quiet() -> Option<String> {
+    fn quiet(require_known: bool) -> Option<String> {
         use windows::Win32::UI::Shell::{
             QUNS_ACCEPTS_NOTIFICATIONS, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME,
             SHQueryUserNotificationState,
         };
-        if let OsStatus::Off(reason) = status() {
-            return Some(reason);
+        match status() {
+            OsStatus::Off(reason) => return Some(reason),
+            OsStatus::Unknown(reason) if require_known => return Some(reason),
+            _ => {}
         }
         if user_dword(
             r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings",
@@ -688,7 +802,9 @@ mod toast {
         }
         // SAFETY: no arguments beyond the out value the binding provides.
         match unsafe { SHQueryUserNotificationState() } {
-            Ok(QUNS_ACCEPTS_NOTIFICATIONS) | Err(_) => None,
+            Ok(QUNS_ACCEPTS_NOTIFICATIONS) => None,
+            Err(_) if require_known => Some("Windows could not report its quiet state".into()),
+            Err(_) => None,
             Ok(QUNS_QUIET_TIME) => Some("Windows is in Do Not Disturb or quiet hours".into()),
             Ok(QUNS_PRESENTATION_MODE) => Some("Windows is in presentation mode".into()),
             Ok(QUNS_NOT_PRESENT) => Some("The screen is locked".into()),
@@ -830,6 +946,36 @@ mod toast {
             assert_eq!(toast_tag("pane-7"), "pane-7");
             assert_eq!(toast_tag(&"x".repeat(100)).len(), TAG_LIMIT);
             assert_eq!(toast_tag(&"é".repeat(100)).chars().count(), TAG_LIMIT);
+        }
+
+        #[test]
+        fn compi_toasts_do_not_also_request_a_system_sound() -> windows::core::Result<()> {
+            let document = toast_document(&OsNotice {
+                tag: "pane".into(),
+                title: "Needs you".into(),
+                body: String::new(),
+                sound: NotificationSound::Compi,
+                finished: false,
+            })?;
+            assert_eq!(
+                document
+                    .SelectNodes(h!("/toast/audio[@silent='true' and not(@src)]"))?
+                    .Length()?,
+                1
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn compi_cues_stay_silent_in_quiet_or_unknown_modes() {
+            assert!(require_audible_mode(Some(ToastNotificationMode::Unrestricted)).is_ok());
+            for mode in [
+                Some(ToastNotificationMode::PriorityOnly),
+                Some(ToastNotificationMode::AlarmsOnly),
+                None,
+            ] {
+                assert!(require_audible_mode(mode).is_err());
+            }
         }
 
         #[test]

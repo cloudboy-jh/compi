@@ -124,6 +124,9 @@ for executable in compi compi-daemon compi-update-worker; do
     ditto "$source" "$macos/$executable"
 done
 ditto "$project_root/LICENSE" "$resources/LICENSE"
+for cue in needs-you.wav finished.wav; do
+    ditto "$project_root/assets/sounds/$cue" "$resources/$cue"
+done
 
 iconset="$staging/Compi.iconset"
 mkdir "$iconset"

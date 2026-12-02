@@ -547,7 +547,16 @@ impl Effects for Dev {
             let built = self.client_build.as_ref().ok_or("no client build")?;
             install(built, &next)?;
             #[cfg(target_os = "macos")]
-            sign(&next)?;
+            {
+                let resources = self.layout.bin.join("../Resources");
+                std::fs::create_dir_all(&resources)
+                    .map_err(|error| format!("{}: {error}", resources.display()))?;
+                let sounds = self.layout.workspace.join("assets/sounds");
+                for cue in ["needs-you.wav", "finished.wav"] {
+                    install(&sounds.join(cue), &resources.join(cue))?;
+                }
+                sign(&next)?;
+            }
         }
         let swap = Instant::now();
         self.stop_preview();
