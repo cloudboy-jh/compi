@@ -1437,6 +1437,7 @@ fn apply_mutation(
                 && before.id == after.id
                 && before.worktree.is_some()
                 && (before.worktree != after.worktree || before.folder != after.folder)
+                && !worktree_branch_named(before, after)
             {
                 return Err(invalid("The chat's worktree has changed.".into()));
             }
@@ -2753,6 +2754,21 @@ fn content_kind(content: &PaneContent) -> &'static str {
         PaneContent::Browser(_) => "browser",
         PaneContent::Chat(_) => "chat",
     }
+}
+
+/// Whether `after` only carries the one rename of `before`'s thread worktree branch, from
+/// `compi/<id>` to its title's name, which the chat's window mirrors into the pane.
+fn worktree_branch_named(
+    before: &compi_protocol::chat::ChatContent,
+    after: &compi_protocol::chat::ChatContent,
+) -> bool {
+    let (Some(old), Some(new)) = (&before.worktree, &after.worktree) else {
+        return false;
+    };
+    before.folder == after.folder
+        && old.repo == new.repo
+        && compi_protocol::chat::unnamed_worktree_branch(&before.folder, &old.branch)
+        && !compi_protocol::chat::unnamed_worktree_branch(&after.folder, &new.branch)
 }
 
 fn validate_launch_context(context: &compi_protocol::LaunchContext) -> Result<(), String> {
@@ -7609,5 +7625,59 @@ mod tests {
         );
         assert!(opened.affected_surfaces.is_empty());
         assert!(matches!(effects.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn a_thread_worktree_takes_its_branch_rename_once_and_nothing_else() {
+        let (actor, _effects, _surface, _terminal) = running_terminal();
+        let session_id = actor.snapshot().unwrap().sessions[0].id.clone();
+        let mut chat = thread("chat-1");
+        let repo = chat.folder.clone();
+        chat.folder = format!("{repo}/827e1e");
+        chat.worktree = Some(compi_protocol::chat::ChatWorktree {
+            repo: repo.clone(),
+            branch: "compi/827e1e".into(),
+        });
+        let pane_id = mutate_current(
+            &actor,
+            "open-thread",
+            WorkspaceMutation::OpenThread {
+                session_id,
+                chat: chat.clone(),
+            },
+        )
+        .unwrap()
+        .affected_panes[0]
+            .clone();
+        let update = |chat: &compi_protocol::chat::ChatContent| WorkspaceMutation::UpdateContent {
+            pane_id: pane_id.clone(),
+            content: PaneContent::Chat(chat.clone()),
+        };
+        let with_branch = |branch: &str| {
+            let mut chat = chat.clone();
+            chat.worktree.as_mut().unwrap().branch = branch.into();
+            chat
+        };
+        let rejected = |id: &str, chat: &compi_protocol::chat::ChatContent| {
+            let error = mutate_current(&actor, id, update(chat)).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidRequest, "{id}: {error}");
+        };
+
+        // Another folder, repository, or a second rename is refused.
+        let mut moved = chat.clone();
+        moved.folder = format!("{repo}/abc123");
+        rejected("other-folder", &moved);
+        let mut other_repo = with_branch("compi/fix-sizes");
+        other_repo.worktree.as_mut().unwrap().repo = format!("{repo}-other");
+        rejected("other-repo", &other_repo);
+
+        // The daemon's one rename from `compi/<id>` is taken.
+        let named = with_branch("compi/fix-sizes");
+        let receipt = mutate_current(&actor, "rename", update(&named)).unwrap();
+        assert_eq!(receipt.operation_state, "committed");
+        // Once named, the branch never changes again.
+        let mut renamed_again = named.clone();
+        renamed_again.worktree.as_mut().unwrap().branch = "compi/other".into();
+        rejected("rename-again", &renamed_again);
     }
 }
