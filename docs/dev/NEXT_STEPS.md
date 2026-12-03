@@ -8,6 +8,8 @@ Latest public release: [0.9.8](https://github.com/cloudboy-jh/compi/releases/tag
 
 - **Pi agent-smoke in WSL** (`--agent pi --env wsl`). Pi in WSL needs a sign-in first (`pi`, then `/login`); until then the chat shows Pi's "No API key found" and the smoke fails. npm's newest Pi is 1.7.0; the driver was recorded against 0.84.1.
 - **Review, step 1 on screen** (built 2026-12-02, protocol 47; see [Completed work](COMPLETED.md)): click Mark reviewed, a commit row, the uncommitted row and an agent mark; see chat credit on a real thread's commit, a WSL-only repository, and the "Pushed to" divider on a branch with an upstream. Then step 2 per [Review view](REVIEW_PANE.md): terminal credit and **you**, task cards, the project line's one diff.
+- **Audit fixes on screen** (built 2026-12-03, no protocol change; see [Completed work](COMPLETED.md)): paste text holding `ESC[201~` into a shell; switch a draft's agent after picking a stricter approval; keep typing while the close prompt's Save runs; leave a window idle and confirm the daemon stays stopped and no `ssh` is respawned on an SSH target; resume a Claude Code session and see its history; two OMP permission asks in one turn; an OpenCode chat across a dropped event stream; macOS quit leaving no `update-gui-hosts-v1` entry.
+- **Audit, remaining mediums:** Retry drops attached images; daemon shutdown doesn't flush threads or stop `opencode serve` on Unix; Codex `turn/steer` disabled; `uploaded-images` has no cleanup (4,096 files / 512 MiB cap); git status polls every 2 s in inactive windows; launching Compi fails during a background update download or startup prune; `compi-setup` tests don't run in CI; `journal_cannot_redirect_recovery_into_unowned_stage` errors before its check; `git/worktree.rs` `TempRepo::new` still skips silently when setup fails; installed-update CI is `continue-on-error`.
 
 ## Release follow-through
 
@@ -47,7 +49,6 @@ Latest public release: [0.9.8](https://github.com/cloudboy-jh/compi/releases/tag
 - A PowerShell tab in a `\\wsl.localhost` folder does not report it, so splits start in the last Windows folder.
 - `cargo dev` restart often said "did not exit after acknowledged shutdown" and kept the old daemon. The runner now ends its own daemon when that happens; why the daemon outlives its acknowledged shutdown is still unknown.
 - Probe daemon launches from a supervised Compi shell inherit `COMPI_SUPERVISOR_PID` (`cargo dev` now drops it).
-- `%LOCALAPPDATA%\Compi\update-gui-hosts-v1` keeps a `.lock` per GUI process ever run (hundreds since October).
 
 ## CI and release
 
