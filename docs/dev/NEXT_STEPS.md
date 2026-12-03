@@ -18,7 +18,7 @@ Latest public release: [0.9.7](https://github.com/cloudboy-jh/compi/releases/tag
 - 0.9.5, not seen yet: the `/login` and `/logout` provider lists in a live chat; the return arrow on Windows; returning from Changes and Browser picks (Files, Terminal and Monitor were checked through a hook on macOS).
 - 0.9.6, not seen yet: two agents working at once in worktree threads of one repository; Remove worktree with the chat open on Windows; worktrees of a WSL-native repository; a spinner during a live chat turn.
 - 0.9.7, not seen yet: a worktree thread of a `/mnt/c` repository with `git status` from WSL, its branch renamed from `compi/<id>` after the title, and Remove deleting the renamed branch; pinning a running window and an existing pin repointed by the update; an agent using Cua Driver in a Windows app while you type; the provider list and sign-in card in narrow and wide panes.
-- Settings redesign and appearance mode (unreleased), not seen yet: **Import…** from the theme list's ⋯ menu end to end; **System** following a Windows light/dark switch while Compi runs; Interface size above 14 on the new Settings rows and previews; any of it on macOS.
+- 0.9.8, not seen yet: **Import…** from the theme list's ⋯ menu end to end; **System** following a Windows light/dark switch while Compi runs; Interface size above 14 on the new Settings rows and previews; any of the Settings redesign on macOS.
 
 ## 0.7.4: not seen yet
 

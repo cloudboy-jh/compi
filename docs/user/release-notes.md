@@ -1,37 +1,45 @@
-# 0.9.7
+# 0.9.8
 
-- Pi can be a chat agent, on Windows and in WSL
-- PowerShell tabs run your own PowerShell 7 with your profile
-- Agents in WSL can use Git in worktree threads, and worktree branches take their thread's name
-- `compi chat` can send a message to an open thread or start one with a first message
+- New Review view: each project's commits since you last looked, and which agent made each
+- Settings redesigned, with Light, Dark and System modes and 17 more themes
+- Pick several tabs at once, group projects in the sidebar, and arrange panes from the palette
+- Choose OMP providers inside a chat, and separate sounds for "needs you" and "finished"
 - Updating restarts the local daemon and ends running shells and chats
 
-## Pi
+## Review
 
-- Pick Pi in **Settings → General → Default agent**, with **New chat with Pi**, or with `compi chat --agent pi`. Its replies, reasoning, commands and edits show as other agents' do, with its models, thinking level, Stop, steering and **Resume…**.
-- Pi never asks before it runs a tool, so its chats have no permissions control. A model or thinking level picked in a chat becomes Pi's default, as Pi's own `/model` does.
-- Compi runs the Pi installed where the chat is. Sign in with `pi` and `/login` on that side first.
+- **Review** lists a project's commits since you last clicked **Mark reviewed** (the last 7 days the first time), with uncommitted work at the top, a language icon and +/− for each commit, and a line showing what is already pushed.
+- A commit made by an agent in a Compi chat shows that agent's mark; otherwise a `Co-authored-by` line naming one agent does.
+- Open it from the palette, `Ctrl+Shift+Alt+R` (`Cmd+Alt+R` on macOS), a project's menu, a new thread's **Open here**, or `compi review`. `compi review list` prints it for scripts.
 
-## Windows
+## Settings and themes
 
-- PowerShell tabs start your PowerShell 7 (`pwsh.exe`) when it is installed, with your own profile, modules and prompt; otherwise Windows PowerShell. Prompt settings edit that PowerShell's profile.
-- A new tab in Home starts in your Windows user folder in either shell: WSL tabs open in `/mnt/c/Users/<you>` instead of your Linux home, unless a Starting folder is set.
-- A taskbar pin of Compi now survives updates, and Compi's windows group with the pin and the Start menu entry. A pin made before this is fixed the first time 0.9.7 starts; you don't need to pin again.
+- Every Settings page has the same layout: one column of rows with their controls on the right, previews for General, Chat and Notifications, and rarely used rows under **Advanced**. Fonts and text sizes are together under Appearance.
+- Choose **System**, **Light** or **Dark** in Settings, Quick Appearance or the palette; `Ctrl+Alt+T` (`Cmd+Alt+T` on macOS) flips between them. Themes with both sides remember the variant you picked for each.
+- 17 new themes (58 in all), including Compi Neutral Light, Rosé Pine, Night Owl, One Dark Pro, Monokai and Modus.
+- **Sidebar size** and **Interface size** under Appearance scale the sidebar, Settings, menus, dialogs, the palette and cards. Settings fits narrow panes, and you can drag the Files tree's edge to resize it.
+- **Restart Compi**, in the palette and **Settings → Advanced**, reopens the app without ending your terminals. **Settings → Monitor** opens the Monitor pane.
 
-## Worktrees
+## Tabs and projects
 
-- Worktree threads of a Windows folder now work with Git from WSL, so agents running in WSL can commit and diff there.
-- A worktree's folder is a short ID that never changes. Its branch starts as `compi/<id>` and takes its name from the thread's title, or its first message, such as `compi/fix-sidebar-crash`. Worktrees made by 0.9.6 keep their names.
+- Shift-click or Ctrl-click (`Cmd` on macOS) tabs or sidebar cards to pick several, then right-click to combine them into one tab, add them to a tab group, or move them to a workspace or new window.
+- Projects can share a group in the sidebar, shown as a heading you can fold. Drag a heading onto another, or use the project menu's **Group**. Turn groups off under **Settings → Appearance → Project groups**.
+- The Arrange dialog is gone: the palette applies Columns, Rows, Grid, Main + stack and Equalize to the current tab in one step.
 
-## Chat
+## Chat and notifications
 
-- `compi chat send ID TEXT` sends a message to an open thread or draft, and `compi chat --folder PATH --prompt TEXT` starts a thread there with that message. A draft set to **Worktree** creates its worktree on the first message, wherever it comes from.
-- **Settings** is under a draft's **Open here** and opens over the chat; Back returns to the same chat with what you typed.
-- Provider lists and sign-in cards show each provider's mark, with 21 more providers.
-- Agents in WSL chats are told never to take over your mouse, keyboard or window focus, and to act in Windows apps only through [Cua Driver](https://cua.ai/docs/cua-driver)'s background tools when you have connected them.
+- In an OMP chat, the model picker lists **Providers**: pick one to browse its models or sign in, without leaving the conversation. The composer shows the provider and model OMP confirmed.
+- Provider accounts without usage reports, such as an OpenRouter API key, now show as signed in.
+- Windows-folder chats that run OMP in WSL find their sessions again, so **Resume…** shows each session's first message.
+- Fixed "The chat's worktree has changed" after a worktree thread's branch took its title.
+- Choose **Compi** under **Settings → Notifications → Notification sound** for two rising notes when a program needs you and a lower tone when it finishes. Sound is still off by default.
+
+## Browser
+
+- Type or paste a file path into the address bar, including drive, network and WSL paths, to open the file. The home page has **Open a file…**.
 
 ## Updating
 
-- **Save your work first.** The daemon protocol changes from 45 to 46, so the update restarts the local daemon after you consent, ending its running shells and chats. It does not restart remote daemons.
-- **From 0.8.0 or 0.8.1 on Windows, use [Compi 0.9.7 Setup](https://github.com/cloudboy-jh/compi/releases/download/v0.9.7/Compi-0.9.7-Setup.exe).** Those versions' in-app updater can hang and roll back. From 0.3.0 or earlier, use Setup once to replace the old update helper.
+- **Save your work first.** The daemon protocol changes from 46 to 47, so the update restarts the local daemon after you consent, ending its running shells and chats. It does not restart remote daemons.
+- **From 0.8.0 or 0.8.1 on Windows, use [Compi 0.9.8 Setup](https://github.com/cloudboy-jh/compi/releases/download/v0.9.8/Compi-0.9.8-Setup.exe).** Those versions' in-app updater can hang and roll back. From 0.3.0 or earlier, use Setup once to replace the old update helper.
 - Windows packages are not publisher-signed. The macOS app may be ad-hoc signed and not notarized. Signed update metadata does not replace operating-system publisher signing.
