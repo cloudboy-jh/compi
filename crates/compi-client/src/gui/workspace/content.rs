@@ -2973,6 +2973,8 @@ impl CompiApp {
         // Dropped unresolved on failure: prompts waiting for this save cancel.
         let tickets = std::mem::take(&mut editor.save_tickets);
         let save_as = target != path;
+        // The version a save of edits typed meanwhile must find, for waiting prompts.
+        let mut again = None;
         match result {
             Ok(version) => {
                 editor.version = version;
@@ -2987,8 +2989,16 @@ impl CompiApp {
                 }
                 // Edits typed during the save are backed up against the new version.
                 editor.backup_due = editor.dirty.then(Instant::now);
-                for ticket in tickets {
-                    ticket.saved();
+                // A prompt's Save goes ahead only once the file is clean: edits typed
+                // during the save are saved in turn. A Save as, whose tab moves on to the
+                // new file, drops the tickets, so the prompt closes nothing.
+                if !editor.dirty {
+                    for ticket in tickets {
+                        ticket.saved();
+                    }
+                } else if !save_as && !tickets.is_empty() {
+                    editor.save_tickets = tickets;
+                    again = Some(save_expected(&editor.disk, &editor.version));
                 }
                 if save_as {
                     editor.writable = true;
@@ -3025,6 +3035,9 @@ impl CompiApp {
             }
         }
         if !save_as {
+            if let Some(expected) = again {
+                self.write_content(&pane_id, &path, path.clone(), Expect::Exactly(expected), cx);
+            }
             return;
         }
         // The tab now shows the new file; the original is left as it was.

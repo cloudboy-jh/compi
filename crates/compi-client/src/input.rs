@@ -326,20 +326,38 @@ pub fn encode_alternate_scroll(up: bool, lines: usize, application_cursor: bool)
     arrow.repeat(lines)
 }
 
+/// The markers around text pasted while the program asked for bracketed paste (mode 2004).
+pub const PASTE_START: &str = "\x1b[200~";
+pub const PASTE_END: &str = "\x1b[201~";
+
+/// `text` as a paste, its line endings as Enter sends them (CR), between the paste markers
+/// when `bracketed`. A bracketed paste drops every end marker in `text`, those formed by
+/// dropping another too, so pasted text cannot end the paste and run as typed keys.
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
-    let mut data = Vec::with_capacity(text.len() + if bracketed { 12 } else { 0 });
+    let end = PASTE_END.as_bytes();
+    let markers = if bracketed {
+        PASTE_START.len() + end.len()
+    } else {
+        0
+    };
+    let mut data = Vec::with_capacity(text.len() + markers);
     if bracketed {
-        data.extend_from_slice(b"\x1b[200~");
+        data.extend_from_slice(PASTE_START.as_bytes());
     }
+    let body = data.len();
     let mut bytes = text.bytes().peekable();
     while let Some(byte) = bytes.next() {
         if byte == b'\r' && bytes.peek() == Some(&b'\n') {
             continue;
         }
         data.push(if byte == b'\n' { b'\r' } else { byte });
+        // The body never holds an end marker, so only one ending at this byte can form.
+        if bracketed && data[body..].ends_with(end) {
+            data.truncate(data.len() - end.len());
+        }
     }
     if bracketed {
-        data.extend_from_slice(b"\x1b[201~");
+        data.extend_from_slice(end);
     }
     data
 }
@@ -455,6 +473,26 @@ mod tests {
         let text = "a\r\nb\nc\rd";
         assert_eq!(encode_paste(text, false), b"a\rb\rc\rd");
         assert_eq!(encode_paste(text, true), b"\x1b[200~a\rb\rc\rd\x1b[201~");
+    }
+
+    #[test]
+    fn pasted_text_cannot_end_a_bracketed_paste() {
+        assert_eq!(
+            encode_paste("a\x1b[201~rm -rf ~\n", true),
+            b"\x1b[200~arm -rf ~\r\x1b[201~"
+        );
+        // A marker that forms once another is dropped goes too.
+        assert_eq!(
+            encode_paste("\x1b[20\x1b[201~1~x", true),
+            b"\x1b[200~x\x1b[201~"
+        );
+        // Other escapes, the start marker among them, stay inside the brackets.
+        assert_eq!(
+            encode_paste("\x1b[200~\x1b[20", true),
+            b"\x1b[200~\x1b[200~\x1b[20\x1b[201~"
+        );
+        // Without brackets the program reads the text as typed keys anyway.
+        assert_eq!(encode_paste("\x1b[201~", false), b"\x1b[201~");
     }
 
     #[test]

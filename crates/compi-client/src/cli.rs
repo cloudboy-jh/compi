@@ -1691,18 +1691,20 @@ fn optional_number(
 }
 
 fn literal_text(text: &str, bracketed: bool) -> std::result::Result<Vec<u8>, CliError> {
-    if bracketed && text.contains("\x1b[201~") {
+    use crate::input::{PASTE_END, PASTE_START};
+    if bracketed && text.contains(PASTE_END) {
         return Err(CliError::usage(
             "text contains the bracketed-paste terminator; refusing to reinterpret literal text as keys",
         ));
     }
-    let mut data = Vec::with_capacity(text.len() + if bracketed { 12 } else { 0 });
+    let markers = PASTE_START.len() + PASTE_END.len();
+    let mut data = Vec::with_capacity(text.len() + if bracketed { markers } else { 0 });
     if bracketed {
-        data.extend_from_slice(b"\x1b[200~");
+        data.extend_from_slice(PASTE_START.as_bytes());
     }
     data.extend_from_slice(text.as_bytes());
     if bracketed {
-        data.extend_from_slice(b"\x1b[201~");
+        data.extend_from_slice(PASTE_END.as_bytes());
     }
     Ok(data)
 }

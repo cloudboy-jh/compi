@@ -222,6 +222,9 @@ pub(in crate::gui) struct ChatUi {
     /// Text for each chat's draft (terminal text sent to it), until the chat has client
     /// state.
     pending: HashMap<String, String>,
+    /// The permissions picked for a draft that started again as another chat (another
+    /// agent or project), until that chat has client state.
+    carried_approvals: HashMap<String, ChatApproval>,
     /// A draft with typed text that a close on its way to the daemon throws away.
     discarding: Option<(MutationId, Discarded)>,
     /// "Draft discarded · Undo", while it shows.
@@ -247,6 +250,18 @@ impl ChatUi {
         Self {
             listed: crate::listed_models::ListedModels::load(),
             ..Self::default()
+        }
+    }
+
+    /// A draft started again as chat `id` (another agent or project) keeps what was
+    /// typed, `text`, and the permissions picked for it, `approval`, once `id` has
+    /// client state.
+    fn carry_draft(&mut self, id: String, text: String, approval: Option<ChatApproval>) {
+        if let Some(approval) = approval {
+            self.carried_approvals.insert(id.clone(), approval);
+        }
+        if !text.trim().is_empty() {
+            self.pending.insert(id, text);
         }
     }
 }
@@ -959,11 +974,12 @@ impl CompiApp {
         self.chat
             .chats
             .retain(|id, _| present.iter().any(|(_, chat)| chat.id == *id));
-        // Text for a chat that went away goes too; a chat still being opened keeps it.
+        // Text and permissions for a chat that went away go too; a chat still being
+        // opened keeps them.
         if !self.mutation_pending {
-            self.chat
-                .pending
-                .retain(|id, _| present.iter().any(|(_, chat)| chat.id == *id));
+            let is_present = |id: &String| present.iter().any(|(_, chat)| chat.id == *id);
+            self.chat.pending.retain(|id, _| is_present(id));
+            self.chat.carried_approvals.retain(|id, _| is_present(id));
         }
         let shown: Vec<String> = self
             .shown_content_panes()
@@ -985,7 +1001,8 @@ impl CompiApp {
                     self.read_chat_repo(chat, cx);
                 }
             } else if shown.contains(&chat.id) {
-                let model = self.new_chat_model(chat, window, cx);
+                let approval = self.chat.carried_approvals.remove(&chat.id);
+                let model = self.new_chat_model(chat, approval, window, cx);
                 self.chat.chats.insert(chat.id.clone(), model);
             }
         }
@@ -1127,9 +1144,11 @@ impl CompiApp {
         }
     }
 
+    /// A model for `chat`, with the permissions `approval` picked for it, if any.
     fn new_chat_model(
         &self,
         chat: &ChatContent,
+        approval: Option<ChatApproval>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ChatModel {
@@ -1194,7 +1213,7 @@ impl CompiApp {
             session_sent: None,
             worktree_sent: None,
             picker_anchor: Rc::default(),
-            approval: Arc::default(),
+            approval: Arc::new(Mutex::new(approval)),
             start: Arc::default(),
             providers_open: false,
             update_seen: None,
@@ -1391,9 +1410,11 @@ impl CompiApp {
                                 model.clear_sent(&draft, window, cx);
                             }
                             if let Some(value) = remember {
-                                this.remember_models(ChatHarness::Omp, |models| {
-                                    models.picked_model(&value)
-                                });
+                                this.remember_models(
+                                    ChatHarness::Omp,
+                                    |models| models.picked_model(&value),
+                                    cx,
+                                );
                             }
                         }
                         Err(error) => model.error = Some(error),

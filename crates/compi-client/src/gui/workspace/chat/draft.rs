@@ -141,10 +141,11 @@ pub(super) struct DraftReturn {
     opened: Opened,
 }
 
-/// A draft with typed text that a close threw away.
+/// A draft with typed text that a close threw away, and the permissions picked for it.
 pub(in crate::gui) struct Discarded {
     chat: ChatContent,
     text: String,
+    approval: Option<ChatApproval>,
     place: DraftPlace,
 }
 
@@ -1033,7 +1034,9 @@ impl CompiApp {
     }
 
     /// Draft `chat` starts again with `harness`, in its place and keeping what was
-    /// typed. Only a draft switches: a thread keeps the agent of its first message.
+    /// typed and the permissions picked for it (an agent that never asks keeps its own
+    /// setting, as `ChatHarness::approval_mode` says). Only a draft switches: a thread
+    /// keeps the agent of its first message.
     pub(super) fn switch_draft_agent(
         &mut self,
         chat: &str,
@@ -1055,12 +1058,11 @@ impl CompiApp {
             return;
         }
         let text = model.composer.read(cx).value().to_string();
+        let approval = model.chosen_approval();
         let switched = restart_draft(content, harness, self.config.chat_prefer(harness));
         let id = switched.id.clone();
         self.put_in_draft_place(&pane_id, view, PaneContent::Chat(switched), window, cx);
-        if !text.trim().is_empty() {
-            self.chat.pending.insert(id, text);
-        }
+        self.chat.carry_draft(id, text, approval);
     }
 
     /// The projects draft `chat` can start in instead, listed at `position`: the listed
@@ -1103,9 +1105,10 @@ impl CompiApp {
         self.open_menu(position, Anchor::TopLeft, entries, window, cx);
     }
 
-    /// Draft `chat` starts again in `project`'s folder, keeping its agent and what was
-    /// typed. A draft in a tab of its own takes the tab into the project for good; one
-    /// a terminal shows leaves the terminal's tab where it is.
+    /// Draft `chat` starts again in `project`'s folder, keeping its agent, what was
+    /// typed and the permissions picked for it. A draft in a tab of its own takes the
+    /// tab into the project for good; one a terminal shows leaves the terminal's tab
+    /// where it is.
     fn switch_draft_project(
         &mut self,
         chat: &str,
@@ -1127,15 +1130,14 @@ impl CompiApp {
             return;
         }
         let text = model.composer.read(cx).value().to_string();
+        let approval = model.chosen_approval();
         let switched = crate::chat::new_chat(
             content.harness,
             project.environment.clone(),
             project.root.clone(),
             content.prefer,
         );
-        if !text.trim().is_empty() {
-            self.chat.pending.insert(switched.id.clone(), text);
-        }
+        self.chat.carry_draft(switched.id.clone(), text, approval);
         if view {
             self.show_view(&pane_id, PaneContent::Chat(switched), window, cx);
             return;
@@ -1279,6 +1281,7 @@ impl CompiApp {
                     return Some(Discarded {
                         chat: chat.clone(),
                         text: text.to_string(),
+                        approval: model.chosen_approval(),
                         place,
                     });
                 }
@@ -1339,14 +1342,19 @@ impl CompiApp {
         cx.notify();
     }
 
-    /// Undo: the discarded draft opens again where it was, with its text; beside the
-    /// pane it shared a split with, as the view of its terminal, or in a tab of its
-    /// workspace. Where that is gone, in a tab of the selected workspace.
+    /// Undo: the discarded draft opens again where it was, with its text and permissions;
+    /// beside the pane it shared a split with, as the view of its terminal, or in a tab of
+    /// its workspace. Where that is gone, in a tab of the selected workspace.
     fn undo_discarded_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(DiscardNotice { draft, .. }) = self.chat.discarded.take() else {
             return;
         };
-        let Discarded { chat, text, place } = draft;
+        let Discarded {
+            chat,
+            text,
+            approval,
+            place,
+        } = draft;
         let Some(workspace) = &self.workspace else {
             return;
         };
@@ -1400,7 +1408,7 @@ impl CompiApp {
             }
         };
         if opened {
-            self.chat.pending.insert(id, text);
+            self.chat.carry_draft(id, text, approval);
         }
     }
 
@@ -1513,6 +1521,22 @@ mod tests {
         assert_eq!(switched.environment, draft.environment);
         assert_eq!(switched.worktree, draft.worktree);
         assert_eq!(switched.session, None);
+    }
+
+    #[test]
+    fn a_draft_started_again_keeps_its_permissions_and_text() {
+        let mut ui = ChatUi::default();
+        // Nothing typed: the stricter permissions still carry over.
+        ui.carry_draft("next".into(), "  ".into(), Some(ChatApproval::AlwaysAsk));
+        assert!(ui.pending.is_empty());
+        assert_eq!(
+            ui.carried_approvals.remove("next"),
+            Some(ChatApproval::AlwaysAsk)
+        );
+        // No pick of its own follows the default, as before.
+        ui.carry_draft("other".into(), "fix it".into(), None);
+        assert!(ui.carried_approvals.is_empty());
+        assert_eq!(ui.pending.get("other").map(String::as_str), Some("fix it"));
     }
 
     #[test]
