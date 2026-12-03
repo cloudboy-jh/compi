@@ -1044,6 +1044,9 @@ struct CompiApp {
     background_effect: BackgroundEffect,
     glass: bool,
     settings_scope: SettingsScope,
+    /// The system's appearance is dark: what System mode shows; see
+    /// `follow_system_appearance`.
+    system_dark: bool,
     daemon_restarting: bool,
     overlay: Option<Overlay>,
     overlay_index: usize,

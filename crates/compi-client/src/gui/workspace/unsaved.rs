@@ -410,6 +410,8 @@ pub(in crate::gui) enum AfterUnsaved {
     },
     CloseWindow,
     Quit,
+    /// Quit, with a new Compi already waiting to open once this one has exited.
+    Restart,
     RestartDaemon(LifecycleConsent),
     Install(Vec<SurfaceId>),
 }
@@ -636,6 +638,10 @@ impl CompiApp {
                 window.remove_window();
             }
             AfterUnsaved::Quit => cx.quit(),
+            AfterUnsaved::Restart => match self.launch_after_exit() {
+                Ok(()) => cx.quit(),
+                Err(error) => self.global_error = Some(format!("Could not restart Compi: {error}")),
+            },
             AfterUnsaved::RestartDaemon(consent) => self.begin_daemon_restart(consent),
             AfterUnsaved::Install(shells) => self.updates.install(shells),
         }

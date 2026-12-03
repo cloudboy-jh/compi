@@ -12,6 +12,16 @@
       "theme_index": 0
     },
     {
+      "variant": "CompiNeutralLight",
+      "id": "compi-neutral-light",
+      "name": "Compi Neutral Light",
+      "family": "Compi",
+      "description": "Quiet neutral paper with restrained blue focus.",
+      "source": "Compi original palette",
+      "file": "themes/compi-neutral-light.json",
+      "theme_index": 0
+    },
+    {
       "variant": "DarkGlass",
       "id": "dark-glass",
       "name": "Dark Glass",
@@ -409,6 +419,166 @@
       "description": "Fresh pale teal with grounded green detail.",
       "source": "https://github.com/can1357/oh-my-pi/blob/8fad7f10066247d394a962a32302d3d0b5e7efb9/packages/coding-agent/src/modes/theme/defaults/light-eucalyptus.json; whole-app roles and ANSI mapping adapted by Compi",
       "file": "themes/eucalyptus.json",
+      "theme_index": 0
+    },
+    {
+      "variant": "RosePine",
+      "id": "rose-pine",
+      "name": "Rosé Pine",
+      "family": "Rosé Pine",
+      "description": "Muted pine night with iris focus and rose accents.",
+      "source": "https://github.com/rose-pine/palette/blob/main/palette.json; https://github.com/rose-pine/kitty/blob/main/dist/rose-pine.conf; chrome and selection adapted by Compi",
+      "file": "themes/rose-pine.json",
+      "theme_index": 0
+    },
+    {
+      "variant": "RosePineMoon",
+      "id": "rose-pine-moon",
+      "name": "Rosé Pine Moon",
+      "family": "Rosé Pine",
+      "description": "Deeper violet dusk with iris focus and soft rose.",
+      "source": "https://github.com/rose-pine/palette/blob/main/palette.json; https://github.com/rose-pine/kitty/blob/main/dist/rose-pine-moon.conf; chrome and selection adapted by Compi",
+      "file": "themes/rose-pine-moon.json",
+      "theme_index": 0
+    },
+    {
+      "variant": "RosePineDawn",
+      "id": "rose-pine-dawn",
+      "name": "Rosé Pine Dawn",
+      "family": "Rosé Pine",
+      "description": "Warm parchment with iris focus and gentle rose.",
+      "source": "https://github.com/rose-pine/palette/blob/main/palette.json; https://github.com/rose-pine/kitty/blob/main/dist/rose-pine-dawn.conf; chrome and selection adapted by Compi",
+      "file": "themes/rose-pine-dawn.json",
+      "theme_index": 0
+    },
+    {
+      "variant": "Monokai",
+      "id": "monokai",
+      "name": "Monokai",
+      "family": "Monokai",
+      "description": "Classic olive charcoal with yellow focus and bold syntax color.",
+      "source": "https://github.com/dexpota/kitty-themes/blob/master/themes/Monokai.conf; https://github.com/microsoft/vscode/blob/main/extensions/theme-monokai/themes/monokai-color-theme.json; semantic chrome adapted by Compi",
+      "file": "themes/monokai.json",
+      "theme_index": 0
+    },
+    {
+      "variant": "NightOwl",
+      "id": "night-owl",
+      "name": "Night Owl",
+      "family": "Night Owl",
+      "description": "Midnight navy with periwinkle focus for late-night work.",
+      "source": "https://github.com/sdras/night-owl-vscode-theme/blob/main/themes/Night%20Owl-color-theme.json; semantic chrome adapted by Compi",
+      "file": "themes/night-owl.json",
+      "theme_index": 0
+    },
+    {
+      "variant": "LightOwl",
+      "id": "light-owl",
+      "name": "Light Owl",
+      "family": "Night Owl",
+      "description": "Bright paper with blue focus and Night Owl color.",
+      "source": "https://github.com/sdras/night-owl-vscode-theme/blob/main/themes/Night%20Owl-Light-color-theme.json; semantic chrome and muted text adapted by Compi",
+      "file": "themes/light-owl.json",
+      "theme_index": 0
+    },
+    {
+      "variant": "OneDarkPro",
+      "id": "one-dark-pro",
+      "name": "One Dark Pro",
+      "family": "One Dark Pro",
+      "description": "Atom charcoal with sky-blue focus and balanced color.",
+      "source": "https://github.com/Binaryify/OneDark-Pro/blob/master/src/themes/data/oneDarkPro.ts; semantic chrome adapted by Compi",
+      "file": "themes/one-dark-pro.json",
+      "theme_index": 0
+    },
+    {
+      "variant": "OneDarkProDarker",
+      "id": "one-dark-pro-darker",
+      "name": "One Dark Pro Darker",
+      "family": "One Dark Pro",
+      "description": "Deeper Atom charcoal with sky-blue focus.",
+      "source": "https://github.com/Binaryify/OneDark-Pro/blob/master/src/themes/data/oneDarkProDarker.ts; semantic chrome adapted by Compi",
+      "file": "themes/one-dark-pro-darker.json",
+      "theme_index": 0
+    },
+    {
+      "variant": "Palenight",
+      "id": "palenight",
+      "name": "Palenight",
+      "family": "Palenight",
+      "description": "Soft indigo with lilac focus and Material color.",
+      "source": "https://github.com/whizkydee/vscode-palenight-theme/blob/master/themes/palenight.json; semantic chrome adapted by Compi",
+      "file": "themes/palenight.json",
+      "theme_index": 0
+    },
+    {
+      "variant": "Synthwave84",
+      "id": "synthwave-84",
+      "name": "Synthwave '84",
+      "family": "Synthwave '84",
+      "description": "Retro neon purple with sunset-coral focus.",
+      "source": "https://github.com/robb0wen/synthwave-vscode/blob/master/themes/synthwave-color-theme.json; semantic chrome and unset ANSI entries adapted by Compi",
+      "file": "themes/synthwave-84.json",
+      "theme_index": 0
+    },
+    {
+      "variant": "Vesper",
+      "id": "vesper",
+      "name": "Vesper",
+      "family": "Vesper",
+      "description": "Near-black minimalism with peach focus and mint detail.",
+      "source": "https://github.com/raunofreiberg/vesper/blob/main/themes/Vesper-dark-color-theme.json; semantic chrome and ANSI mapping adapted by Compi",
+      "file": "themes/vesper.json",
+      "theme_index": 0
+    },
+    {
+      "variant": "Oxocarbon",
+      "id": "oxocarbon",
+      "name": "Oxocarbon",
+      "family": "Oxocarbon",
+      "description": "IBM Carbon grays with cool blue focus and pink signals.",
+      "source": "https://github.com/nyoom-engineering/oxocarbon.nvim/blob/main/lua/oxocarbon/init.lua; semantic chrome, muted text and ANSI mapping adapted by Compi",
+      "file": "themes/oxocarbon.json",
+      "theme_index": 0
+    },
+    {
+      "variant": "Carbonfox",
+      "id": "carbonfox",
+      "name": "Carbonfox",
+      "family": "Nightfox",
+      "description": "Carbon black with soft blue focus and teal detail.",
+      "source": "https://github.com/EdenEast/nightfox.nvim/blob/main/lua/nightfox/palette/carbonfox.lua; https://github.com/EdenEast/nightfox.nvim/blob/main/extra/carbonfox/kitty.conf; semantic chrome adapted by Compi",
+      "file": "themes/carbonfox.json",
+      "theme_index": 0
+    },
+    {
+      "variant": "ModusVivendi",
+      "id": "modus-vivendi",
+      "name": "Modus Vivendi",
+      "family": "Modus",
+      "description": "Pure black with maximum-contrast text and blue focus.",
+      "source": "https://github.com/alacritty/alacritty-theme/blob/52d05307d64d988e16678f98f876b54592c2777f/themes/modus_vivendi.toml; whole-app roles adapted by Compi",
+      "file": "themes/modus-vivendi.json",
+      "theme_index": 0
+    },
+    {
+      "variant": "ModusOperandi",
+      "id": "modus-operandi",
+      "name": "Modus Operandi",
+      "family": "Modus",
+      "description": "Pure white with maximum-contrast text and blue focus.",
+      "source": "https://github.com/alacritty/alacritty-theme/blob/52d05307d64d988e16678f98f876b54592c2777f/themes/modus_operandi.toml; whole-app roles adapted by Compi",
+      "file": "themes/modus-operandi.json",
+      "theme_index": 0
+    },
+    {
+      "variant": "Amoled",
+      "id": "amoled",
+      "name": "Amoled",
+      "family": "Compi",
+      "description": "Pure black for OLED screens with sky-blue focus.",
+      "source": "Compi original palette",
+      "file": "themes/amoled.json",
       "theme_index": 0
     }
   ]

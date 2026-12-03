@@ -3,7 +3,7 @@ use super::settings::{
 };
 use super::*;
 use crate::gui::controls::IconName;
-use crate::theme::{ThemeDefinition, ThemeId};
+use crate::theme::{AppearanceMode, ThemeDefinition, ThemeId};
 use crate::theme_store::ThemeLibrary;
 use gpui::Entity;
 use gpui::PathPromptOptions;
@@ -37,19 +37,15 @@ impl Drop for CatalogStorePermit {
 pub(super) enum ThemeFilter {
     #[default]
     All,
-    Dark,
-    Light,
     Favorites,
 }
 
 impl ThemeFilter {
-    pub(super) const ALL: [Self; 4] = [Self::All, Self::Dark, Self::Light, Self::Favorites];
+    pub(super) const ALL: [Self; 2] = [Self::All, Self::Favorites];
 
     pub(super) const fn label(self) -> &'static str {
         match self {
             Self::All => "All",
-            Self::Dark => "Dark",
-            Self::Light => "Light",
             Self::Favorites => "Favorites",
         }
     }
@@ -232,35 +228,48 @@ impl CompiApp {
         themes
     }
 
-    /// The theme grid's groups, as far as the filter and search let themes through;
-    /// see `group_themes`. Removal lists the local themes, by appearance only.
+    /// Whether the theme list shows the dark side of theme families: the side
+    /// `appearance`'s mode picks, or with `--theme` the theme's own.
+    pub(super) fn shown_dark(&self, appearance: &AppearanceSettings) -> bool {
+        let theme_dark = self.resolve_theme(&appearance.theme).is_dark();
+        if self.config.provenance.theme == crate::config::ValueSource::CommandLine {
+            return theme_dark;
+        }
+        appearance
+            .effective_mode(theme_dark)
+            .is_dark(self.system_dark)
+    }
+
+    /// The theme list's groups of rows, as far as the filter and search let them
+    /// through; see `theme_rows` and `group_themes`. Theme colors pair a family's
+    /// variants on the side the mode shows; terminal colors and removal (the local
+    /// themes only) list every theme.
     pub(super) fn catalog_groups(&self) -> Vec<ThemeGroup> {
         let Some(catalog) = self.theme_catalog.as_ref() else {
             return Vec::new();
         };
-        let favorites = &self.config.theme_favorites;
         let query = catalog.query.as_str();
-        let visible = catalog.ordered_themes.iter().filter(|theme| {
-            if catalog.remove_mode {
-                theme.is_imported() && theme_matches(theme, ThemeFilter::All, false, query)
-            } else {
-                theme_matches(
-                    theme,
-                    catalog.filter,
-                    favorites.contains(theme.theme_id()),
-                    query,
-                )
-            }
-        });
         if catalog.remove_mode {
-            return group_themes(visible, None, &[]);
+            let local: Vec<_> = catalog
+                .ordered_themes
+                .iter()
+                .filter(|theme| theme.is_imported())
+                .cloned()
+                .collect();
+            let rows = theme_rows(&local, None)
+                .into_iter()
+                .filter(|row| row_matches(row, ThemeFilter::All, &[], query));
+            return group_themes(rows, None, &[], None);
         }
+        let favorites = &self.config.theme_favorites;
         let current = self.catalog_current_theme();
-        group_themes(
-            visible,
-            current.as_ref().map(|theme| theme.theme_id()),
-            favorites,
-        )
+        let current = current.as_ref().map(|theme| theme.theme_id());
+        let side =
+            (catalog.target == CatalogTarget::Both).then(|| self.shown_dark(&catalog.accepted));
+        let rows = theme_rows(&catalog.ordered_themes, side)
+            .into_iter()
+            .filter(|row| row_matches(row, catalog.filter, favorites, query));
+        group_themes(rows, current, favorites, side)
     }
 
     fn preview_catalog_theme(&mut self, theme: Arc<ThemeDefinition>) {
@@ -299,9 +308,9 @@ impl CompiApp {
         }
     }
 
-    /// Moves the grid's selection one `step` in a grid of `columns`, previewing it;
-    /// see `grid_step`.
-    pub(super) fn move_catalog_selection(&mut self, step: GridStep, columns: usize) {
+    /// Moves the list's selection to the next theme (`forward`) or the previous one,
+    /// previewing it; see `list_step`.
+    pub(super) fn move_catalog_selection(&mut self, forward: bool) {
         let Some(catalog) = &self.theme_catalog else {
             return;
         };
@@ -314,12 +323,10 @@ impl CompiApp {
             Some(catalog.candidate.theme_id().clone())
         };
         let groups = self.catalog_groups();
-        let themes: Vec<_> = groups.iter().flat_map(|group| &group.themes).collect();
-        let index = themes
-            .iter()
-            .position(|theme| Some(theme.theme_id()) == id.as_ref());
-        if let Some(next) = grid_step(&grid_rows(&groups, columns), index, step) {
-            self.select_catalog_theme(Arc::clone(themes[next]));
+        let rows: Vec<_> = groups.iter().flat_map(|group| &group.rows).collect();
+        let index = id.and_then(|id| rows.iter().position(|row| row.holds(&id)));
+        if let Some(next) = list_step(rows.len(), index, forward) {
+            self.select_catalog_theme(Arc::clone(&rows[next].theme));
         }
     }
 
@@ -339,13 +346,16 @@ impl CompiApp {
         }
     }
 
-    /// Whether `theme` is the list's selected row.
-    pub(super) fn catalog_selected(&self, theme: &ThemeDefinition) -> bool {
+    /// Whether `row` is the list's selected row.
+    pub(super) fn catalog_selected(&self, row: &ThemeRow) -> bool {
         self.theme_catalog.as_ref().is_some_and(|catalog| {
             if catalog.remove_mode {
-                catalog.removal_candidate.as_ref() == Some(theme.theme_id())
+                catalog
+                    .removal_candidate
+                    .as_ref()
+                    .is_some_and(|id| row.holds(id))
             } else {
-                catalog.candidate.theme_id() == theme.theme_id()
+                row.holds(catalog.candidate.theme_id())
             }
         })
     }
@@ -381,10 +391,15 @@ impl CompiApp {
         }
     }
 
-    /// Stars or unstars the list's selected theme.
+    /// Stars or unstars the list's selected row.
     pub(super) fn toggle_selected_favorite(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if let Some(theme) = self.catalog_action_theme() {
-            self.toggle_theme_favorite(theme.theme_id().clone(), window, cx);
+        let selected = self
+            .catalog_groups()
+            .into_iter()
+            .flat_map(|group| group.rows)
+            .find(|row| self.catalog_selected(row));
+        if let Some(row) = selected {
+            self.toggle_theme_favorite(&row.ids(), window, cx);
         }
     }
 
@@ -396,13 +411,12 @@ impl CompiApp {
         let licenses = catalog.is_some_and(|catalog| catalog.licenses);
         let remove_mode = catalog.is_some_and(|catalog| catalog.remove_mode);
         let open = self.popup == Some(Popup::CatalogMenu);
+        // The menu opens and closes itself on a press of its button and reports it
+        // through `on_open_change`; a click handler of the button's own would toggle it
+        // a second time, closing it again as the press ends.
         let trigger = controls::icon_button("theme-menu-button", IconName::Ellipsis, "More")
             .header()
-            .menu_open(open)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.set_popup(Popup::CatalogMenu, !open);
-                cx.notify();
-            }));
+            .menu_open(open);
         controls::menu(
             "theme-menu",
             controls::highlight(focused, trigger, cx),
@@ -549,14 +563,215 @@ impl CompiApp {
             self.save_state();
             self.broadcast_global_appearance(window, cx);
         }
+        // The family's choice for that side, which a change of mode brings back.
+        if catalog.target == CatalogTarget::Both {
+            let applied = catalog.candidate.clone();
+            self.remember_theme_variant(&applied, window, cx);
+        }
         // With the list open the session goes on from the colors just applied.
-        if catalog.list {
-            self.start_theme_session(catalog.pane.clone(), catalog.target, true);
-            if let Some(session) = &mut self.theme_catalog {
-                session.filter = catalog.filter;
-                session.query = catalog.query;
+        self.resume_theme_session(Some(catalog));
+        cx.notify();
+    }
+
+    /// After a change of colors beside the theme session `session` (taken first): with
+    /// its list open it goes on from the colors now in effect, keeping its filter and
+    /// search; otherwise it has ended.
+    fn resume_theme_session(&mut self, session: Option<CatalogState>) {
+        if let Some(session) = session
+            && session.list
+        {
+            self.start_theme_session(session.pane, session.target, true);
+            if let Some(restarted) = &mut self.theme_catalog {
+                restarted.filter = session.filter;
+                restarted.query = session.query;
             }
         }
+    }
+
+    /// The theme a change to the dark side (light when not `dark`) moves `theme` to,
+    /// see `family_variant`: the variant its family last used there comes back.
+    fn variant_for_side(&self, theme: &ThemeId, dark: bool) -> Option<Arc<ThemeDefinition>> {
+        let current = self.resolve_theme(theme);
+        let remembered = self
+            .config
+            .theme_variants
+            .get(current.family())
+            .and_then(|variants| variants.side(dark));
+        family_variant(&current, dark, self.theme_library.entries(), remembered).cloned()
+    }
+
+    /// Records `theme` as its family's variant for its side, when the family has both,
+    /// for a change of mode to bring back; the other windows learn it too.
+    fn remember_theme_variant(
+        &mut self,
+        theme: &ThemeDefinition,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paired = self
+            .theme_library
+            .entries()
+            .any(|other| other.family() == theme.family() && other.is_dark() != theme.is_dark());
+        if !paired {
+            return;
+        }
+        let before = self.config.theme_variants.get(theme.family()).cloned();
+        if let Err(error) =
+            self.config
+                .save_theme_variant(theme.family(), theme.is_dark(), theme.theme_id())
+        {
+            self.global_error = Some(error);
+            return;
+        }
+        if self.config.theme_variants.get(theme.family()) == before.as_ref() {
+            return;
+        }
+        let current = Window::window_handle(window).window_id();
+        for handle in cx.windows() {
+            if handle.window_id() == current {
+                continue;
+            }
+            let Some(target) = handle.downcast::<CompiApp>() else {
+                continue;
+            };
+            let _ = target.update(cx, |other, _, _| {
+                if other.config.path == self.config.path {
+                    other.config.theme_variants = self.config.theme_variants.clone();
+                }
+            });
+        }
+    }
+
+    /// Picks `mode` for the Settings scope (Appearance's System, Light and Dark, the
+    /// palette's Appearance commands): the scope's theme becomes its family's variant
+    /// on the side the mode shows (see `variant_for_side`), applied as Apply in the
+    /// theme list applies one. A theme with nothing on that side stays.
+    pub(super) fn set_appearance_mode(
+        &mut self,
+        mode: AppearanceMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.provenance.theme == crate::config::ValueSource::CommandLine {
+            self.global_error = Some("Colors are fixed by --theme.".into());
+            return;
+        }
+        if self
+            .theme_catalog
+            .as_ref()
+            .is_some_and(|catalog| catalog.pending)
+            || CATALOG_STORE_BUSY.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let mut appearance = self.scoped_appearance();
+        let left = self.resolve_theme(&appearance.theme);
+        let next = self.variant_for_side(&appearance.theme, mode.is_dark(self.system_dark));
+        if appearance.mode == Some(mode) && next.is_none() {
+            return;
+        }
+        appearance.mode = Some(mode);
+        if let Some(next) = &next {
+            appearance.theme = next.theme_id().clone();
+        }
+        // A theme session's preview gives way to the new theme.
+        let session = self.theme_catalog.take();
+        if self.settings_scope == SettingsScope::Global {
+            if let Err(error) = self.config.save_global_appearance(appearance) {
+                self.global_error = Some(error);
+                self.theme_catalog = session;
+                return;
+            }
+            self.state.appearance.theme = None;
+            self.state.appearance.mode = None;
+            let accepted = self.accepted_appearance();
+            self.restore_catalog_axes(&accepted);
+            self.save_state();
+            self.broadcast_global_appearance(window, cx);
+        } else {
+            if let Some(session) = &session {
+                self.restore_catalog_axes(&session.original);
+            }
+            self.apply_scoped_appearance(appearance, window, cx);
+        }
+        // The theme left and the one shown now, for the way back.
+        if let Some(next) = next {
+            self.remember_theme_variant(&left, window, cx);
+            self.remember_theme_variant(&next, window, cx);
+        }
+        self.resume_theme_session(session);
+        cx.notify();
+    }
+
+    /// Toggle light/dark theme: Light or Dark, whichever is opposite the side shown now
+    /// (see `shown_dark`), from System too.
+    pub(super) fn toggle_theme_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = if self.shown_dark(&self.scoped_appearance()) {
+            AppearanceMode::Light
+        } else {
+            AppearanceMode::Dark
+        };
+        self.set_appearance_mode(mode, window, cx);
+    }
+
+    /// The system's appearance, as `window` has it now: in System mode the global
+    /// defaults' theme and this window's own move to their family's variant on the
+    /// system's side, as a pick of System does. Runs as the window opens and whenever
+    /// the system changes between light and dark.
+    pub(super) fn follow_system_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.system_dark = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        if self.config.provenance.theme == crate::config::ValueSource::CommandLine
+            || self
+                .theme_catalog
+                .as_ref()
+                .is_some_and(|catalog| catalog.pending)
+            || CATALOG_STORE_BUSY.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let mut switched = Vec::new();
+        let mut global = false;
+        let mut defaults = self.config.configured_appearance.clone();
+        if defaults.mode == Some(AppearanceMode::System)
+            && let Some(next) = self.variant_for_side(&defaults.theme, self.system_dark)
+        {
+            let left = self.resolve_theme(&defaults.theme);
+            defaults.theme = next.theme_id().clone();
+            match self.config.save_global_appearance(defaults) {
+                Ok(()) => {
+                    global = true;
+                    switched.extend([left, next]);
+                }
+                Err(error) => self.global_error = Some(error),
+            }
+        }
+        // This window's own theme or mode, over the global defaults.
+        let own = &self.state.appearance;
+        let accepted = self.accepted_appearance();
+        if (own.theme.is_some() || own.mode.is_some())
+            && accepted.mode == Some(AppearanceMode::System)
+            && let Some(next) = self.variant_for_side(&accepted.theme, self.system_dark)
+        {
+            switched.extend([self.resolve_theme(&accepted.theme), next.clone()]);
+            self.state.appearance.theme = Some(next.theme_id().clone());
+            self.save_state();
+        }
+        if switched.is_empty() {
+            return;
+        }
+        let session = self.theme_catalog.take();
+        let accepted = self.accepted_appearance();
+        self.restore_catalog_axes(&accepted);
+        if global {
+            self.broadcast_global_appearance(window, cx);
+        }
+        for theme in switched {
+            self.remember_theme_variant(&theme, window, cx);
+        }
+        self.resume_theme_session(session);
         cx.notify();
     }
 
@@ -624,6 +839,7 @@ impl CompiApp {
             self.config.appearance.theme = appearance.theme.clone();
             self.config.appearance.terminal_theme = appearance.terminal_theme.clone();
             self.config.appearance.terminal_theme_override = appearance.terminal_theme_override;
+            self.config.appearance.mode = appearance.mode;
             self.config.provenance.theme = crate::config::ValueSource::Configuration;
         }
         self.config.appearance.terminal_opacity = appearance.terminal_opacity;
@@ -1053,7 +1269,9 @@ impl CompiApp {
         }).detach();
     }
 
-    fn toggle_theme_favorite(&mut self, theme: ThemeId, window: &Window, cx: &mut Context<Self>) {
+    /// Stars a row's theme (`row`, the theme it shows first, then a pair's other one),
+    /// or unstars the row when any of them is starred.
+    fn toggle_theme_favorite(&mut self, row: &[ThemeId], window: &Window, cx: &mut Context<Self>) {
         if self
             .theme_catalog
             .as_ref()
@@ -1062,11 +1280,14 @@ impl CompiApp {
         {
             return;
         }
+        let Some(first) = row.first() else {
+            return;
+        };
         let mut favorites = self.config.theme_favorites.clone();
-        if let Some(index) = favorites.iter().position(|favorite| favorite == &theme) {
-            favorites.remove(index);
+        if favorites.iter().any(|favorite| row.contains(favorite)) {
+            favorites.retain(|favorite| !row.contains(favorite));
         } else {
-            favorites.push(theme);
+            favorites.push(first.clone());
         }
         if let Err(error) = self.config.save_theme_favorites(&favorites) {
             self.global_error = Some(error.clone());
@@ -1082,18 +1303,18 @@ impl CompiApp {
         cx.notify();
     }
 
-    /// The theme section: a header line (title, search, filter, More), notices, then
-    /// every theme as a tile in `columns` equal columns, under its group's label (see
-    /// `group_themes`), in its own scroll (`grid`, whose viewport `viewport` records).
-    /// On the terminal colors page (`terminal_page`) a back control leads the header and
-    /// the grid fills the rest of the page; on Appearance the grid is
-    /// `THEME_GRID_HEIGHT` tall, with the page's other cards below it.
+    /// The theme section: a title line (Theme, with the appearance mode switch at its
+    /// right; the terminal colors page leads with a back control instead), notices, then
+    /// a framed box: its toolbar (search, filter, More) over every row under its group's
+    /// label (see `catalog_groups`), in its own scroll (`list`, whose viewport `viewport`
+    /// records). On the terminal colors page (`terminal_page`) the box fills the rest of
+    /// the page; on Appearance its list is `THEME_LIST_HEIGHT` tall, with the page's
+    /// other cards below it.
     pub(super) fn render_theme_section(
         &self,
         row: &RowCx,
         search: &Entity<gpui_component::input::InputState>,
-        (grid, viewport): (&ScrollHandle, AnyElement),
-        columns: usize,
+        (list, viewport): (&ScrollHandle, AnyElement),
         terminal_page: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -1128,16 +1349,14 @@ impl CompiApp {
                         }))
                 }),
         );
-        let header = div()
+        let title = div()
             .flex_none()
             .min_w_0()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap_x_3()
-            .gap_y_2()
-            .when(terminal_page, |header| {
-                header.child(
+            .gap_3()
+            .when(terminal_page, |title| {
+                title.child(
                     self.settings_control(
                         row,
                         SettingsAction::ThemeBack,
@@ -1161,12 +1380,28 @@ impl CompiApp {
                 )
                 .flex_none(),
             )
+            .when(!terminal, |title| {
+                title.child(div().ml_auto().child(self.render_appearance_mode(
+                    row,
+                    !row.compact,
+                    cx,
+                )))
+            });
+        let toolbar = div()
+            .flex_none()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .p(px(THEME_LIST_PADDING))
+            .border_b_1()
+            .border_color(color(colors.border))
             .child(
                 div()
                     .relative()
                     .flex_1()
                     .min_w(px(120.0))
-                    .max_w(px(280.0))
                     .child(
                         gpui_component::input::Input::new(search)
                             .appearance(true)
@@ -1184,7 +1419,6 @@ impl CompiApp {
             )
             .child(
                 div()
-                    .ml_auto()
                     .relative()
                     .child(self.catalog_menu(more_focused, cx))
                     .child(self.settings_focus_anchor(more_focused, cx)),
@@ -1253,62 +1487,80 @@ impl CompiApp {
                     })
                     .into_any_element()
             } else {
-                let columns = columns.max(1);
                 let mut first = 0;
                 let sections = groups.iter().map(|group| {
                     let start = first;
-                    first += group.themes.len();
-                    let rows = group
-                        .themes
-                        .chunks(columns)
-                        .enumerate()
-                        .map(|(line, chunk)| {
-                            let tiles = chunk.iter().enumerate().map(|(offset, theme)| {
-                                let selected = self.catalog_selected(theme);
-                                let current = !catalog.remove_mode
-                                    && current_id.as_ref() == Some(theme.theme_id());
-                                self.render_theme_tile(
-                                    row,
-                                    (start + line * columns + offset, theme.clone()),
-                                    (selected, current),
-                                    (list_focused, star_focused),
-                                    line == 0,
-                                    cx,
-                                )
-                            });
-                            div()
-                                .flex()
-                                .gap_3()
-                                .children(tiles)
-                                // Empty cells keep a short row's tiles as wide as the others.
-                                .children((chunk.len()..columns).map(|_| div().flex_1().min_w_0()))
-                        });
+                    first += group.rows.len();
+                    let rows = group.rows.iter().enumerate().map(|(offset, theme_row)| {
+                        let selected = self.catalog_selected(theme_row);
+                        let current = !catalog.remove_mode
+                            && current_id.as_ref().is_some_and(|id| theme_row.holds(id));
+                        self.render_theme_list_row(
+                            row,
+                            (start + offset, theme_row),
+                            (selected, current),
+                            (list_focused, star_focused),
+                            offset == 0,
+                            cx,
+                        )
+                    });
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(THEME_GROUP_LABEL_GAP))
+                        .gap(px(THEME_ROW_GAP))
                         .child(
-                            div()
-                                .text_size(px(UI_SMALL_TEXT_SIZE))
-                                .line_height(px(UI_SMALL_LINE_HEIGHT))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(muted)
-                                .child(group.label),
+                            settings_group_label(group.label, &colors)
+                                .h(px(THEME_GROUP_LABEL_HEIGHT))
+                                .flex()
+                                .items_end(),
                         )
-                        .child(div().flex().flex_col().gap_3().children(rows))
+                        .children(rows)
                 });
                 div()
                     .flex()
                     .flex_col()
-                    .gap_5()
+                    .gap_4()
                     .pb_2()
                     .children(sections)
                     .into_any_element()
             }
         };
-        // No `min_h_0`: the header, notes and the grid's minimum height always fit, and a
+        // No `min_h_0`: the title, notes and the list's minimum height always fit, and a
         // short page scrolls around them.
-        let grid_scroll = grid.clone();
+        let list_scroll = list.clone();
+        let rows = div()
+            .relative()
+            .min_w_0()
+            .when(terminal_page, |area| area.flex_1().min_h(px(120.0)))
+            .when(!terminal_page, |area| area.h(px(THEME_LIST_HEIGHT)))
+            // GPUI hands a wheel to every scroll under the pointer, so the page would
+            // scroll along with the list. The list keeps the wheel while it has room to
+            // move; past either end the page takes it.
+            .on_scroll_wheel(move |_, _, cx| {
+                if list_keeps_wheel(list_scroll.offset().y, list_scroll.max_offset().y) {
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                div()
+                    .id("theme-list")
+                    .absolute()
+                    .inset_0()
+                    .overflow_y_scroll()
+                    .track_scroll(list)
+                    // Room for a row's ring on every edge, and on the right for the
+                    // scrollbar.
+                    .pl(px(THEME_LIST_PADDING))
+                    .py(px(THEME_LIST_PADDING))
+                    .pr(px(THEME_LIST_PADDING + THEME_LIST_SCROLLBAR))
+                    .child(content),
+            )
+            .child(
+                Scrollbar::vertical(list)
+                    .id("theme-list-scrollbar")
+                    .mode(ScrollbarMode::Always),
+            )
+            .child(viewport);
         div()
             .when(terminal_page, |section| section.flex_1())
             .when(!terminal_page, |section| section.flex_none())
@@ -1316,170 +1568,229 @@ impl CompiApp {
             .flex()
             .flex_col()
             .gap_3()
-            .child(header)
+            .child(title)
             .children(notices)
             .child(
                 // Its own framed box, so it reads as a list that scrolls inside the page.
                 settings_card(&colors)
-                    .relative()
                     .overflow_hidden()
-                    .when(terminal_page, |area| area.flex_1().min_h(px(160.0)))
-                    .when(!terminal_page, |area| area.h(px(THEME_GRID_HEIGHT)))
-                    // GPUI hands a wheel to every scroll under the pointer, so the page
-                    // would scroll along with the grid. The grid keeps the wheel while it
-                    // has room to move; past either end the page takes it.
-                    .on_scroll_wheel(move |_, _, cx| {
-                        if grid_keeps_wheel(grid_scroll.offset().y, grid_scroll.max_offset().y) {
-                            cx.stop_propagation();
-                        }
-                    })
-                    .child(
-                        div()
-                            .id("theme-grid")
-                            .absolute()
-                            .inset_0()
-                            .overflow_y_scroll()
-                            .track_scroll(grid)
-                            // Room for a tile's ring on every edge, and on the right for
-                            // the scrollbar.
-                            .pl(px(THEME_GRID_PADDING))
-                            .py(px(THEME_GRID_PADDING))
-                            .pr(px(THEME_GRID_PADDING + THEME_GRID_SCROLLBAR))
-                            .child(content),
-                    )
-                    .child(
-                        Scrollbar::vertical(grid)
-                            .id("theme-grid-scrollbar")
-                            .mode(ScrollbarMode::Always),
-                    )
-                    .child(viewport),
+                    .when(terminal_page, |area| area.flex_1())
+                    .child(toolbar)
+                    .child(rows),
             )
             .into_any_element()
     }
 
-    /// One tile of the theme grid: the theme's swatch (an accent edge when selected, a
-    /// check when current) over its name and star; the star shows while hovered,
-    /// selected or starred. A tile in its group's `first_row` scrolls into view with
-    /// the group's label.
-    fn render_theme_tile(
+    /// The appearance mode switch: System, Light and Dark with their icons (monitor,
+    /// sun, moon), labelled when `labels`, each named in its tooltip. On the theme
+    /// list's title line and in Quick Appearance; Left and Right move it.
+    pub(super) fn render_appearance_mode(
         &self,
         row: &RowCx,
-        (index, theme): (usize, Arc<ThemeDefinition>),
+        labels: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let focused = self.settings_focused(row, SettingsAction::AppearanceMode);
+        let current = self.scoped_mode();
+        let locked = self.config.provenance.theme == crate::config::ValueSource::CommandLine;
+        let options = AppearanceMode::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(index, mode)| {
+                let (icon, detail) = match mode {
+                    AppearanceMode::System => {
+                        (IconName::Monitor, "Light or dark as the system is.")
+                    }
+                    AppearanceMode::Light => (IconName::Sun, "Each theme family's light variant."),
+                    AppearanceMode::Dark => (IconName::Moon, "Each theme family's dark variant."),
+                };
+                let id = ("appearance-mode", index);
+                let option = if labels {
+                    controls::text_button(id, mode.label()).icon(icon)
+                } else {
+                    controls::icon_button(id, icon, mode.label())
+                };
+                let row = row.clone();
+                option
+                    .selected(current == mode)
+                    .detail(detail)
+                    .disabled_because(locked.then_some("Colors are fixed by --theme."))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus_settings_control(&row, SettingsAction::AppearanceMode);
+                        this.set_appearance_mode(mode, window, cx);
+                        cx.notify();
+                    }))
+            });
+        controls::highlight(
+            focused,
+            controls::segmented((row.row, 7_usize), options),
+            cx,
+        )
+        .child(self.settings_focus_anchor(focused, cx))
+        .into_any_element()
+    }
+
+    /// The Settings scope's appearance mode as the switch shows it: the one picked, else
+    /// the side its theme is on.
+    pub(super) fn scoped_mode(&self) -> AppearanceMode {
+        let appearance = self.scoped_appearance();
+        appearance.effective_mode(self.resolve_theme(&appearance.theme).is_dark())
+    }
+
+    /// The theme `id` resolves to as the theme list shows it on its own side: its
+    /// family's row when the family is a pair, else its own.
+    pub(super) fn theme_row_of(&self, id: &ThemeId) -> ThemeRow {
+        let theme = self.resolve_theme(id);
+        let mut family: Vec<_> = self
+            .theme_library
+            .entries()
+            .filter(|other| other.family() == theme.family())
+            .cloned()
+            .collect();
+        sort_themes(&mut family);
+        theme_rows(&family, Some(theme.is_dark()))
+            .into_iter()
+            .find(|row| row.holds(theme.theme_id()))
+            .unwrap_or_else(|| ThemeRow::single(&theme, false))
+    }
+
+    /// One row of the theme list, drawn in its theme's own colors: its background,
+    /// border and text, the iris in its accent and a few of its terminal colors, then
+    /// its name. Current, the star, a check (on the previewed one) and ◐ (a family with
+    /// both a light and a dark side) sit at the right; the star shows while hovered,
+    /// selected or starred. The previewed row has an accent edge in Compi's own accent.
+    /// A row first in its group scrolls into view with the group's label.
+    fn render_theme_list_row(
+        &self,
+        row: &RowCx,
+        (index, theme_row): (usize, &ThemeRow),
         (selected, current): (bool, bool),
         (list_focused, star_focused): (bool, bool),
-        first_row: bool,
+        first_in_group: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let colors = *self.colors();
-        let favorite = self.config.theme_favorites.contains(theme.theme_id());
-        let favorite_id = theme.theme_id().clone();
-        let star = controls::icon_button(
-            ("theme-star", index),
-            if favorite {
-                IconName::StarFill
-            } else {
-                IconName::Star
-            },
-            if favorite {
-                "Remove from favorites"
-            } else {
-                "Add to favorites"
-            },
-        )
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.toggle_theme_favorite(favorite_id.clone(), window, cx);
-        }));
+        let theme = &theme_row.theme;
+        let own = theme.colors();
+        let accent = color(own.accent);
+        let favorites = &self.config.theme_favorites;
+        let favorite = theme_row
+            .themes()
+            .any(|theme| favorites.contains(theme.theme_id()));
+        let favorite_ids = theme_row.ids();
+        let star = div()
+            .id(("theme-star", index))
+            .flex_none()
+            .size(px(20.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .cursor_pointer()
+            .when(!(favorite || selected), |star| {
+                star.invisible()
+                    .group_hover("theme-row", |style| style.visible())
+            })
+            .tooltip(controls::tooltip(
+                if favorite {
+                    "Remove from favorites"
+                } else {
+                    "Add to favorites"
+                },
+                None,
+                None,
+            ))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_theme_favorite(&favorite_ids, window, cx);
+                cx.stop_propagation();
+            }))
+            .child(controls::glyph(
+                if favorite {
+                    IconName::StarFill
+                } else {
+                    IconName::Star
+                },
+                accent,
+            ));
         let pick = theme.clone();
         let pick_row = row.clone();
-        let on_accent = ui_text_color(colors.background & 0x00ff_ffff, colors.accent);
-        let tile = div()
-            .id(("theme-tile", index))
-            .group("theme-tile")
+        let line = div()
+            .id(("theme-row", index))
+            .group("theme-row")
             .relative()
-            .flex_1()
+            .w_full()
             .min_w_0()
+            .h(px(THEME_ROW_HEIGHT))
+            .px_3()
             .flex()
-            .flex_col()
-            .gap_1()
+            .items_center()
+            .gap(px(10.0))
+            .rounded_lg()
+            .bg(material_color(own.background, 1.0))
+            .text_color(color(own.foreground))
             .cursor_pointer()
+            .when(selected, |line| {
+                line.border_2().border_color(color(colors.accent))
+            })
+            .when(!selected, |line| {
+                line.border_1()
+                    .border_color(color(own.border))
+                    .hover(move |style| style.border_color(accent))
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.focus_settings_control(&pick_row, SettingsAction::ThemeList);
                 this.select_catalog_theme(pick.clone());
                 cx.notify();
             }))
-            .child(
-                theme_swatch(&theme, 64.0)
-                    .when(selected, |swatch| {
-                        swatch.border_2().border_color(color(colors.accent))
-                    })
-                    .when(!selected, |swatch| {
-                        swatch.hover(move |style| style.border_color(color(colors.muted)))
-                    })
-                    .when(current, |swatch| {
-                        swatch.child(
-                            div()
-                                .absolute()
-                                .top(px(6.0))
-                                .right(px(6.0))
-                                .size(px(16.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(color(colors.accent))
-                                .child(controls::glyph(IconName::Check, color(on_accent))),
-                        )
-                    }),
-            )
+            .children(theme_swatch(theme, row.compact))
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
+                    .truncate()
+                    .when(selected || current, |name| {
+                        name.font_weight(FontWeight::MEDIUM)
+                    })
+                    .child(theme_row.label().to_owned()),
+            )
+            .when(current, |line| {
+                line.child(
+                    div()
+                        .flex_none()
+                        .px(px(7.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(accent)
+                        .text_color(accent)
+                        .text_size(px(11.0))
+                        .line_height(px(16.0))
+                        .child("Current"),
+                )
+            })
+            .child(controls::highlight(selected && star_focused, star, cx))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(16.0))
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .text_size(px(UI_SMALL_TEXT_SIZE))
-                            .line_height(px(UI_SMALL_LINE_HEIGHT))
-                            .text_color(color(modal_text_color(
-                                if selected || current {
-                                    colors.foreground
-                                } else {
-                                    colors.muted
-                                },
-                                &colors,
-                            )))
-                            .when(selected || current, |name| {
-                                name.font_weight(FontWeight::MEDIUM)
-                            })
-                            .child(theme.label().to_owned()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .when(!(favorite || selected), |star| {
-                                star.invisible()
-                                    .group_hover("theme-tile", |style| style.visible())
-                            })
-                            .child(controls::highlight(selected && star_focused, star, cx)),
-                    ),
-            );
-        controls::highlight(selected && list_focused, tile, cx)
-            .flex_1()
+                    .justify_center()
+                    .when(selected, |check| {
+                        check.child(controls::glyph(IconName::Check, accent))
+                    }),
+            )
+            .when(theme_row.paired, |line| line.child(half_mark(theme)));
+        controls::highlight(selected && list_focused, line, cx)
+            .w_full()
             .min_w_0()
-            .when(selected, |tile| {
-                // In a group's first row, scrolling into view brings its label too.
-                let above = if first_row {
-                    UI_SMALL_LINE_HEIGHT + THEME_GROUP_LABEL_GAP
+            .when(selected, |line| {
+                // First in its group, scrolling into view brings the group's label too.
+                let above = if first_in_group {
+                    THEME_GROUP_LABEL_HEIGHT + THEME_ROW_GAP
                 } else {
                     0.0
                 };
-                tile.child(
+                line.child(
                     div()
                         .absolute()
                         .top(px(-above))
@@ -1586,180 +1897,229 @@ impl CompiApp {
     }
 }
 
-/// The narrowest a theme tile gets; the grid fits as many columns as this allows.
-const THEME_TILE_MIN_WIDTH: f32 = 200.0;
-/// The gap between theme tiles.
-const THEME_TILE_GAP: f32 = 12.0;
-/// The most columns the theme grid has, however wide.
-const THEME_GRID_MAX_COLUMNS: usize = 4;
-/// Between a group's label and its first row of tiles.
-const THEME_GROUP_LABEL_GAP: f32 = 8.0;
-/// The height of the theme grid's own scroll on the Appearance page, above its cards.
-const THEME_GRID_HEIGHT: f32 = 320.0;
-/// Between the theme grid's frame and its tiles.
-const THEME_GRID_PADDING: f32 = 12.0;
-/// Kept clear on the theme grid's right for its scrollbar.
-const THEME_GRID_SCROLLBAR: f32 = 8.0;
-/// How much narrower than its box the theme grid's tiles are: the padding on both
-/// sides, the scrollbar's room and the frame's border.
-pub(super) const THEME_GRID_INSET: f32 = 2.0 * THEME_GRID_PADDING + THEME_GRID_SCROLLBAR + 2.0;
+/// The height of a theme list row.
+const THEME_ROW_HEIGHT: f32 = 38.0;
+/// Between theme list rows, and between a group's label and its first row.
+const THEME_ROW_GAP: f32 = 6.0;
+/// The height of a group's label in the theme list.
+const THEME_GROUP_LABEL_HEIGHT: f32 = 18.0;
+/// The height of the theme list's own scroll on the Appearance page, above its cards.
+const THEME_LIST_HEIGHT: f32 = 380.0;
+/// Between the theme list's frame and its rows.
+const THEME_LIST_PADDING: f32 = 12.0;
+/// Kept clear on the theme list's right for its scrollbar.
+const THEME_LIST_SCROLLBAR: f32 = 8.0;
 
-/// Whether the theme grid keeps a wheel it has just applied, so the page does not scroll
+/// Whether the theme list keeps a wheel it has just applied, so the page does not scroll
 /// with it: when its new offset (`offset`, zero at the top and negative below it) is
 /// still within its range (`max`, the farthest it scrolls). An offset past either end
-/// means the grid had no room that way, and the page scrolls instead.
-fn grid_keeps_wheel(offset: Pixels, max: Pixels) -> bool {
+/// means the list had no room that way, and the page scrolls instead.
+fn list_keeps_wheel(offset: Pixels, max: Pixels) -> bool {
     offset <= Pixels::ZERO && offset >= -max
 }
 
-/// How many columns the theme grid has `width` pixels across: as many tiles of the
-/// minimum width as fit, at least one and at most four. They share the row.
-pub(super) fn theme_grid_columns(width: f32) -> usize {
-    let fit = ((width + THEME_TILE_GAP) / (THEME_TILE_MIN_WIDTH + THEME_TILE_GAP)).floor();
-    (fit.max(1.0) as usize).min(THEME_GRID_MAX_COLUMNS)
+/// One row of the theme list: one theme, or a theme family with one variant on each
+/// side as a single row showing the variant on the side the list shows.
+#[derive(Clone)]
+pub(super) struct ThemeRow {
+    /// The theme the row is drawn in and picks.
+    pub(super) theme: Arc<ThemeDefinition>,
+    /// A family's row: its variant on the other side.
+    pub(super) other: Option<Arc<ThemeDefinition>>,
+    /// The theme's family has a light and a dark side (◐).
+    pub(super) paired: bool,
 }
 
-/// A labelled run of the theme grid.
-pub(super) struct ThemeGroup {
-    pub(super) label: &'static str,
-    pub(super) themes: Vec<Arc<ThemeDefinition>>,
-}
-
-/// `themes` in grid order: by family, then variant name, ignoring case, so a
-/// family's variants stay together.
-fn sort_themes(themes: &mut [Arc<ThemeDefinition>]) {
-    themes.sort_by_cached_key(|theme| {
-        (
-            theme.family().to_lowercase(),
-            theme.label().to_lowercase(),
-            theme.id().to_owned(),
-        )
-    });
-}
-
-/// `visible` (already filtered, in family then variant order) as the grid's groups:
-/// Yours (the `current` theme first, then `favorites`), then Dark and Light without
-/// those, each keeping the given order. Empty groups are left out.
-fn group_themes<'a>(
-    visible: impl IntoIterator<Item = &'a Arc<ThemeDefinition>>,
-    current: Option<&ThemeId>,
-    favorites: &[ThemeId],
-) -> Vec<ThemeGroup> {
-    let mut yours = Vec::new();
-    let mut dark = Vec::new();
-    let mut light = Vec::new();
-    for theme in visible {
-        if Some(theme.theme_id()) == current {
-            yours.insert(0, Arc::clone(theme));
-        } else if favorites.contains(theme.theme_id()) {
-            yours.push(Arc::clone(theme));
-        } else if theme.is_dark() {
-            dark.push(Arc::clone(theme));
-        } else {
-            light.push(Arc::clone(theme));
+impl ThemeRow {
+    fn single(theme: &Arc<ThemeDefinition>, paired: bool) -> Self {
+        Self {
+            theme: Arc::clone(theme),
+            other: None,
+            paired,
         }
     }
-    [("Yours", yours), ("Dark", dark), ("Light", light)]
-        .into_iter()
-        .filter(|(_, themes)| !themes.is_empty())
-        .map(|(label, themes)| ThemeGroup { label, themes })
-        .collect()
+
+    /// The row's name: its family's for a family's row, else its theme's.
+    pub(super) fn label(&self) -> &str {
+        if self.other.is_some() {
+            self.theme.family()
+        } else {
+            self.theme.label()
+        }
+    }
+
+    /// The themes the row stands for: its own, then a family's other variant.
+    pub(super) fn themes(&self) -> impl Iterator<Item = &Arc<ThemeDefinition>> {
+        std::iter::once(&self.theme).chain(&self.other)
+    }
+
+    pub(super) fn ids(&self) -> Vec<ThemeId> {
+        self.themes()
+            .map(|theme| theme.theme_id().clone())
+            .collect()
+    }
+
+    /// Whether the row stands for the theme `id`.
+    pub(super) fn holds(&self, id: &ThemeId) -> bool {
+        self.themes().any(|theme| theme.theme_id() == id)
+    }
 }
 
-/// A keyboard move in the theme grid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum GridStep {
-    /// Left: the previous theme in display order.
-    Previous,
-    /// Right: the next theme in display order.
-    Next,
-    /// The same column of the row above.
-    Up,
-    /// The same column of the row below.
-    Down,
+/// A labelled run of the theme list.
+pub(super) struct ThemeGroup {
+    pub(super) label: &'static str,
+    pub(super) rows: Vec<ThemeRow>,
 }
 
-/// The grid's rows as (first index, length) in display order: each group's themes
-/// in rows of `columns`, every group starting a new row.
-fn grid_rows(groups: &[ThemeGroup], columns: usize) -> Vec<(usize, usize)> {
-    let columns = columns.max(1);
-    let mut rows = Vec::new();
-    let mut start = 0;
-    for group in groups {
-        let end = start + group.themes.len();
-        rows.extend(
-            (start..end)
-                .step_by(columns)
-                .map(|row| (row, columns.min(end - row))),
-        );
-        start = end;
+/// `themes` in list order: by family, then variant name, ignoring case, so a
+/// family's variants stay together.
+fn sort_themes(themes: &mut [Arc<ThemeDefinition>]) {
+    themes.sort_by_cached_key(|theme| theme_order(theme));
+}
+
+/// Where `theme` sorts in the list; see `sort_themes`.
+fn theme_order(theme: &ThemeDefinition) -> (String, String, String) {
+    (
+        theme.family().to_lowercase(),
+        theme.label().to_lowercase(),
+        theme.id().to_owned(),
+    )
+}
+
+/// The theme a change to the dark side (light when not `dark`) moves `current` to: one
+/// of `themes` in its family on that side, `remembered` when it is one of them, else the
+/// first in list order. None when `current` is on that side already or its family has
+/// nothing there, so it stays.
+pub(super) fn family_variant<'a>(
+    current: &ThemeDefinition,
+    dark: bool,
+    themes: impl IntoIterator<Item = &'a Arc<ThemeDefinition>>,
+    remembered: Option<&ThemeId>,
+) -> Option<&'a Arc<ThemeDefinition>> {
+    if current.is_dark() == dark {
+        return None;
+    }
+    let mut first: Option<&Arc<ThemeDefinition>> = None;
+    for theme in themes {
+        if theme.family() != current.family() || theme.is_dark() != dark {
+            continue;
+        }
+        if Some(theme.theme_id()) == remembered {
+            return Some(theme);
+        }
+        if first.is_none_or(|first| theme_order(theme) < theme_order(first)) {
+            first = Some(theme);
+        }
+    }
+    first
+}
+
+/// `themes` (in list order, see `sort_themes`) as the list's rows for the dark side
+/// (light when false) `side`. A family with themes on both sides is ◐: with one on
+/// each it is one row, named for the family and drawn as the variant on `side`; with
+/// more, each of its variants is a row of its own. A theme whose family has one side
+/// only is its own row. Without a side (terminal colors, removal) every theme is its
+/// own row.
+fn theme_rows(themes: &[Arc<ThemeDefinition>], side: Option<bool>) -> Vec<ThemeRow> {
+    let Some(dark) = side else {
+        return themes
+            .iter()
+            .map(|theme| ThemeRow::single(theme, false))
+            .collect();
+    };
+    let mut rows = Vec::with_capacity(themes.len());
+    for family in themes.chunk_by(|a, b| a.family() == b.family()) {
+        let darks = family.iter().filter(|theme| theme.is_dark()).count();
+        let lights = family.len() - darks;
+        if darks == 0 || lights == 0 {
+            rows.extend(family.iter().map(|theme| ThemeRow::single(theme, false)));
+        } else if darks == 1 && lights == 1 {
+            let (shown, other) = if family[0].is_dark() == dark {
+                (&family[0], &family[1])
+            } else {
+                (&family[1], &family[0])
+            };
+            rows.push(ThemeRow {
+                theme: Arc::clone(shown),
+                other: Some(Arc::clone(other)),
+                paired: true,
+            });
+        } else {
+            // Several variants on a side: each its own row, both sides, so none hides.
+            rows.extend(family.iter().map(|theme| ThemeRow::single(theme, true)));
+        }
     }
     rows
 }
 
-/// Where `step` takes the selection at `index` in a grid of `rows`. Left and Right
-/// cross group boundaries and stop at the ends; Up and Down keep the column, taking
-/// a shorter row's last tile, and stay on the first or last row. With nothing
-/// selected, Left and Up pick the last theme and Right and Down the first.
-fn grid_step(rows: &[(usize, usize)], index: Option<usize>, step: GridStep) -> Option<usize> {
-    let &(start, length) = rows.last()?;
-    let last = start + length - 1;
-    let Some(index) = index.filter(|index| *index <= last) else {
-        return Some(match step {
-            GridStep::Previous | GridStep::Up => last,
-            GridStep::Next | GridStep::Down => 0,
-        });
+/// `rows` as the list's groups: Yours (the row of the `current` theme first, then the
+/// rows with a theme in `favorites`), then the side shown (`side`, dark when true) and
+/// the other side, so dark and light never mix; dark first without a side. Within a
+/// group, rows with both sides (◐) come first, each part by name. Empty groups are
+/// left out.
+fn group_themes(
+    rows: impl IntoIterator<Item = ThemeRow>,
+    current: Option<&ThemeId>,
+    favorites: &[ThemeId],
+    side: Option<bool>,
+) -> Vec<ThemeGroup> {
+    let mut current_row = None;
+    let mut starred = Vec::new();
+    let mut dark = Vec::new();
+    let mut light = Vec::new();
+    for row in rows {
+        if current_row.is_none() && current.is_some_and(|id| row.holds(id)) {
+            current_row = Some(row);
+        } else if row
+            .themes()
+            .any(|theme| favorites.contains(theme.theme_id()))
+        {
+            starred.push(row);
+        } else if row.theme.is_dark() {
+            dark.push(row);
+        } else {
+            light.push(row);
+        }
+    }
+    let by_name = |row: &ThemeRow| (row.label().to_lowercase(), row.theme.id().to_owned());
+    starred.sort_by_cached_key(by_name);
+    for rows in [&mut dark, &mut light] {
+        rows.sort_by_cached_key(|row| (!row.paired, by_name(row)));
+    }
+    let yours = current_row.into_iter().chain(starred).collect();
+    let (first, second) = if side.unwrap_or(true) {
+        (("Dark", dark), ("Light", light))
+    } else {
+        (("Light", light), ("Dark", dark))
     };
-    let row = rows
-        .iter()
-        .position(|&(start, length)| (start..start + length).contains(&index))?;
-    let target = match step {
-        GridStep::Previous => return Some(index.saturating_sub(1)),
-        GridStep::Next => return Some((index + 1).min(last)),
-        GridStep::Up => row.checked_sub(1),
-        GridStep::Down => Some(row + 1).filter(|row| *row < rows.len()),
-    };
-    Some(target.map_or(index, |target| {
-        let (start, length) = rows[target];
-        start + (index - rows[row].0).min(length - 1)
-    }))
+    [("Yours", yours), first, second]
+        .into_iter()
+        .filter(|(_, rows): &(_, Vec<ThemeRow>)| !rows.is_empty())
+        .map(|(label, rows)| ThemeGroup { label, rows })
+        .collect()
 }
 
-/// A theme at a glance on its own colors: the iris in its accent on its background,
-/// with a few of its terminal colors. The opaque baseline; window material is a
-/// separate preference.
-fn theme_swatch(theme: &ThemeDefinition, height: f32) -> Stateful<Div> {
-    let colors = theme.colors();
-    let terminal = theme.terminal();
-    div()
-        .id(SharedString::from(format!("swatch-{}", theme.id())))
-        .relative()
-        .flex_none()
-        .w_full()
-        .h(px(height))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_md()
-        .border_1()
-        .border_color(color(colors.border))
-        .overflow_hidden()
-        .bg(material_color(colors.background, 1.0))
-        .child(chrome_icon(ChromeIcon::Mark, color(colors.accent)))
-        .child(
-            div()
-                .absolute()
-                .left(px(8.0))
-                .bottom(px(7.0))
-                .flex()
-                .gap(px(3.0))
-                .children([1, 2, 3, 4, 5].map(|index| {
-                    div()
-                        .size(px(6.0))
-                        .rounded_full()
-                        .bg(color(terminal.ansi[index]))
-                })),
-        )
+/// Where a step from `index` lands in a list of `count` rows: the next one
+/// (`forward`) or the previous, across groups, stopping at the ends. With nothing
+/// selected, forward picks the first row and back the last.
+fn list_step(count: usize, index: Option<usize>, forward: bool) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    Some(match index.filter(|index| *index <= last) {
+        None if forward => 0,
+        None => last,
+        Some(index) if forward => (index + 1).min(last),
+        Some(index) => index.saturating_sub(1),
+    })
+}
+
+/// Whether `row` passes the list's `filter` (Favorites: one of its themes is in
+/// `favorites`) and one of its themes every word of the lowercased `query`.
+fn row_matches(row: &ThemeRow, filter: ThemeFilter, favorites: &[ThemeId], query: &str) -> bool {
+    let favorite = row
+        .themes()
+        .any(|theme| favorites.contains(theme.theme_id()));
+    row.themes()
+        .any(|theme| theme_matches(theme, filter, favorite, query))
 }
 
 /// Whether `theme` passes the list's `filter` (`favorite` says whether it is starred)
@@ -1773,8 +2133,6 @@ pub(super) fn theme_matches(
 ) -> bool {
     let passes = match filter {
         ThemeFilter::All => true,
-        ThemeFilter::Dark => theme.is_dark(),
-        ThemeFilter::Light => !theme.is_dark(),
         ThemeFilter::Favorites => favorite,
     };
     passes
@@ -1794,22 +2152,89 @@ pub(super) fn theme_matches(
         })
 }
 
+/// A theme's mark and a few of its terminal colors, as its list row starts: the iris in
+/// its accent, then five dots, or three when `compact`.
+pub(super) fn theme_swatch(theme: &ThemeDefinition, compact: bool) -> [AnyElement; 2] {
+    let accent = color(theme.colors().accent);
+    let dots = if compact { 3 } else { 5 };
+    [
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| crate::gui::brand::paint(bounds, accent, window),
+        )
+        .flex_none()
+        .size(px(16.0))
+        .into_any_element(),
+        div()
+            .flex_none()
+            .flex()
+            .gap(px(3.0))
+            .children(
+                theme.terminal().ansi[1..=dots]
+                    .iter()
+                    .map(|&tint| div().size(px(6.0)).rounded_full().bg(color(tint))),
+            )
+            .into_any_element(),
+    ]
+}
+
+/// ◐, at the right of a theme row whose family has a light and a dark side: a circle
+/// with its left half filled, in `theme`'s muted text color.
+pub(super) fn half_mark(theme: &ThemeDefinition) -> AnyElement {
+    let tint = color(theme.colors().muted);
+    div()
+        .flex_none()
+        .size(px(16.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let radius = bounds.size.width.min(bounds.size.height) / 2.0;
+                    let center = bounds.center();
+                    window.paint_quad(
+                        gpui::outline(bounds, tint, gpui::BorderStyle::Solid)
+                            .corner_radii(radius)
+                            .border_widths(px(1.25)),
+                    );
+                    let mut half = PathBuilder::fill();
+                    half.move_to(point(center.x, center.y - radius));
+                    half.arc_to(
+                        point(radius, radius),
+                        px(0.0),
+                        false,
+                        false,
+                        point(center.x, center.y + radius),
+                    );
+                    half.close();
+                    if let Ok(path) = half.build() {
+                        window.paint_path(path, tint);
+                    }
+                },
+            )
+            .size(px(12.0)),
+        )
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::theme::ThemePreset;
 
     #[test]
-    fn the_theme_grid_keeps_the_wheel_until_an_end() {
+    fn the_theme_list_keeps_the_wheel_until_an_end() {
         let max = px(400.0);
-        // Scrolled within the grid: the page stays.
-        assert!(grid_keeps_wheel(px(-40.0), max));
-        assert!(grid_keeps_wheel(px(-400.0), max));
+        // Scrolled within the list: the page stays.
+        assert!(list_keeps_wheel(px(-40.0), max));
+        assert!(list_keeps_wheel(px(-400.0), max));
         // Past the top or the bottom: the page scrolls.
-        assert!(!grid_keeps_wheel(px(40.0), max));
-        assert!(!grid_keeps_wheel(px(-440.0), max));
-        // A grid with nothing to scroll never keeps it.
-        assert!(!grid_keeps_wheel(px(-40.0), px(0.0)));
+        assert!(!list_keeps_wheel(px(40.0), max));
+        assert!(!list_keeps_wheel(px(-440.0), max));
+        // A list with nothing to scroll never keeps it.
+        assert!(!list_keeps_wheel(px(-40.0), px(0.0)));
     }
 
     #[test]
@@ -1821,9 +2246,7 @@ mod tests {
         let dark = themes.iter().find(|theme| theme.is_dark()).unwrap();
         let light = themes.iter().find(|theme| !theme.is_dark()).unwrap();
         assert!(theme_matches(dark, ThemeFilter::All, false, ""));
-        assert!(theme_matches(dark, ThemeFilter::Dark, false, ""));
-        assert!(!theme_matches(dark, ThemeFilter::Light, false, ""));
-        assert!(theme_matches(light, ThemeFilter::Light, false, ""));
+        assert!(theme_matches(light, ThemeFilter::All, false, ""));
         assert!(!theme_matches(light, ThemeFilter::Favorites, false, ""));
         assert!(theme_matches(light, ThemeFilter::Favorites, true, ""));
         // Words match the name or family in any case, and all must match.
@@ -1842,98 +2265,223 @@ mod tests {
             false,
             &format!("{first} zzzqqq")
         ));
-        assert!(!theme_matches(dark, ThemeFilter::Dark, false, "zzzqqq"));
+        // A family's row matches through either variant, and is a favorite when either is.
+        let rows = theme_rows(&sorted(), Some(true));
+        let github = rows.iter().find(|row| row.label() == "GitHub").unwrap();
+        assert!(row_matches(github, ThemeFilter::All, &[], "light"));
+        let starred = [ThemeId::parse("github-light").unwrap()];
+        assert!(row_matches(
+            github,
+            ThemeFilter::Favorites,
+            &starred,
+            "dark"
+        ));
+        assert!(!row_matches(github, ThemeFilter::Favorites, &[], ""));
     }
 
-    #[test]
-    fn the_grid_groups_yours_then_dark_and_light_with_families_together() {
+    /// Every bundled theme, in list order.
+    fn sorted() -> Vec<Arc<ThemeDefinition>> {
         let mut themes: Vec<_> = ThemePreset::ALL
             .into_iter()
             .map(ThemePreset::definition)
             .collect();
         sort_themes(&mut themes);
-        let current = themes.iter().find(|theme| !theme.is_dark()).unwrap();
-        let favorite = themes.iter().rev().find(|theme| theme.is_dark()).unwrap();
-        let (current, favorite) = (current.theme_id().clone(), favorite.theme_id().clone());
-        let groups = group_themes(&themes, Some(&current), std::slice::from_ref(&favorite));
-        let labels: Vec<_> = groups.iter().map(|group| group.label).collect();
-        assert_eq!(labels, ["Yours", "Dark", "Light"]);
-        let ids: Vec<_> = groups[0]
-            .themes
-            .iter()
-            .map(|theme| theme.theme_id().clone())
-            .collect();
-        assert_eq!(ids, [current.clone(), favorite.clone()]);
-        // Every theme shows once: Dark and Light leave out what Yours holds.
-        let shown: usize = groups.iter().map(|group| group.themes.len()).sum();
-        assert_eq!(shown, themes.len());
-        assert!(groups[1].themes.iter().all(|theme| theme.is_dark()));
-        assert!(groups[2].themes.iter().all(|theme| !theme.is_dark()));
-        assert!(groups[1..].iter().all(|group| {
-            group
-                .themes
-                .iter()
-                .all(|theme| ![&current, &favorite].contains(&theme.theme_id()))
-        }));
-        // A family's variants stay together: family, then variant order.
-        for group in &groups[1..] {
-            let keys: Vec<_> = group
-                .themes
-                .iter()
-                .map(|theme| (theme.family().to_lowercase(), theme.label().to_lowercase()))
-                .collect();
-            assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]));
-        }
-        // Empty groups are left out.
-        let dark: Vec<_> = themes
-            .iter()
-            .filter(|theme| theme.is_dark())
-            .cloned()
-            .collect();
-        let labels: Vec<_> = group_themes(&dark, None, &[])
-            .iter()
-            .map(|group| group.label)
-            .collect();
-        assert_eq!(labels, ["Dark"]);
-        assert!(group_themes(&[], Some(&current), &[]).is_empty());
+        themes
+    }
+
+    /// A theme of its own family `family`, on the dark side when `dark`.
+    fn lone(id: &str, family: &str, dark: bool) -> Arc<ThemeDefinition> {
+        let base = ThemePreset::ALL[0].definition();
+        Arc::new(ThemeDefinition {
+            id: ThemeId::parse(id).unwrap(),
+            application: base.application,
+            terminal: base.terminal,
+            metadata: crate::theme::ThemeMetadata {
+                name: family.to_owned().into(),
+                family: family.to_owned().into(),
+                dark,
+                ..base.metadata.clone()
+            },
+            imported: true,
+        })
     }
 
     #[test]
-    fn arrows_cross_groups_and_up_and_down_keep_the_column() {
-        let theme = ThemePreset::CompiNeutral.definition();
-        let groups: Vec<_> = [("Yours", 1), ("Dark", 5), ("Light", 2)]
-            .into_iter()
-            .map(|(label, count)| ThemeGroup {
-                label,
-                themes: vec![theme.clone(); count],
-            })
+    fn a_pair_is_one_row_and_bigger_families_list_the_shown_side() {
+        let mut themes = sorted();
+        themes.push(lone("paper", "Paper", false));
+        sort_themes(&mut themes);
+        let labels = |rows: &[ThemeRow]| -> Vec<String> {
+            rows.iter().map(|row| row.label().to_owned()).collect()
+        };
+        let row = |rows: &[ThemeRow], label: &str| {
+            rows.iter()
+                .find(|row| row.label() == label)
+                .cloned()
+                .unwrap()
+        };
+        let dark = theme_rows(&themes, Some(true));
+        let light = theme_rows(&themes, Some(false));
+        // A family with one variant on each side: one row, named for the family, drawn
+        // and picked as the variant on the side shown, and paired (◐).
+        for (rows, id) in [(&dark, "github-dark"), (&light, "github-light")] {
+            let github = row(rows, "GitHub");
+            assert_eq!(github.theme.id(), id);
+            assert!(github.paired);
+            assert!(github.holds(&ThemeId::parse("github-dark").unwrap()));
+            assert!(github.holds(&ThemeId::parse("github-light").unwrap()));
+            assert!(
+                !labels(rows)
+                    .iter()
+                    .any(|label| label.starts_with("GitHub "))
+            );
+        }
+        // More variants on a side: every variant, either side, is a row of its own, paired.
+        for rows in [&dark, &light] {
+            for label in ["Catppuccin Mocha", "Catppuccin Frappé", "Catppuccin Latte"] {
+                assert!(row(rows, label).paired);
+            }
+        }
+        // A family with one side only: each theme its own row, on either side, no ◐.
+        for rows in [&dark, &light] {
+            assert!(!row(rows, "Dracula").paired);
+            assert!(!row(rows, "Paper").paired);
+            assert!(labels(rows).contains(&"One Dark Pro Darker".to_owned()));
+        }
+        // Several dark variants and one light: all four darks and the light one on either
+        // side, paired.
+        assert!(row(&dark, "Dark Glass").paired);
+        assert!(row(&light, "Compi Neutral").paired);
+        let compi = |rows: &[ThemeRow]| -> usize {
+            rows.iter()
+                .filter(|row| row.theme.family() == "Compi")
+                .count()
+        };
+        assert_eq!(compi(&light), 5);
+        assert_eq!(compi(&dark), 5);
+        // Without a side, every theme is a row.
+        let every = theme_rows(&themes, None);
+        assert_eq!(every.len(), themes.len());
+        assert!(every.iter().all(|row| row.other.is_none() && !row.paired));
+    }
+
+    #[test]
+    fn the_list_groups_yours_then_the_shown_side_then_the_other() {
+        let themes = sorted();
+        let current = ThemeId::parse("github-light").unwrap();
+        let favorite = ThemeId::parse("catppuccin-mocha").unwrap();
+        let rows = theme_rows(&themes, Some(true));
+        let count = rows.len();
+        let groups = group_themes(
+            rows,
+            Some(&current),
+            std::slice::from_ref(&favorite),
+            Some(true),
+        );
+        let labels: Vec<_> = groups.iter().map(|group| group.label).collect();
+        assert_eq!(labels, ["Yours", "Dark", "Light"]);
+        // The current theme's row first (the family's, shown dark), then favorites.
+        let yours: Vec<_> = groups[0].rows.iter().map(|row| row.label()).collect();
+        assert_eq!(yours, ["GitHub", "Catppuccin Mocha"]);
+        // Every row shows once, each side in its own group: pairs (◐) first, then the
+        // rest, each by name.
+        let shown: usize = groups.iter().map(|group| group.rows.len()).sum();
+        assert_eq!(shown, count);
+        for (group, dark) in [(&groups[1], true), (&groups[2], false)] {
+            assert!(group.rows.iter().all(|row| row.theme.is_dark() == dark));
+            let keys: Vec<_> = group
+                .rows
+                .iter()
+                .map(|row| (!row.paired, row.label().to_lowercase()))
+                .collect();
+            assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]));
+        }
+        // In Light mode the light group comes first.
+        let labels: Vec<_> = group_themes(theme_rows(&themes, Some(false)), None, &[], Some(false))
+            .iter()
+            .map(|group| group.label)
             .collect();
-        // Each group starts a row: [0] / [1 2 3] [4 5] / [6 7].
-        let rows = grid_rows(&groups, 3);
-        assert_eq!(rows, [(0, 1), (1, 3), (4, 2), (6, 2)]);
-        let step = |index, step| grid_step(&rows, Some(index), step).unwrap();
-        // Left and Right follow display order across groups and stop at the ends.
-        assert_eq!(step(0, GridStep::Next), 1);
-        assert_eq!(step(1, GridStep::Previous), 0);
-        assert_eq!(step(0, GridStep::Previous), 0);
-        assert_eq!(step(7, GridStep::Next), 7);
-        // Up and Down keep the column across group boundaries, clamped to short rows.
-        assert_eq!(step(0, GridStep::Down), 1);
-        assert_eq!(step(3, GridStep::Down), 5);
-        assert_eq!(step(5, GridStep::Down), 7);
-        assert_eq!(step(4, GridStep::Down), 6);
-        assert_eq!(step(3, GridStep::Up), 0);
-        assert_eq!(step(6, GridStep::Up), 4);
-        assert_eq!(step(7, GridStep::Down), 7);
-        assert_eq!(step(0, GridStep::Up), 0);
-        // Nothing selected: Up and Left start at the end, Down and Right at the start.
-        assert_eq!(grid_step(&rows, None, GridStep::Up), Some(7));
-        assert_eq!(grid_step(&rows, None, GridStep::Down), Some(0));
-        assert_eq!(grid_step(&[], None, GridStep::Next), None);
-        // Columns: tiles of at least 200 px, one to four of them.
-        assert_eq!(theme_grid_columns(0.0), 1);
-        assert_eq!(theme_grid_columns(411.0), 1);
-        assert_eq!(theme_grid_columns(412.0), 2);
-        assert_eq!(theme_grid_columns(5000.0), 4);
+        assert_eq!(labels, ["Light", "Dark"]);
+        // Without a side, dark first; empty groups are left out.
+        let labels: Vec<_> = group_themes(theme_rows(&themes, None), None, &[], None)
+            .iter()
+            .map(|group| group.label)
+            .collect();
+        assert_eq!(labels, ["Dark", "Light"]);
+        assert!(group_themes(Vec::new(), Some(&current), &[], Some(true)).is_empty());
+    }
+
+    #[test]
+    fn arrows_step_through_the_list_and_stop_at_its_ends() {
+        assert_eq!(list_step(8, Some(0), true), Some(1));
+        assert_eq!(list_step(8, Some(1), false), Some(0));
+        assert_eq!(list_step(8, Some(0), false), Some(0));
+        assert_eq!(list_step(8, Some(7), true), Some(7));
+        // Nothing selected (or a stale index): forward starts at the top, back at the end.
+        assert_eq!(list_step(8, None, true), Some(0));
+        assert_eq!(list_step(8, None, false), Some(7));
+        assert_eq!(list_step(8, Some(12), false), Some(7));
+        assert_eq!(list_step(0, None, true), None);
+    }
+
+    #[test]
+    fn a_change_of_mode_moves_to_the_family_variant_last_used_on_that_side() {
+        let mut themes = sorted();
+        themes.push(lone("paper", "Paper", false));
+        let mut variants =
+            std::collections::BTreeMap::<String, crate::config::ThemeVariants>::new();
+        // As the window does: the theme left and the one shown are each remembered
+        // for their side.
+        let mut switch = |id: &str, dark: bool| -> String {
+            let current = themes.iter().find(|theme| theme.id() == id).unwrap();
+            let remembered = variants
+                .get(current.family())
+                .and_then(|variants| variants.side(dark))
+                .cloned();
+            let Some(next) = family_variant(current, dark, &themes, remembered.as_ref()) else {
+                return id.to_owned();
+            };
+            for theme in [current, next] {
+                let entry = variants.entry(theme.family().to_owned()).or_default();
+                let side = if theme.is_dark() {
+                    &mut entry.dark
+                } else {
+                    &mut entry.light
+                };
+                *side = Some(theme.theme_id().clone());
+            }
+            next.id().to_owned()
+        };
+        // Mocha → Latte → Mocha: the dark variant left comes back.
+        assert_eq!(switch("catppuccin-mocha", false), "catppuccin-latte");
+        assert_eq!(switch("catppuccin-latte", true), "catppuccin-mocha");
+        // Frappé used last on the dark side wins over Mocha.
+        assert_eq!(switch("catppuccin-frappe", false), "catppuccin-latte");
+        assert_eq!(switch("catppuccin-latte", true), "catppuccin-frappe");
+        // Already on that side: nothing moves.
+        assert_eq!(switch("catppuccin-frappe", true), "catppuccin-frappe");
+        // A dark-only theme stays dark in Light mode; a light-only one stays light.
+        assert_eq!(switch("dracula", false), "dracula");
+        assert_eq!(switch("paper", true), "paper");
+        // Several dark variants share the one light variant.
+        assert_eq!(switch("dark-glass", false), "compi-neutral-light");
+        assert_eq!(switch("compi-neutral-light", true), "dark-glass");
+        // With nothing remembered, the first variant on that side in list order.
+        let theme = |id: &str| themes.iter().find(|theme| theme.id() == id).unwrap();
+        assert_eq!(
+            family_variant(theme("catppuccin-latte"), true, &themes, None).map(|theme| theme.id()),
+            Some("catppuccin-frappe")
+        );
+        // A remembered theme outside the family or on the other side is passed over.
+        let github = ThemeId::parse("github-dark").unwrap();
+        assert_eq!(
+            family_variant(theme("catppuccin-latte"), true, &themes, Some(&github))
+                .map(|theme| theme.id()),
+            Some("catppuccin-frappe")
+        );
+        assert_eq!(
+            family_variant(theme("github-dark"), false, &themes, None).map(|theme| theme.id()),
+            Some("github-light")
+        );
     }
 }

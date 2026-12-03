@@ -240,6 +240,10 @@ registry! {
     ZoomReset, "zoom_reset", "Reset font size", Some("cmd-0"), Some("ctrl-0");
     OpenQuickAppearance, "open_quick_appearance", "Open Quick Appearance", None, None;
     OpenThemeCatalog, "open_theme_catalog", "Browse theme catalog", None, None;
+    ToggleThemeAppearance, "toggle_theme_appearance", "Toggle light/dark theme", Some("cmd-alt-t"), Some("ctrl-alt-t");
+    AppearanceSystem, "appearance_system", "Appearance: System", None, None;
+    AppearanceLight, "appearance_light", "Appearance: Light", None, None;
+    AppearanceDark, "appearance_dark", "Appearance: Dark", None, None;
     OpenSettings, "open_settings", "Open Settings", Some("cmd-,"), Some("ctrl-,");
     OpenPromptSettings, "open_prompt_settings", "Prompt settings", None, None;
     OpenNotificationSettings, "open_notification_settings", "Notification settings", None, None;
@@ -248,6 +252,7 @@ registry! {
     OpenConfiguration, "open_configuration", "Open configuration file", None, None;
     ResetClientLayout, "reset_client_layout", "Reset window layout", None, None;
     Reconnect, "reconnect", "Reconnect window", None, None;
+    RestartCompi, "restart_compi", "Restart Compi", None, None;
     RestartDaemon, "restart_daemon", "Restart daemon", None, None;
     OpenDiagnostics, "open_diagnostics", "Open diagnostics", None, None;
     OpenMonitor, "open_monitor", "Monitor", None, None;
@@ -455,12 +460,18 @@ impl Command {
             NewWindow | MoveTabToNewWindow | MoveTabToWindow | ResetClientLayout | Reconnect => {
                 CommandCategory::Window
             }
-            OpenQuickAppearance | OpenSettings | OpenPromptSettings | OpenThemeCatalog => {
-                CommandCategory::Appearance
-            }
+            OpenQuickAppearance
+            | OpenSettings
+            | OpenPromptSettings
+            | OpenThemeCatalog
+            | ToggleThemeAppearance
+            | AppearanceSystem
+            | AppearanceLight
+            | AppearanceDark => CommandCategory::Appearance,
             OpenPalette
             | OpenConfiguration
             | CheckForUpdates
+            | RestartCompi
             | RestartDaemon
             | OpenDiagnostics
             | OpenMonitor
@@ -590,8 +601,20 @@ impl Command {
             ),
             ResetClientLayout => Some("Resets this window's layout without changing your tabs."),
             Reconnect => Some("Reconnects this window without stopping your terminals."),
+            RestartCompi => Some(
+                "Closes Compi and opens it again with the same windows; your terminals keep running.",
+            ),
             RestartDaemon => Some("Stops all running terminals before restarting the server."),
             Quit => Some("Closes Compi windows; your terminals keep running."),
+            ToggleThemeAppearance => Some(
+                "Sets Appearance to Light or Dark, whichever is opposite the side shown now, for the scope Settings → Appearance shows; each theme family shows its variant for that side.",
+            ),
+            AppearanceSystem => Some(
+                "Shows each theme family's light or dark variant as the system's appearance is, for the scope Settings → Appearance shows.",
+            ),
+            AppearanceLight | AppearanceDark => Some(
+                "Shows each theme family's variant for that side, the one you used there last, for the scope Settings → Appearance shows.",
+            ),
             OpenMonitor => Some(
                 "Shows the processes running where your terminals run, with their CPU and memory.",
             ),
@@ -618,12 +641,17 @@ impl Command {
             OpenPalette => "commands actions",
             OpenQuickAppearance => "theme opacity transparency clear blur",
             OpenThemeCatalog => "themes catalog colors schemes light dark favorites",
+            ToggleThemeAppearance => "light dark appearance mode theme switch day night flip",
+            AppearanceSystem | AppearanceLight | AppearanceDark => {
+                "theme mode light dark system day night auto"
+            }
             OpenSettings => "preferences configuration appearance terminal keyboard daemon",
             OpenPromptSettings => "shell prompt oh my posh starship ps1 theme bash zsh",
             OpenNotificationSettings => "notify alert toast bell sound blocked done finished",
             TestNotification => "notify alert toast bell sound try check",
             CheckForUpdates => "update upgrade release version download install",
             OpenConfiguration => "toml edit file",
+            RestartCompi => "relaunch reopen reload frozen stuck slow lag hang",
             RestartDaemon => "server reboot",
             Reconnect => "server attach retry",
             DetachTab => "hide close keep running",
@@ -711,6 +739,10 @@ impl Command {
                 | ZoomReset
                 | OpenQuickAppearance
                 | OpenThemeCatalog
+                | ToggleThemeAppearance
+                | AppearanceSystem
+                | AppearanceLight
+                | AppearanceDark
                 | OpenSettings
                 | OpenPromptSettings
                 | OpenNotificationSettings
@@ -722,6 +754,7 @@ impl Command {
                 | OpenDiagnostics
                 | OpenMonitor
                 | OpenBrowser
+                | RestartCompi
                 | Quit
         );
         if local {

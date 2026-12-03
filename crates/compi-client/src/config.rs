@@ -23,7 +23,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     arrangement::{MAX_NAMED_PRESETS, Shape, valid_preset_name},
     font_catalog::{TerminalFontPreset, UiFontPreset},
-    theme::{BackgroundEffect, FocusIndicator, SpinnerStyle, ThemeId, WorkspaceDensity},
+    theme::{
+        AppearanceMode, BackgroundEffect, FocusIndicator, SpinnerStyle, ThemeId, WorkspaceDensity,
+    },
 };
 
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 280.0;
@@ -41,6 +43,9 @@ pub struct AppearanceSettings {
     pub transparent_background: bool,
     pub terminal_opacity: f32,
     pub background_effect: BackgroundEffect,
+    /// Which half of a theme family shows; `None` until picked, when it follows the
+    /// theme's own side (see [`AppearanceSettings::effective_mode`]).
+    pub mode: Option<AppearanceMode>,
 }
 
 impl<'de> Deserialize<'de> for AppearanceSettings {
@@ -53,6 +58,8 @@ impl<'de> Deserialize<'de> for AppearanceSettings {
             transparent_background: Option<bool>,
             terminal_opacity: f32,
             background_effect: BackgroundEffect,
+            #[serde(default)]
+            mode: Option<AppearanceMode>,
         }
         let stored = StoredAppearance::deserialize(deserializer)?;
         let terminal_theme = stored
@@ -73,6 +80,7 @@ impl<'de> Deserialize<'de> for AppearanceSettings {
             } else {
                 stored.background_effect
             },
+            mode: stored.mode,
         })
     }
 }
@@ -86,6 +94,16 @@ impl AppearanceSettings {
             &self.theme
         }
     }
+
+    /// The mode in effect: the one picked, else the side the theme is on (dark when
+    /// `theme_dark`), so a configuration from before modes keeps its colors.
+    pub fn effective_mode(&self, theme_dark: bool) -> AppearanceMode {
+        self.mode.unwrap_or(if theme_dark {
+            AppearanceMode::Dark
+        } else {
+            AppearanceMode::Light
+        })
+    }
 }
 
 impl Default for AppearanceSettings {
@@ -97,6 +115,34 @@ impl Default for AppearanceSettings {
             transparent_background: true,
             terminal_opacity: DEFAULT_TERMINAL_OPACITY,
             background_effect: BackgroundEffect::default(),
+            mode: None,
+        }
+    }
+}
+
+/// The variant last used on each side of a theme family, `[appearance.variants]`: which
+/// one a change of mode brings back.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeVariants {
+    pub dark: Option<ThemeId>,
+    pub light: Option<ThemeId>,
+}
+
+impl ThemeVariants {
+    /// The variant on the dark side when `dark`, else on the light side.
+    pub fn side(&self, dark: bool) -> Option<&ThemeId> {
+        if dark {
+            self.dark.as_ref()
+        } else {
+            self.light.as_ref()
+        }
+    }
+
+    fn side_mut(&mut self, dark: bool) -> &mut Option<ThemeId> {
+        if dark {
+            &mut self.dark
+        } else {
+            &mut self.light
         }
     }
 }
@@ -907,6 +953,10 @@ pub struct LoadedConfig {
     pub configured_appearance: AppearanceSettings,
     #[serde(default)]
     pub theme_favorites: Vec<ThemeId>,
+    /// Each theme family's last used variant per side, by family name; see
+    /// [`ThemeVariants`].
+    #[serde(default)]
+    pub theme_variants: BTreeMap<String, ThemeVariants>,
     #[serde(default)]
     pub ui_font: UiFontPreset,
     #[serde(default)]
@@ -992,6 +1042,7 @@ impl Default for LoadedConfig {
             appearance: AppearanceSettings::default(),
             configured_appearance: AppearanceSettings::default(),
             theme_favorites: Vec::new(),
+            theme_variants: BTreeMap::new(),
             ui_font: UiFontPreset::default(),
             density: WorkspaceDensity::default(),
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
@@ -1248,6 +1299,7 @@ impl LoadedConfig {
             self.appearance.theme = appearance.theme.clone();
             self.appearance.terminal_theme = appearance.terminal_theme.clone();
             self.appearance.terminal_theme_override = appearance.terminal_theme_override;
+            self.appearance.mode = appearance.mode;
             self.provenance.theme = ValueSource::Configuration;
         }
         self.appearance.terminal_opacity = appearance.terminal_opacity;
@@ -1273,6 +1325,41 @@ impl LoadedConfig {
             set_table_value(table, "favorites", toml_edit::Value::Array(favorites));
         })?;
         self.theme_favorites = unique;
+        Ok(())
+    }
+
+    /// Persist `theme` as the variant `family` last used on its side (`dark`), so a
+    /// change of mode brings it back. Nothing is written when it is already that.
+    pub fn save_theme_variant(
+        &mut self,
+        family: &str,
+        dark: bool,
+        theme: &ThemeId,
+    ) -> Result<(), String> {
+        let mut variants = self.theme_variants.get(family).cloned().unwrap_or_default();
+        if variants.side(dark) == Some(theme) {
+            return Ok(());
+        }
+        *variants.side_mut(dark) = Some(theme.clone());
+        update_appearance(&self.path, |table| {
+            let item = table
+                .entry("variants")
+                .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+            if !item.is_table() {
+                *item = toml_edit::Item::Table(toml_edit::Table::new());
+            }
+            let Some(families) = item.as_table_mut() else {
+                return;
+            };
+            let mut entry = toml_edit::InlineTable::new();
+            for (side, theme) in [("dark", &variants.dark), ("light", &variants.light)] {
+                if let Some(theme) = theme {
+                    entry.insert(side, theme.id().into());
+                }
+            }
+            set_table_value(families, family, toml_edit::Value::InlineTable(entry));
+        })?;
+        self.theme_variants.insert(family.to_owned(), variants);
         Ok(())
     }
 
@@ -1984,6 +2071,53 @@ fn apply_presentation(document: &toml::Table, loaded: &mut LoadedConfig) {
                 );
             }
         }
+        if let Some(value) = appearance.get("mode") {
+            if let Some(mode) = value.as_str().and_then(AppearanceMode::parse) {
+                loaded.appearance.mode = Some(mode);
+            } else {
+                invalid(
+                    loaded,
+                    "appearance.mode",
+                    "system, light or dark",
+                    "configuration",
+                );
+            }
+        }
+        if let Some(value) = appearance.get("variants") {
+            if let Some(families) = value.as_table() {
+                for (family, sides) in families {
+                    let mut variants = ThemeVariants::default();
+                    let parsed = sides.as_table().is_some_and(|sides| {
+                        sides.iter().all(|(side, theme)| {
+                            let slot = match side.as_str() {
+                                "dark" => &mut variants.dark,
+                                "light" => &mut variants.light,
+                                _ => return false,
+                            };
+                            *slot = theme.as_str().and_then(ThemeId::parse);
+                            slot.is_some()
+                        })
+                    });
+                    if parsed {
+                        loaded.theme_variants.insert(family.clone(), variants);
+                    } else {
+                        invalid(
+                            loaded,
+                            &format!("appearance.variants.{family}"),
+                            "a table of dark and light theme IDs",
+                            "configuration",
+                        );
+                    }
+                }
+            } else {
+                invalid(
+                    loaded,
+                    "appearance.variants",
+                    "a table of theme families",
+                    "configuration",
+                );
+            }
+        }
         if let Some(value) = appearance.get("terminal_opacity") {
             if let Some(opacity) = number(value).filter(|value| valid_terminal_opacity(*value)) {
                 loaded.appearance.terminal_opacity = opacity as f32;
@@ -2525,6 +2659,10 @@ fn save_appearance(path: &Path, appearance: &AppearanceSettings) -> Result<(), S
             "background_effect",
             appearance.background_effect.id().into(),
         );
+        // Not written until picked: a missing mode follows the theme's side.
+        if let Some(mode) = appearance.mode {
+            set_table_value(table, "mode", mode.id().into());
+        }
     })
 }
 
@@ -3547,6 +3685,7 @@ mod tests {
             transparent_background: false,
             terminal_opacity: 0.5,
             background_effect: BackgroundEffect::Opaque,
+            mode: None,
         };
         assert!(loaded.save_global_appearance(appearance).is_err());
         assert_eq!(serde_json::to_value(&loaded).unwrap(), before);
@@ -3725,6 +3864,7 @@ mod tests {
                 transparent_background: false,
                 terminal_opacity: 0.72,
                 background_effect: BackgroundEffect::Clear,
+                mode: None,
             })
             .unwrap();
         let saved = fs::read_to_string(&path).unwrap();
@@ -3732,6 +3872,13 @@ mod tests {
         assert!(saved.contains("# theme comment"));
         assert!(saved.contains("# favorites comment"));
         let document = saved.parse::<toml::Table>().unwrap();
+        // A mode never picked is never written.
+        assert!(
+            !document["appearance"]
+                .as_table()
+                .unwrap()
+                .contains_key("mode")
+        );
         assert_eq!(document["future"]["answer"].as_integer(), Some(42));
         assert_eq!(loaded.appearance.theme.id(), "dark-glass");
         assert_eq!(loaded.appearance.terminal_theme.id(), "dark-glass");
@@ -3792,6 +3939,92 @@ mod tests {
             load(Some(&path), FontOverrides::default())
                 .theme_favorites
                 .is_empty()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_appearance_mode_follows_the_theme_until_picked_and_variants_round_trip() {
+        // No key: the mode follows the theme's own side.
+        let loaded = parse(
+            "version = 1\n[appearance]\ntheme = 'catppuccin-latte'",
+            FontOverrides::default(),
+        );
+        assert_eq!(loaded.appearance.mode, None);
+        assert_eq!(
+            loaded.appearance.effective_mode(false),
+            AppearanceMode::Light
+        );
+        assert_eq!(loaded.appearance.effective_mode(true), AppearanceMode::Dark);
+        // A picked mode wins over the theme's side; a bad one is reported and ignored.
+        let loaded = parse(
+            "version = 1\n[appearance]\nmode = 'system'\n[appearance.variants]\nCatppuccin = { dark = 'catppuccin-frappe', light = 'catppuccin-latte' }\n'Rosé Pine' = { dark = 'rose-pine-moon' }\nBad = { dark = 7 }",
+            FontOverrides::default(),
+        );
+        assert_eq!(loaded.appearance.mode, Some(AppearanceMode::System));
+        assert_eq!(
+            loaded.appearance.effective_mode(false),
+            AppearanceMode::System
+        );
+        let catppuccin = &loaded.theme_variants["Catppuccin"];
+        assert_eq!(catppuccin.side(true).unwrap().id(), "catppuccin-frappe");
+        assert_eq!(catppuccin.side(false).unwrap().id(), "catppuccin-latte");
+        assert_eq!(loaded.theme_variants["Rosé Pine"].side(false), None);
+        assert!(!loaded.theme_variants.contains_key("Bad"));
+        assert!(
+            loaded
+                .diagnostics
+                .iter()
+                .any(|message| message.contains("appearance.variants.Bad"))
+        );
+        let invalid = parse(
+            "version = 1\n[appearance]\nmode = 'dusk'",
+            FontOverrides::default(),
+        );
+        assert_eq!(invalid.appearance.mode, None);
+        assert!(
+            invalid
+                .diagnostics
+                .iter()
+                .any(|message| message.contains("appearance.mode"))
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "compi-mode-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.toml");
+        fs::write(
+            &path,
+            "version = 1\n[appearance]\ntheme = 'catppuccin-mocha'\n",
+        )
+        .unwrap();
+        let mut loaded = load(Some(&path), FontOverrides::default());
+        let mut appearance = loaded.configured_appearance.clone();
+        appearance.mode = Some(AppearanceMode::Dark);
+        loaded.save_global_appearance(appearance).unwrap();
+        let mocha = ThemeId::parse("catppuccin-mocha").unwrap();
+        let latte = ThemeId::parse("catppuccin-latte").unwrap();
+        loaded
+            .save_theme_variant("Catppuccin", true, &mocha)
+            .unwrap();
+        loaded
+            .save_theme_variant("Catppuccin", false, &latte)
+            .unwrap();
+        let reloaded = load(Some(&path), FontOverrides::default());
+        assert_eq!(reloaded.appearance.mode, Some(AppearanceMode::Dark));
+        assert_eq!(reloaded.theme_variants, loaded.theme_variants);
+        assert_eq!(
+            reloaded.theme_variants["Catppuccin"],
+            ThemeVariants {
+                dark: Some(mocha),
+                light: Some(latte),
+            }
         );
         fs::remove_dir_all(root).unwrap();
     }

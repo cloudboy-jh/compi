@@ -34,6 +34,7 @@ pub(in crate::gui) mod project_settings;
 pub(in crate::gui) mod prompt;
 pub(in crate::gui) mod remote;
 pub(in crate::gui) mod settings;
+mod settings_preview;
 pub(in crate::gui) mod sidebar;
 pub(in crate::gui) mod tab_groups;
 pub(super) mod tree;
@@ -264,6 +265,11 @@ fn inherited_appearance(
         background_effect: overrides
             .background_effect
             .unwrap_or(config.configured_appearance.background_effect),
+        mode: if cli {
+            config.appearance.mode
+        } else {
+            overrides.mode.or(config.configured_appearance.mode)
+        },
     }
 }
 
@@ -316,6 +322,10 @@ fn commit_appearance_overrides(
             global,
             field == Some(AppearanceField::TerminalOverride),
         );
+        // A mode picked here; the global defaults' pick clears this window's.
+        if previous.mode != next.mode {
+            overrides.mode = if global { None } else { next.mode };
+        }
     }
     commit_override(
         &mut overrides.terminal_opacity,
@@ -463,9 +473,9 @@ pub(super) enum Overlay {
 /// `context_menu` and `tab_menu` (see `menus`); opening one closes the popup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Popup {
-    /// Settings → Appearance → Interface font.
+    /// Settings → Appearance → Fonts → Interface font.
     UiFont,
-    /// Settings → Terminal → Terminal font.
+    /// Settings → Appearance → Fonts → Terminal font.
     TerminalFont,
     /// Settings → Notifications → Show notifications.
     NotificationDelivery,
@@ -475,6 +485,22 @@ pub(super) enum Popup {
     NotificationSound,
     /// Settings → Agents → Approvals.
     ChatApproval,
+    ChatEnter,
+    ChatOpen,
+    ChatWorktree,
+    ChatAgent,
+    /// Settings → General → New tabs.
+    NewTab,
+    /// Settings → General → Shell (Windows).
+    Shell,
+    TabBarVisibility,
+    DevServer,
+    Density,
+    FocusIndicator,
+    Spinner,
+    AgentSide(compi_protocol::chat::ChatHarness),
+    ProjectAgent,
+    ProjectWorktree,
     ProjectEnvironment,
     /// The theme list's More menu.
     CatalogMenu,
@@ -1001,6 +1027,10 @@ impl CompiApp {
             opacity_drag_origin: None,
             background_effect,
             settings_scope: SettingsScope::Global,
+            system_dark: matches!(
+                window.appearance(),
+                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+            ),
             daemon_restarting: false,
             overlay: None,
             overlay_index: 0,
@@ -1085,6 +1115,14 @@ impl CompiApp {
                 this.save_state();
                 cx.notify();
             }));
+        this.subscriptions
+            .push(cx.observe_window_appearance(window, |this, window, cx| {
+                this.follow_system_appearance(window, cx);
+            }));
+        // System mode follows the system's appearance from the start.
+        cx.defer_in(window, |this, window, cx| {
+            this.follow_system_appearance(window, cx)
+        });
         this.subscriptions
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 this.notifications.window_active = window.is_window_active();
@@ -4583,6 +4621,16 @@ impl CompiApp {
             Command::OpenThemeCatalog => {
                 self.open_theme_settings(catalog::CatalogTarget::Both, window, cx)
             }
+            Command::ToggleThemeAppearance => self.toggle_theme_appearance(window, cx),
+            Command::AppearanceSystem => {
+                self.set_appearance_mode(crate::theme::AppearanceMode::System, window, cx)
+            }
+            Command::AppearanceLight => {
+                self.set_appearance_mode(crate::theme::AppearanceMode::Light, window, cx)
+            }
+            Command::AppearanceDark => {
+                self.set_appearance_mode(crate::theme::AppearanceMode::Dark, window, cx)
+            }
             Command::OpenConfiguration => {
                 let path = self.config.path.clone();
                 if !path.as_os_str().is_empty() {
@@ -4641,6 +4689,12 @@ impl CompiApp {
                     ));
                 });
             }
+            Command::RestartCompi => self.guard_unsaved(
+                unsaved::CloseScope::App,
+                unsaved::AfterUnsaved::Restart,
+                window,
+                cx,
+            ),
             Command::OpenDiagnostics => self.open_overlay(Overlay::Diagnostics, ""),
             Command::RecoverUnsavedEdits => self.list_backups(),
             Command::Quit => self.guard_unsaved(
@@ -4652,6 +4706,40 @@ impl CompiApp {
         }
         self.rebuild_layout(window, true);
         cx.notify();
+    }
+
+    /// Starts a new Compi on this window's server that opens once this process has
+    /// exited (`--after-exit`), for Restart Compi: the installation's launcher where
+    /// there is one, so the newest version opens, else this program.
+    pub(super) fn launch_after_exit(&self) -> Result<(), String> {
+        #[cfg(windows)]
+        let program = crate::taskbar::relaunch_program();
+        #[cfg(not(windows))]
+        let program = std::env::current_exe().map_err(|error| error.to_string())?;
+        let mut command = std::process::Command::new(program);
+        command
+            .arg("--after-exit")
+            .arg(std::process::id().to_string());
+        let (instance, connect) = self.target.launch_options();
+        if let Some(instance) = instance {
+            command.args(["--instance", &instance]);
+        }
+        if let Some(connect) = connect {
+            command.args(["--connect", &connect]);
+        }
+        command
+            .env_remove("COMPI_SURFACE_ID")
+            .env_remove("COMPI_SHELL_CWD")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: it outlives this process.
+            command.creation_flags(0x0000_0008 | 0x0000_0200);
+        }
+        command.spawn().map(drop).map_err(|error| error.to_string())
     }
 
     fn confirm_removal(&mut self, operation: WorkspaceMutation, title: &str, action: &'static str) {
@@ -5366,16 +5454,15 @@ impl CompiApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         record_frame_metrics();
-        // Compi's resource use draws the samples; Copy diagnostics copies them.
+        // Compi's resource use draws the samples; Copy diagnostics copies them. A sample
+        // arrives with the 500 ms poll, whose event redraws the window, so sampling never
+        // asks for frames of its own: the frame rate counts only frames something caused.
         let performance_visible = self.settings_row_shown(settings::RESOURCES_ROW)
             || self.settings_row_shown(settings::DIAGNOSTICS_ROW);
-        let sample_fps = self.state.show_fps || performance_visible;
-        self.performance_enabled
-            .store(sample_fps, Ordering::Release);
-        if sample_fps {
-            let view_id = cx.entity_id();
-            window.on_next_frame(move |_, cx| cx.notify(view_id));
-        }
+        self.performance_enabled.store(
+            self.state.show_fps || performance_visible,
+            Ordering::Release,
+        );
         if let Some(started) = self.overlay_closing_since {
             if started.elapsed() >= dialogs::overlay_close_duration() {
                 self.finish_dismiss_overlay();
@@ -8664,6 +8751,7 @@ mod tests {
             terminal_opacity: Some(0.4),
             terminal_theme_override: Some(true),
             transparent_background: Some(false),
+            mode: None,
         };
         let inherited = inherited_appearance(&config, &overrides);
         assert_eq!(inherited.theme, cli_id);
@@ -8729,6 +8817,7 @@ mod tests {
             terminal_opacity: Some(0.43),
             background_effect: Some(BackgroundEffect::Clear),
             transparent_background: Some(true),
+            mode: None,
         };
         let original = overrides.clone();
         for enabled in [false, true] {

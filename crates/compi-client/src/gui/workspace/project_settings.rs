@@ -12,8 +12,8 @@
 //! and deletes its threads, after asking; never while a tab is open in it.
 
 use super::settings::{
-    RowCx, SettingsAction, SettingsHost, Stop, Tile, choice_index, settings_card,
-    settings_group_label, share_config_change,
+    RowCx, SettingsAction, SettingsHost, Stop, settings_card, settings_group_label,
+    share_config_change,
 };
 use super::*;
 use crate::config::{ChatWorktreeMode, ProjectSettings, project_folder_key, project_from_key};
@@ -25,7 +25,6 @@ use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::rc::Rc;
 
 /// The Projects page, one row drawn as the page.
 pub(super) const PROJECTS_ROW: &str = "projects";
@@ -50,10 +49,7 @@ pub(super) enum ProjectControl {
     ChangeIcon,
     ResetIcon,
     Pin,
-    /// Left and Right step through the agents; Enter moves to the next.
-    Agent,
     Model,
-    Worktree,
     Archive,
     Remove,
 }
@@ -155,7 +151,7 @@ fn icon_detail(icon: Option<&crate::config::ProjectIcon>) -> String {
     }
 }
 
-/// What the New threads agent switch calls `agent`.
+/// What the New threads' agent menu calls `agent`.
 fn agent_label(agent: Option<ChatHarness>) -> &'static str {
     agent.map_or("Default", ChatHarness::name)
 }
@@ -512,23 +508,15 @@ impl CompiApp {
             if settings.is_some_and(|settings| settings.icon.is_some()) {
                 stops.push(action(Control::ResetIcon));
             }
-            let removable = if self.is_home_project(project) {
-                &[][..]
-            } else {
-                &[Control::Archive, Control::Remove][..]
-            };
-            stops.extend(
-                [
-                    Control::Pin,
-                    Control::Agent,
-                    Control::Model,
-                    Control::Worktree,
-                ]
-                .iter()
-                .chain(removable)
-                .copied()
-                .map(action),
-            );
+            stops.extend([
+                action(Control::Pin),
+                SettingsAction::Select(Popup::ProjectAgent),
+                action(Control::Model),
+                SettingsAction::Select(Popup::ProjectWorktree),
+            ]);
+            if !self.is_home_project(project) {
+                stops.extend([action(Control::Archive), action(Control::Remove)]);
+            }
             return stops;
         }
         let listed = self.listed_projects();
@@ -572,14 +560,6 @@ impl CompiApp {
                 if let Some(host) = self.settings_focus_host() {
                     self.back_to_projects(host);
                 }
-                return;
-            }
-            Control::Agent => {
-                self.step_project_agent(true, true, cx);
-                return;
-            }
-            Control::Worktree => {
-                self.step_project_worktree(true, true, cx);
                 return;
             }
             _ => {}
@@ -653,26 +633,6 @@ impl CompiApp {
         );
     }
 
-    /// New threads' agent from the keyboard: the next choice after the current one,
-    /// `forward` or back; Enter (`wrap`) goes round, Left and Right stop at the ends.
-    pub(super) fn step_project_agent(&mut self, forward: bool, wrap: bool, cx: &mut Context<Self>) {
-        let Some(project) = self.settings.project_selected.as_ref() else {
-            return;
-        };
-        let current = self
-            .project_settings(project)
-            .and_then(|settings| settings.agent);
-        let at = AGENT_CHOICES
-            .iter()
-            .position(|agent| *agent == current)
-            .unwrap_or(0);
-        let next = choice_index(at, AGENT_CHOICES.len(), forward, wrap);
-        if next != at {
-            let project = project.clone();
-            self.set_project_agent(&project, AGENT_CHOICES[next], cx);
-        }
-    }
-
     /// New threads in `project` start with `agent` (`None`: Settings → General's). A
     /// model picked for another agent goes.
     fn set_project_agent(
@@ -692,30 +652,6 @@ impl CompiApp {
             },
             cx,
         );
-    }
-
-    /// New threads' checkout mode from the keyboard.
-    pub(super) fn step_project_worktree(
-        &mut self,
-        forward: bool,
-        wrap: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(project) = self.settings.project_selected.as_ref() else {
-            return;
-        };
-        let current = self
-            .project_settings(project)
-            .and_then(|settings| settings.worktree);
-        let at = WORKTREE_CHOICES
-            .iter()
-            .position(|choice| *choice == current)
-            .unwrap_or(0);
-        let next = choice_index(at, WORKTREE_CHOICES.len(), forward, wrap);
-        if next != at {
-            let project = project.clone();
-            self.set_project_worktree(&project, WORKTREE_CHOICES[next], cx);
-        }
     }
 
     fn set_project_worktree(
@@ -1441,42 +1377,20 @@ impl CompiApp {
         .child(self.settings_focus_anchor(pin_focused, cx))
         .into_any_element();
 
-        // New threads: the agent, as tiles of each agent's mark after Default (General's
-        // gear beside the agent it picks now), then its model.
-        let default_agent = self.config.chat_agent;
-        let tiles = AGENT_CHOICES.map(|agent| Tile {
-            label: match agent {
-                None => format!("{} ({})", agent_label(None), default_agent.name()).into(),
-                Some(agent) => agent_label(Some(agent)).into(),
-            },
-            preview: match agent {
-                None => self
-                    .sketch_agent(default_agent)
-                    .gap_1p5()
-                    .child(controls::glyph(IconName::Settings, muted)),
-                Some(agent) => self.sketch_agent(agent),
-            },
-            picked: settings.agent == agent,
-            unavailable: None,
-        });
         let picked = project.clone();
-        let agent = self.render_tiles(
+        let agent = self.preference_select(
             row,
-            (0, action(Control::Agent)),
-            tiles,
-            Rc::new(move |this, choice, _, cx| {
-                this.set_project_agent(&picked, AGENT_CHOICES[choice], cx);
-            }),
+            Popup::ProjectAgent,
+            (&AGENT_CHOICES, settings.agent),
+            |agent| match agent {
+                Some(_) => controls::select_option(agent_label(agent)),
+                None => {
+                    controls::select_option(format!("Default ({})", self.config.chat_agent.name()))
+                }
+            },
+            move |this, agent, _, cx| this.set_project_agent(&picked, agent, cx),
             cx,
         );
-        let agent_now = settings.agent.unwrap_or(default_agent);
-        let agent_detail = match settings.agent {
-            Some(agent) => format!("New threads in this project start with {}.", agent.name()),
-            None => format!(
-                "New threads in this project start with Settings → General's Default agent, now {}.",
-                default_agent.name()
-            ),
-        };
         let model_action = action(Control::Model);
         let model_focused = self.settings_focused(row, model_action);
         let model_row = row.clone();
@@ -1491,56 +1405,21 @@ impl CompiApp {
         )
         .child(self.settings_focus_anchor(model_focused, cx))
         .into_any_element();
-        let model_detail = match &settings.model {
-            Some(model) => format!("New {} threads here start on {model}.", agent_now.name()),
-            None => format!(
-                "New {} threads here start on what {} starts on elsewhere.",
-                agent_now.name(),
-                agent_now.name()
-            ),
-        };
-        let default_worktree = self.config.chat_worktree;
-        let worktree_action = action(Control::Worktree);
-        let worktree_focused = self.settings_focused(row, worktree_action);
-        let worktree_row = row.clone();
-        let worktree_project = project.clone();
-        let worktree_options = WORKTREE_CHOICES
-            .into_iter()
-            .enumerate()
-            .map(|(index, choice)| {
-                let label = match choice {
-                    None => format!("Default ({})", default_worktree.label()),
-                    Some(mode) => mode.label().to_owned(),
-                };
-                let worktree_row = worktree_row.clone();
-                let worktree_project = worktree_project.clone();
-                controls::text_button(("project-worktree-choice", index), label)
-                    .selected(settings.worktree == choice)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.focus_settings_control(&worktree_row, worktree_action);
-                        this.set_project_worktree(&worktree_project, choice, cx);
-                        cx.notify();
-                    }))
-            });
-        let worktree_switch = controls::highlight(
-            worktree_focused,
-            controls::segmented("project-worktree", worktree_options),
+        let picked = project.clone();
+        let checkout = self.preference_select(
+            row,
+            Popup::ProjectWorktree,
+            (&WORKTREE_CHOICES, settings.worktree),
+            |choice| match choice {
+                Some(mode) => controls::select_option(mode.label()),
+                None => controls::select_option(format!(
+                    "Default ({})",
+                    self.config.chat_worktree.label()
+                )),
+            },
+            move |this, choice, _, cx| this.set_project_worktree(&picked, choice, cx),
             cx,
-        )
-        .child(self.settings_focus_anchor(worktree_focused, cx))
-        .into_any_element();
-        let worktree_detail = match settings.worktree {
-            None => format!(
-                "Follows Settings → Chat (currently {}).",
-                default_worktree.label()
-            ),
-            Some(ChatWorktreeMode::Local) => {
-                "New threads in this project default to the main checkout.".to_owned()
-            }
-            Some(ChatWorktreeMode::Worktree) => {
-                "New threads in this project default to a linked worktree.".to_owned()
-            }
-        };
+        );
 
         // Archive, and Remove from Compi.
         let archive = self.settings_control(
@@ -1601,20 +1480,20 @@ impl CompiApp {
             )))
             .child(line(self.settings_row(
                 "New threads' agent",
-                agent_detail,
+                "The agent that starts new threads in this project.".into(),
                 agent,
-                true,
+                row.compact,
             )))
             .child(line(self.settings_row(
                 "New threads' model",
-                model_detail,
+                "The model the project's agent starts with.".into(),
                 model,
                 row.compact,
             )))
             .child(line(self.settings_row(
                 "New threads' checkout",
-                worktree_detail,
-                worktree_switch,
+                "Start new threads in the main checkout or in a linked worktree.".into(),
+                checkout,
                 row.compact,
             )))
             // Home holds every tab outside a saved project: it stays.

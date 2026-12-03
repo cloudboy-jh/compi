@@ -22,6 +22,9 @@ struct Arguments {
     update_restore: Option<PathBuf>,
     update_receipt: Option<PathBuf>,
     update_receipt_token: Option<String>,
+    /// `--after-exit PID`: Restart Compi's new copy, which opens only once the old one,
+    /// process PID, has exited and let go of its windows.
+    after_exit: Option<u32>,
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
@@ -40,6 +43,7 @@ fn parse_arguments(args: impl IntoIterator<Item = String>) -> Result<Arguments, 
     let mut update_restore = None;
     let mut update_receipt = None;
     let mut update_receipt_token = None;
+    let mut after_exit = None;
     while let Some(argument) = args.next() {
         let setting = match argument.as_str() {
             "--instance" => &mut instance,
@@ -55,6 +59,7 @@ fn parse_arguments(args: impl IntoIterator<Item = String>) -> Result<Arguments, 
             "--update-restore" => &mut update_restore,
             "--update-receipt" => &mut update_receipt,
             "--update-receipt-token" => &mut update_receipt_token,
+            "--after-exit" => &mut after_exit,
             _ if !argument.starts_with('-') && working_directory.is_none() => {
                 working_directory = Some(argument);
                 continue;
@@ -68,6 +73,17 @@ fn parse_arguments(args: impl IntoIterator<Item = String>) -> Result<Arguments, 
             args.next()
                 .filter(|value| !value.is_empty() && !value.starts_with("--"))
                 .ok_or_else(|| format!("{argument} requires a value"))?,
+        );
+    }
+    let after_exit = after_exit
+        .map(|pid| {
+            pid.parse::<u32>()
+                .map_err(|_| format!("--after-exit takes a process ID, got {pid:?}"))
+        })
+        .transpose()?;
+    if after_exit.is_some() && (open.is_some() || update_restore.is_some()) {
+        return Err(
+            "--after-exit reopens Compi's windows; it takes no --open or update restore".into(),
         );
     }
     if open.is_some() && (working_directory.is_some() || connect.is_some()) {
@@ -130,6 +146,7 @@ fn parse_arguments(args: impl IntoIterator<Item = String>) -> Result<Arguments, 
         update_restore: update_restore.map(PathBuf::from),
         update_receipt: update_receipt.map(PathBuf::from),
         update_receipt_token,
+        after_exit,
     })
 }
 
@@ -159,6 +176,12 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if let Some(pid) = args.after_exit
+        && let Err(error) = wait_for_exit(pid)
+    {
+        eprintln!("Could not restart Compi: {error}");
+        std::process::exit(1);
+    }
     // Before any window claims (and so writes) its state slot, which marks an earlier user.
     compi_client::config::settle_windows_shell(args.config.as_deref());
     if let Some(path) = &args.update_restore {
@@ -263,6 +286,22 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+/// Waits up to 30 seconds for process `pid` to exit: the Compi that asked for this
+/// restart, so this one owns the windows rather than handing them back to it.
+#[cfg(any(windows, target_os = "macos"))]
+fn wait_for_exit(pid: u32) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while compi_update::process_alive(pid).map_err(|error| error.to_string())? {
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "the old Compi (process {pid}) did not exit within 30 seconds"
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Ok(())
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]

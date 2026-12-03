@@ -9,12 +9,12 @@
 //!
 //! A pane draws a one-line header (title, section icons in groups split by dividers,
 //! search). A section's page opens with its heading: its name and a line on what it
-//! covers, with the header rows (the scope switch, Monitor's Open as pane) at its right
-//! end. Then come its cards of rows, each under its group's label. The theme grid
-//! (`catalog`) leads the Appearance page in a scroll of its own and fills Advanced's
-//! terminal colors page; it previews on the real panes until the Apply / Cancel bar
-//! decides. Monitor's page is Overview's cards, drawn on the page itself.
-use super::catalog::{CatalogTarget, GridStep};
+//! covers, with the header rows (the scope switch) at its right end. Then come its
+//! cards of rows, each under its group's label. The theme grid (`catalog`) leads the
+//! Appearance page in a scroll of its own and fills Advanced's terminal colors page; it
+//! previews on the real panes until the Apply / Cancel bar decides. Monitor's page is
+//! one button to the Monitor pane.
+use super::catalog::CatalogTarget;
 use super::chat::SECONDARY_KEY;
 use super::project_settings::{PROJECTS_ROW, ProjectControl, ProjectFields};
 use super::*;
@@ -25,14 +25,14 @@ use compi_protocol::chat::{
     newer_version,
 };
 use compi_protocol::{PaneContent, Project, SettingsContent, SettingsSection, WindowsShell};
-use gpui::{Animation, AnimationExt, Entity, ease_out_quint};
+use gpui::Entity;
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
-use std::rc::Rc;
 
-/// Widest a section page grows, so controls stay near their text; a wider pane centres
-/// it.
+/// A page's widest: rows stay short enough that each control sits near its label.
 const PAGE_MAX_WIDTH: f32 = 720.0;
+/// The right-hand column every row's control sits in, so dropdowns line up down a page.
+const CONTROL_WIDTH: f32 = 200.0;
 /// The Appearance row of the theme grid.
 pub(super) const THEME_ROW: &str = "theme";
 /// Narrower than this, a pane stacks its rows: a row's control goes below its title.
@@ -43,11 +43,7 @@ const HEADER_TITLE_MIN_WIDTH: f32 = 510.0;
 const STRIP_DIVIDER_WIDTH: f32 = 9.0;
 /// The height of the header line, and of each line of section icons when they wrap.
 const HEADER_HEIGHT: f32 = 44.0;
-/// The width of a picture tile (pane density, new tabs, an agent).
-const TILE_WIDTH: f32 = 120.0;
-/// The height of a picture tile's drawing.
-const TILE_PREVIEW_HEIGHT: f32 = 58.0;
-/// The size of an agent's mark on its card and its tile.
+/// The size of an agent's mark on its card.
 const AGENT_MARK_SIZE: f32 = 24.0;
 /// The side of the square an item card's mark sits in.
 pub(super) const ITEM_MARK_TILE: f32 = 40.0;
@@ -59,12 +55,12 @@ pub(super) const PROMPT_ROW: &str = "shell-prompt";
 pub(super) const THEME_LIST_ROW: &str = "theme-list";
 /// The theme preview's Apply / Cancel bar, as one row of the keyboard order.
 pub(super) const THEME_BAR_ROW: &str = "theme-bar";
-/// Advanced's group of the configuration file and the terminal server.
-const RECOVERY_GROUP: &str = "Configuration and recovery";
+/// Advanced's first group: restarting Compi, the window's connection and the server.
+const RECOVERY_GROUP: &str = "Recovery";
 /// Advanced's group of Compi's own performance tools.
 const PERFORMANCE_GROUP: &str = "Performance";
-/// The Monitor page's Overview; while shown, Monitor's watchers run (see `monitor`).
-pub(super) const MONITOR_ROW: &str = "monitor";
+/// Advanced's group of the configuration file and the diagnostics overlay.
+const CONFIGURATION_GROUP: &str = "Configuration";
 /// Compi's own resource use; while shown, the window samples it.
 pub(super) const RESOURCES_ROW: &str = "compi-resources";
 /// Copy diagnostics, which copies those samples; while shown, the window takes them.
@@ -95,10 +91,15 @@ pub(super) enum UpdateControl {
 /// What a Settings control does when pressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SettingsAction {
+    /// Fold or unfold the focused Advanced row in its own pane.
+    ToggleAdvanced,
     /// Global defaults or this window: one switch, Left and Right or Enter flip it.
     Scope,
     /// Opens the theme list for `CatalogTarget`, in the Settings pane.
     AllThemes(CatalogTarget),
+    /// The appearance mode switch (System, Light, Dark): Left and Right move it, Enter
+    /// steps it.
+    AppearanceMode,
     /// The theme list's back control.
     ThemeBack,
     /// The theme list's search field.
@@ -129,38 +130,11 @@ pub(super) enum SettingsAction {
     FileTextSize(Command),
     /// Zoom in, out or reset of the chat text size.
     ChatTextSize(Command),
-    // Choices: one stop each, drawn as a switch or as picture tiles. Left and Right
-    // pick the one before or after (stopping at the ends), Enter the next (going round);
-    // see `CompiApp::step_choice`.
-    /// Enter while the agent works: Steer or Queue.
-    ChatEnter,
-    /// Opening a chat: in place or beside.
-    ChatOpen,
-    /// New threads in Git repos: Local or Worktree.
-    ChatWorktree,
-    /// Default agent, passing agents not installed where new chats open.
-    ChatAgent,
-    /// New tabs: Chat first or Terminal first.
-    NewTab,
-    /// When the workspace tab bar is visible.
-    TabBarVisibility,
-    /// Shell (Windows): Automatic, PowerShell or WSL.
-    Shell,
-    /// When a dev server starts.
-    DevServer,
-    /// Pane density: Comfy or Compact.
-    Density,
-    /// Focus indicator.
-    FocusIndicator,
-    /// Spinner style.
-    Spinner,
     ToggleChatAgentsBar,
     /// Copies how to install an agent installed nowhere.
     CopyInstallCommand(ChatHarness),
     /// Updates an agent's program on one side to its newest version.
     UpdateAgent(ChatHarness, AgentSide),
-    /// Which of an agent's two programs its new chats use (Ubuntu or Windows).
-    AgentSide(ChatHarness),
     OpenConfiguration,
     /// A command's shortcut, by its index in `commands::REGISTRY`: pressing it records
     /// the next keys pressed.
@@ -178,6 +152,7 @@ pub(super) enum SettingsAction {
     CopyPerformance,
     Reconnect,
     OpenDiagnostics,
+    RestartCompi,
     RestartDaemon,
     Update(UpdateControl),
     Prompt(super::prompt::PromptAction),
@@ -244,6 +219,38 @@ impl Default for SettingsScroll {
     }
 }
 
+/// A pane remembers which Advanced disclosures it opened, including while searching.
+#[derive(Default)]
+struct AdvancedGroups {
+    open: Vec<&'static str>,
+}
+
+impl AdvancedGroups {
+    fn toggle(&mut self, id: &'static str) {
+        if let Some(index) = self.open.iter().position(|open| *open == id) {
+            self.open.swap_remove(index);
+        } else {
+            self.open.push(id);
+        }
+    }
+
+    fn rows(&self, section: SettingsSection, query: &str) -> impl Iterator<Item = &'static Row> {
+        let mut folded = None;
+        rows_for(section, query).filter(move |row| {
+            let group = (row.section, row.group);
+            if row.disclosure {
+                folded = (!self.open.contains(&row.id)).then_some(group);
+                true
+            } else if folded == Some(group) {
+                false
+            } else {
+                folded = None;
+                true
+            }
+        })
+    }
+}
+
 /// One Settings pane's client state.
 struct SettingsPane {
     /// A window-local visit over this chat, rather than a daemon Settings pane.
@@ -255,16 +262,15 @@ struct SettingsPane {
     theme_search: Entity<InputState>,
     /// The search, lowercased; empty shows `section`.
     query: String,
+    advanced: AdvancedGroups,
     /// The section shown. It is sent to the daemon when it differs from `persisted`,
     /// the section the daemon last reported; `sent` is the one on its way.
     section: SettingsSection,
     persisted: SettingsSection,
     sent: Option<SettingsSection>,
     scroll: SettingsScroll,
-    /// The theme grid's own scroll, on the Appearance and terminal colors pages.
+    /// The theme list's own scroll, on the Appearance and terminal colors pages.
     grid: SettingsScroll,
-    /// How many columns the theme grid had when last drawn; Up and Down move by it.
-    grid_columns: std::cell::Cell<usize>,
     _events: gpui::Subscription,
     _theme_events: gpui::Subscription,
     /// The Projects page's search and name fields.
@@ -289,12 +295,12 @@ impl SettingsPane {
             search,
             theme_search,
             query: String::new(),
+            advanced: AdvancedGroups::default(),
             section,
             persisted: section,
             sent: None,
             scroll: SettingsScroll::default(),
             grid: SettingsScroll::default(),
-            grid_columns: std::cell::Cell::new(1),
             projects: ProjectFields::new(pane_id, window, cx),
         }
     }
@@ -375,19 +381,6 @@ pub(super) struct RowCx {
     pub(super) header: bool,
 }
 
-/// One picture tile of a choice; see `CompiApp::render_tiles`.
-pub(super) struct Tile {
-    pub(super) label: SharedString,
-    /// The drawing, which the tile sizes and frames.
-    pub(super) preview: Div,
-    pub(super) picked: bool,
-    /// Why it can't be picked, under its label; the tile shows dimmed.
-    pub(super) unavailable: Option<&'static str>,
-}
-
-/// What picking the tile of a given index does.
-pub(super) type PickTile = Rc<dyn Fn(&mut CompiApp, usize, &mut Window, &mut Context<CompiApp>)>;
-
 /// How a row draws.
 #[derive(Clone, Copy)]
 enum Draw {
@@ -410,6 +403,8 @@ pub(super) struct Row {
     /// Drawn at the right end of the page's heading line rather than in a card; search
     /// results show it as a row.
     header: bool,
+    /// The remaining settings in this group follow this Advanced trigger.
+    disclosure: bool,
     /// Whether it shows now; some rows depend on other settings.
     shown: fn(&CompiApp) -> bool,
     stops: fn(&CompiApp) -> Vec<SettingsAction>,
@@ -438,9 +433,18 @@ impl Row {
             self.group.unwrap_or(""),
             agents,
         ];
-        query
-            .split_whitespace()
-            .all(|term| fields.iter().any(|field| contains_folded(field, term)))
+        query.split_whitespace().all(|term| {
+            fields.iter().any(|field| contains_folded(field, term))
+                || match self.id {
+                    "ui-font" => UiFontPreset::ALL
+                        .iter()
+                        .any(|font| contains_folded(font.label(), term)),
+                    "terminal-font" => TerminalFontPreset::ALL
+                        .iter()
+                        .any(|font| contains_folded(font.label(), term)),
+                    _ => false,
+                }
+        })
     }
 }
 
@@ -472,6 +476,7 @@ const fn row(
         description,
         keywords,
         header: false,
+        disclosure: false,
         shown: |_| true,
         stops,
         draw: Draw::Card(render),
@@ -496,6 +501,7 @@ const fn page_row(
         description,
         keywords,
         header: false,
+        disclosure: false,
         shown: |_| true,
         stops,
         draw: Draw::Page(render),
@@ -506,6 +512,22 @@ const fn grouped(group: &'static str, row: Row) -> Row {
     Row {
         group: Some(group),
         ..row
+    }
+}
+
+const fn disclosure(id: &'static str, section: SettingsSection, group: &'static str) -> Row {
+    Row {
+        disclosure: true,
+        group: Some(group),
+        ..row(
+            id,
+            section,
+            "Advanced",
+            "Show or hide advanced settings in this group.",
+            "",
+            |_| vec![SettingsAction::ToggleAdvanced],
+            CompiApp::render_advanced_disclosure,
+        )
     }
 }
 
@@ -566,64 +588,105 @@ const fn status_row(
 
 /// Every setting, in section order and, within a section, in display order.
 static ROWS: &[Row] = &[
-    // General: how you work. Its rows are the page, with no group label.
-    row(
-        "new-tab",
-        SettingsSection::General,
-        "New tabs",
-        "What the tab strip's + and Ctrl+T open: a new thread or a shell.",
-        "chat first terminal first new tab plus ctrl+t thread shell default",
-        |_| vec![SettingsAction::NewTab],
-        |app, row, cx| app.render_new_tab_row(row, cx),
+    // General: where new work starts, then the window.
+    grouped(
+        "New work",
+        row(
+            "new-tab",
+            SettingsSection::General,
+            "New tabs",
+            if cfg!(target_os = "macos") {
+                "What + and Cmd+T open. Right-click + for the other."
+            } else {
+                "What + and Ctrl+T open. Right-click + for the other."
+            },
+            "chat first terminal first new tab plus ctrl+t thread shell default",
+            |_| vec![SettingsAction::Select(Popup::NewTab)],
+            |app, row, cx| app.render_new_tab_row(row, cx),
+        ),
     ),
-    row(
-        "tab-bar-visibility",
-        SettingsSection::General,
-        "Tab bar",
-        "Choose when the workspace tab bar is visible.",
-        "tabs tab bar strip always hover sidebar hide",
-        |_| vec![SettingsAction::TabBarVisibility],
-        |app, row, cx| app.render_tab_bar_visibility_row(row, cx),
-    ),
-    row(
-        "chat-agent",
-        SettingsSection::General,
-        "Default agent",
-        "Every new thread starts with it, unless its project picks another.",
-        "default agent harness new thread chat",
-        |_| vec![SettingsAction::ChatAgent],
-        |app, row, cx| app.render_chat_agent_row(row, cx),
+    grouped(
+        "New work",
+        row(
+            "chat-agent",
+            SettingsSection::General,
+            "Default agent",
+            "New threads use it unless the project picks another.",
+            "default agent harness new thread chat",
+            |_| vec![SettingsAction::Select(Popup::ChatAgent)],
+            |app, row, cx| app.render_chat_agent_row(row, cx),
+        ),
     ),
     shown_when(
         |_| cfg!(windows),
-        row(
-            "shell",
-            SettingsSection::General,
-            "Shell",
-            "What new tabs and splits start: picked for their folder, Windows PowerShell or WSL. Compi runs commands meant for the other shell there either way.",
-            "powershell wsl linux bash windows default distribution automatic",
-            |_| vec![SettingsAction::Shell],
-            |app, row, cx| app.render_shell_row(row, cx),
+        grouped(
+            "New work",
+            row(
+                "shell",
+                SettingsSection::General,
+                "Shell",
+                "Automatic picks WSL in Linux folders, PowerShell elsewhere.",
+                "powershell wsl linux bash windows default distribution automatic",
+                |app| {
+                    app.windows_shell()
+                        .map(|_| SettingsAction::Select(Popup::Shell))
+                        .into_iter()
+                        .collect()
+                },
+                |app, row, cx| app.render_shell_row(row, cx),
+            ),
         ),
     ),
-    row(
-        "confirm-close",
-        SettingsSection::General,
-        "Confirm before closing",
-        "Ask before closing a tab or pane ends its processes. Off: one click closes.",
-        "close closing end process prompt",
-        |_| vec![SettingsAction::ToggleConfirmClose],
-        |app, row, cx| {
-            app.render_toggle_row(
-                row,
-                app.config.confirm_close,
-                SettingsAction::ToggleConfirmClose,
-                row_description("confirm-close"),
-                cx,
-            )
-        },
+    grouped(
+        "Window",
+        row(
+            "tab-bar-visibility",
+            SettingsSection::General,
+            "Tab bar",
+            "Always, on hover, or never; the sidebar still lists every tab.",
+            "tabs tab bar strip always on hover sidebar only hide",
+            |_| vec![SettingsAction::Select(Popup::TabBarVisibility)],
+            |app, row, cx| app.render_tab_bar_visibility_row(row, cx),
+        ),
     ),
-    // Terminal.
+    grouped(
+        "Window",
+        row(
+            "confirm-close",
+            SettingsSection::General,
+            "Confirm before closing",
+            "Ask before closing a tab or pane with running processes.",
+            "close closing end process prompt",
+            |_| vec![SettingsAction::ToggleConfirmClose],
+            |app, row, cx| {
+                app.render_toggle_row(
+                    row,
+                    app.config.confirm_close,
+                    SettingsAction::ToggleConfirmClose,
+                    row_description("confirm-close"),
+                    cx,
+                )
+            },
+        ),
+    ),
+    // Terminal: the prompt and its preview first, then the shell and dev servers.
+    grouped(
+        "Prompt",
+        row(
+            PROMPT_ROW,
+            SettingsSection::Terminal,
+            "Shell prompt",
+            "Choose an Oh My Posh or Starship prompt for Compi's shells.",
+            "oh my posh starship ps1 theme bash zsh wsl distribution history restore",
+            |app| {
+                app.prompt_actions()
+                    .into_iter()
+                    .map(SettingsAction::Prompt)
+                    .collect()
+            },
+            |app, row, cx| app.render_prompt_group(row, cx),
+        ),
+    ),
     grouped(
         "Shell",
         row(
@@ -666,173 +729,51 @@ static ROWS: &[Row] = &[
         ),
     ),
     grouped(
-        "Font",
-        row(
-            "terminal-font",
-            SettingsSection::Terminal,
-            "Terminal font",
-            "Terminal and editor text.",
-            "typeface family monospace",
-            |_| vec![SettingsAction::Select(Popup::TerminalFont)],
-            |app, row, cx| {
-                app.settings_row(
-                    row.title,
-                    row_description(row.row).into(),
-                    app.render_font_select(row, Popup::TerminalFont, cx),
-                    row.compact,
-                )
-            },
-        ),
-    ),
-    grouped(
-        "Font",
-        row(
-            "font-size",
-            SettingsSection::Terminal,
-            "Font size",
-            "Zooms terminal text in every window. Files follow it unless File text size is set.",
-            "zoom scale bigger smaller larger text line height",
-            |_| {
-                vec![
-                    SettingsAction::FontSize(Command::ZoomOut),
-                    SettingsAction::FontSize(Command::ZoomIn),
-                    SettingsAction::FontSize(Command::ZoomReset),
-                ]
-            },
-            |app, row, cx| {
-                app.render_size_row(row, app.font_settings.size, SettingsAction::FontSize, cx)
-            },
-        ),
-    ),
-    grouped(
-        "Font",
-        row(
-            "file-text-size",
-            SettingsSection::Terminal,
-            "File text size",
-            "Editors, diffs, Markdown and folder trees in every window. Reset follows the font size.",
-            "zoom scale bigger smaller larger font editor diff markdown files changes",
-            |_| {
-                vec![
-                    SettingsAction::FileTextSize(Command::ZoomOut),
-                    SettingsAction::FileTextSize(Command::ZoomIn),
-                    SettingsAction::FileTextSize(Command::ZoomReset),
-                ]
-            },
-            |app, row, cx| {
-                app.render_size_row(row, app.file_text_size(), SettingsAction::FileTextSize, cx)
-            },
-        ),
-    ),
-    grouped(
-        "Font",
-        row(
-            "custom-typography",
-            SettingsSection::Terminal,
-            "Custom typography",
-            "Set a custom font, line height or fallback fonts in the configuration file.",
-            "toml config",
-            |_| vec![SettingsAction::OpenConfiguration],
-            |app, row, cx| {
-                app.render_button_row(
-                    row,
-                    row_description("custom-typography").into(),
-                    "Edit configuration",
-                    SettingsAction::OpenConfiguration,
-                    false,
-                    cx,
-                )
-            },
-        ),
-    ),
-    grouped(
         "Dev servers",
         row(
             "dev-server",
             SettingsSection::Terminal,
             "When a dev server starts",
-            "What a terminal does once a local address it printed, such as localhost:5173, answers.",
-            "localhost browser web page preview open card automatically vite npm port http",
-            |_| vec![SettingsAction::DevServer],
+            "Choose what happens when a local server started in a terminal is ready to open.",
+            "localhost browser web page preview offer to open automatically do nothing card vite npm port http",
+            |_| vec![SettingsAction::Select(Popup::DevServer)],
             |app, row, cx| app.render_dev_server_row(row, cx),
         ),
     ),
-    grouped(
-        "Prompt",
-        row(
-            PROMPT_ROW,
-            SettingsSection::Terminal,
-            "Shell prompt",
-            "Choose an Oh My Posh or Starship prompt for Compi's shells.",
-            "oh my posh starship ps1 theme bash zsh wsl distribution history restore",
-            |app| {
-                app.prompt_actions()
-                    .into_iter()
-                    .map(SettingsAction::Prompt)
-                    .collect()
-            },
-            |app, row, cx| app.render_prompt_group(row, cx),
-        ),
-    ),
-    // Chat.
-    grouped(
-        "Messages",
-        row(
-            "chat-text-size",
-            SettingsSection::Chat,
-            "Text size",
-            "Agent chats, with their cards and composer, in every window.",
-            "zoom scale bigger smaller larger font agent",
-            |_| {
-                vec![
-                    SettingsAction::ChatTextSize(Command::ZoomOut),
-                    SettingsAction::ChatTextSize(Command::ZoomIn),
-                    SettingsAction::ChatTextSize(Command::ZoomReset),
-                ]
-            },
-            |app, row, cx| {
-                app.render_size_row(
-                    row,
-                    app.config.chat_text_size,
-                    SettingsAction::ChatTextSize,
-                    cx,
-                )
-            },
-        ),
-    ),
+    // Chat: what Enter does, then where threads open.
     grouped(
         "Messages",
         row(
             "chat-enter",
             SettingsSection::Chat,
             "Enter while the agent works",
-            "Whether Enter steers the running turn or queues the message for after it.",
-            "steer queue send key ctrl cmd turn message composer agent",
-            |_| vec![SettingsAction::ChatEnter],
+            "Steer sends into the running turn; Queue waits for it to finish.",
+            "steer queue send key ctrl cmd turn messages composer agent",
+            |_| vec![SettingsAction::Select(Popup::ChatEnter)],
             |app, row, cx| app.render_chat_enter_row(row, cx),
         ),
     ),
     grouped(
-        "Opening",
+        "Threads",
         row(
             "chat-open",
             SettingsSection::Chat,
             "Opening a chat",
-            "Where New chat and compi chat open a chat from a terminal: in place of its shell or beside it.",
-            "split pane beside in place shell view palette agent",
-            |_| vec![SettingsAction::ChatOpen],
+            "Over the terminal it starts from, or in a split beside it.",
+            "split pane beside in place shell view palette agent new chat compi chat",
+            |_| vec![SettingsAction::Select(Popup::ChatOpen)],
             |app, row, cx| app.render_chat_open_row(row, cx),
         ),
     ),
     grouped(
-        "Worktrees",
+        "Threads",
         row(
             "chat-worktree",
             SettingsSection::Chat,
             "New threads in Git repos",
-            "Whether new threads default to the main checkout or a linked worktree under ~/.compi/worktrees.",
-            "worktree branch isolate parallel checkout local git thread",
-            |_| vec![SettingsAction::ChatWorktree],
+            "The main checkout, or a worktree under ~/.compi/worktrees.",
+            "worktrees branch isolate parallel checkout local git thread",
+            |_| vec![SettingsAction::Select(Popup::ChatWorktree)],
             |app, row, cx| app.render_chat_worktree_row(row, cx),
         ),
     ),
@@ -851,19 +792,19 @@ static ROWS: &[Row] = &[
         ),
     ),
     grouped(
-        "Permissions",
+        "Agent behavior",
         row(
             "chat-approval",
             SettingsSection::Agents,
             "Approvals",
             "How the agent asks before it runs tools. Applies to new chats and chats that start again.",
-            "approval permission ask allow edits everything yolo tools agent",
+            "approval permissions ask allow edits everything yolo tools agent",
             |_| vec![SettingsAction::Select(Popup::ChatApproval)],
             |app, row, cx| app.render_chat_approval_row(row, cx),
         ),
     ),
     grouped(
-        "OMP",
+        "Agent behavior",
         row(
             "chat-agents-bar",
             SettingsSection::Agents,
@@ -912,16 +853,18 @@ static ROWS: &[Row] = &[
             SettingsSection::Appearance,
             "Current theme",
             "The color theme of the interface and terminals.",
-            "colors color scheme dark light catalog browse favorites",
+            "colors color scheme dark light system mode appearance catalog browse favorites",
             |app| {
                 if app
                     .theme_catalog
                     .as_ref()
                     .is_some_and(|catalog| catalog.target == CatalogTarget::Both)
                 {
-                    theme_grid_stops()
+                    let mut stops = vec![SettingsAction::AppearanceMode];
+                    stops.extend(theme_grid_stops());
+                    stops
                 } else {
-                    vec![SettingsAction::AllThemes(CatalogTarget::Both)]
+                    theme_row_stops()
                 }
             },
             |app, row, cx| app.render_theme_row(row, cx),
@@ -955,7 +898,7 @@ static ROWS: &[Row] = &[
             "opacity",
             SettingsSection::Appearance,
             "Opacity",
-            "How much of the desktop shows through.",
+            "How much of the desktop shows through a transparent background.",
             "transparency translucent",
             |app| {
                 if app.scoped_appearance().transparent_background {
@@ -973,7 +916,7 @@ static ROWS: &[Row] = &[
             "blur",
             SettingsSection::Appearance,
             "Blur background",
-            "Soften what's behind the window.",
+            "Soften what's visible through a transparent background.",
             "transparency translucent glass acrylic",
             |app| {
                 if app.scoped_appearance().transparent_background {
@@ -996,12 +939,12 @@ static ROWS: &[Row] = &[
                 } else {
                     app.settings_row(
                         row.title,
-                        "Needs a transparent background.".into(),
+                        row_description(row.row).into(),
                         div()
                             .opacity(0.45)
                             .child(controls::switch((row.row, 0_usize), blurred).label(row.title))
                             .into_any_element(),
-                        false,
+                        row.compact,
                     )
                 }
             },
@@ -1032,13 +975,13 @@ static ROWS: &[Row] = &[
         ),
     ),
     grouped(
-        "Text",
+        "Fonts",
         row(
             "ui-font",
             SettingsSection::Appearance,
             "Interface font",
             "Sidebar, tabs, menus and Settings.",
-            "typeface family ui",
+            "typeface family ui text",
             |_| vec![SettingsAction::Select(Popup::UiFont)],
             |app, row, cx| {
                 app.settings_row(
@@ -1051,6 +994,112 @@ static ROWS: &[Row] = &[
         ),
     ),
     grouped(
+        "Fonts",
+        row(
+            "terminal-font",
+            SettingsSection::Appearance,
+            "Terminal font",
+            "Typeface for terminals and file editors in every window.",
+            "typeface family monospace",
+            |_| vec![SettingsAction::Select(Popup::TerminalFont)],
+            |app, row, cx| {
+                app.settings_row(
+                    row.title,
+                    row_description(row.row).into(),
+                    app.render_font_select(row, Popup::TerminalFont, cx),
+                    row.compact,
+                )
+            },
+        ),
+    ),
+    grouped(
+        "Fonts",
+        row(
+            "font-size",
+            SettingsSection::Appearance,
+            "Terminal text size",
+            "Size of terminal text in every window. Files use this size by default.",
+            "font size zoom scale bigger smaller larger text line height",
+            |_| {
+                vec![
+                    SettingsAction::FontSize(Command::ZoomOut),
+                    SettingsAction::FontSize(Command::ZoomIn),
+                    SettingsAction::FontSize(Command::ZoomReset),
+                ]
+            },
+            |app, row, cx| {
+                app.render_size_row(row, app.font_settings.size, SettingsAction::FontSize, cx)
+            },
+        ),
+    ),
+    grouped(
+        "Fonts",
+        row(
+            "file-text-size",
+            SettingsSection::Appearance,
+            "File text size",
+            "Size of editors, diffs, Markdown and file lists. Reset uses the terminal text size.",
+            "zoom scale bigger smaller larger font editor diff markdown files changes",
+            |_| {
+                vec![
+                    SettingsAction::FileTextSize(Command::ZoomOut),
+                    SettingsAction::FileTextSize(Command::ZoomIn),
+                    SettingsAction::FileTextSize(Command::ZoomReset),
+                ]
+            },
+            |app, row, cx| {
+                app.render_size_row(row, app.file_text_size(), SettingsAction::FileTextSize, cx)
+            },
+        ),
+    ),
+    grouped(
+        "Fonts",
+        row(
+            "chat-text-size",
+            SettingsSection::Appearance,
+            "Chat text size",
+            "Size of chat messages, tool cards and the composer in every window.",
+            "zoom scale bigger smaller larger font agent",
+            |_| {
+                vec![
+                    SettingsAction::ChatTextSize(Command::ZoomOut),
+                    SettingsAction::ChatTextSize(Command::ZoomIn),
+                    SettingsAction::ChatTextSize(Command::ZoomReset),
+                ]
+            },
+            |app, row, cx| {
+                app.render_size_row(
+                    row,
+                    app.config.chat_text_size,
+                    SettingsAction::ChatTextSize,
+                    cx,
+                )
+            },
+        ),
+    ),
+    disclosure("advanced-fonts", SettingsSection::Appearance, "Fonts"),
+    grouped(
+        "Fonts",
+        row(
+            "custom-typography",
+            SettingsSection::Appearance,
+            "Custom typography",
+            "Set a custom font, line height or fallback fonts in the configuration file.",
+            "toml config",
+            |_| vec![SettingsAction::OpenConfiguration],
+            |app, row, cx| {
+                app.render_button_row(
+                    row,
+                    row_description("custom-typography").into(),
+                    "Edit configuration",
+                    SettingsAction::OpenConfiguration,
+                    false,
+                    cx,
+                )
+            },
+        ),
+    ),
+    grouped(
         "Layout",
         row(
             "density",
@@ -1058,7 +1107,7 @@ static ROWS: &[Row] = &[
             "Pane density",
             "Rounded panes with gaps between them, or edge to edge.",
             "comfy compact gaps spacing islands",
-            |_| vec![SettingsAction::Density],
+            |_| vec![SettingsAction::Select(Popup::Density)],
             |app, row, cx| app.render_density_row(row, cx),
         ),
     ),
@@ -1135,6 +1184,11 @@ static ROWS: &[Row] = &[
         |_| vec![SettingsAction::Metadata(2)],
         |app, row, cx| app.render_metadata_row(row, 2, cx),
     ),
+    disclosure(
+        "advanced-tab-details",
+        SettingsSection::Appearance,
+        "Tab details",
+    ),
     metadata_row(
         "metadata-dimensions",
         "Dimensions",
@@ -1143,26 +1197,26 @@ static ROWS: &[Row] = &[
         |app, row, cx| app.render_metadata_row(row, 3, cx),
     ),
     grouped(
-        "Focus",
+        "Focus and motion",
         row(
             "focus-indicator",
             SettingsSection::Appearance,
             "Focus indicator",
             "How the focused pane is marked: marker, outline, dim or none.",
             "marker outline dim focused pane",
-            |_| vec![SettingsAction::FocusIndicator],
+            |_| vec![SettingsAction::Select(Popup::FocusIndicator)],
             |app, row, cx| app.render_focus_indicator_row(row, cx),
         ),
     ),
     grouped(
-        "Motion",
+        "Focus and motion",
         row(
             "spinner",
             SettingsSection::Appearance,
             "Spinner",
             "How running work shows in chats, tool calls and busy buttons.",
             "loading busy working animation spokes arc grid braille",
-            |_| vec![SettingsAction::Spinner],
+            |_| vec![SettingsAction::Select(Popup::Spinner)],
             |app, row, cx| app.render_spinner_row(row, cx),
         ),
     ),
@@ -1323,24 +1377,24 @@ static ROWS: &[Row] = &[
         |_| vec![SettingsAction::ProgramStatus(2)],
         |app, row, cx| app.render_status_row(row, 2, cx),
     ),
-    // Monitor.
-    in_header(row(
+    // Monitor: one button to the Monitor pane, which holds the readings.
+    row(
         "monitor-open",
         SettingsSection::Monitor,
-        "Open as pane",
-        "Open Monitor in a pane, with its processes and each resource's history.",
-        "monitor pane open processes task manager",
-        |_| vec![SettingsAction::OpenMonitor],
-        |app, row, cx| app.render_open_monitor_row(row, cx),
-    )),
-    page_row(
-        MONITOR_ROW,
-        SettingsSection::Monitor,
         "Monitor",
-        "The host's CPU, memory, GPU, disk and network, and the apps using its memory.",
-        "monitor overview cpu memory gpu graphics disk network processes apps usage activity",
-        |_| Vec::new(),
-        |app, _, width, cx| app.render_settings_monitor(width, cx),
+        "Every process on this computer and what it uses: CPU, memory, GPU, disk and network.",
+        "monitor pane open processes task manager cpu memory gpu graphics disk network apps usage activity",
+        |_| vec![SettingsAction::OpenMonitor],
+        |app, row, cx| {
+            app.render_button_row(
+                row,
+                row_description(row.row).into(),
+                "Open Monitor",
+                SettingsAction::OpenMonitor,
+                false,
+                cx,
+            )
+        },
     ),
     // Updates: Compi's own card, the notes, the switches, then Advanced.
     grouped(
@@ -1450,7 +1504,8 @@ static ROWS: &[Row] = &[
             |app, row, cx| app.render_update_advanced(row, cx),
         ),
     ),
-    // Advanced.
+    // Advanced: recovery first, so a misbehaving Compi is one click from a restart; then
+    // Compi's own performance, the configuration file, and terminal colors.
     in_header(row(
         "advanced-scope",
         SettingsSection::Advanced,
@@ -1461,22 +1516,74 @@ static ROWS: &[Row] = &[
         |app, row, cx| app.render_scope_row(row, cx),
     )),
     grouped(
-        "Colors",
+        RECOVERY_GROUP,
         row(
-            "terminal-colors",
+            "restart-compi",
             SettingsSection::Advanced,
-            "Terminal colors",
-            "Override the theme's terminal colors; colors set by programs stay unchanged.",
-            "theme palette ansi override follow",
-            |app| {
-                let mut stops = Vec::with_capacity(2);
-                if app.scoped_appearance().terminal_theme_override {
-                    stops.push(SettingsAction::FollowTheme);
-                }
-                stops.push(SettingsAction::AllThemes(CatalogTarget::Terminal));
-                stops
+            "Restart Compi",
+            "Closes Compi and opens it again with the same windows. Your terminals keep running.",
+            "relaunch reopen reload frozen stuck slow lag hang",
+            |_| vec![SettingsAction::RestartCompi],
+            |app, row, cx| {
+                app.render_button_row(
+                    row,
+                    row_description(row.row).into(),
+                    "Restart Compi",
+                    SettingsAction::RestartCompi,
+                    false,
+                    cx,
+                )
             },
-            |app, row, cx| app.render_terminal_colors_row(row, cx),
+        ),
+    ),
+    grouped(
+        RECOVERY_GROUP,
+        row(
+            "connection",
+            SettingsSection::Advanced,
+            "Reconnect window",
+            "Connects this window to the terminal server again. Nothing stops.",
+            "reconnect daemon server attach retry",
+            |_| vec![SettingsAction::Reconnect],
+            |app, row, cx| {
+                app.render_button_row(
+                    row,
+                    row_description(row.row).into(),
+                    "Reconnect",
+                    SettingsAction::Reconnect,
+                    false,
+                    cx,
+                )
+            },
+        ),
+    ),
+    disclosure(
+        "advanced-recovery",
+        SettingsSection::Advanced,
+        RECOVERY_GROUP,
+    ),
+    grouped(
+        RECOVERY_GROUP,
+        row(
+            "restart-daemon",
+            SettingsSection::Advanced,
+            "Restart terminal server",
+            "Restart the terminal server; running terminals stop.",
+            "daemon server restart stop terminals",
+            |_| vec![SettingsAction::RestartDaemon],
+            |app, row, cx| app.render_restart_daemon_row(row, cx),
+        ),
+    ),
+    grouped(
+        PERFORMANCE_GROUP,
+        row(
+            RESOURCES_ROW,
+            SettingsSection::Advanced,
+            "Resource use",
+            "CPU and memory of Compi's window and of its terminal server.",
+            "cpu memory resources usage handles",
+            |_| Vec::new(),
+            |app, row, _| app.render_compi_resources(row.compact),
         ),
     ),
     grouped(
@@ -1499,17 +1606,10 @@ static ROWS: &[Row] = &[
             },
         ),
     ),
-    grouped(
+    disclosure(
+        "advanced-performance",
+        SettingsSection::Advanced,
         PERFORMANCE_GROUP,
-        row(
-            RESOURCES_ROW,
-            SettingsSection::Advanced,
-            "Compi's resource use",
-            "Frame rate, CPU and memory of Compi and its terminal server, and renderer caches.",
-            "fps frames cpu memory renderer cache resources usage",
-            |_| Vec::new(),
-            |app, _, _| app.render_compi_resources(),
-        ),
     ),
     grouped(
         PERFORMANCE_GROUP,
@@ -1550,11 +1650,11 @@ static ROWS: &[Row] = &[
         ),
     ),
     grouped(
-        RECOVERY_GROUP,
+        CONFIGURATION_GROUP,
         row(
             "configuration",
             SettingsSection::Advanced,
-            "Configuration",
+            "Configuration file",
             "Settings as a TOML file, including some found only there.",
             "toml config file edit",
             |_| vec![SettingsAction::OpenConfiguration],
@@ -1571,40 +1671,19 @@ static ROWS: &[Row] = &[
         ),
     ),
     grouped(
-        RECOVERY_GROUP,
-        row(
-            "connection",
-            SettingsSection::Advanced,
-            "Connection",
-            "Reconnect without stopping running processes.",
-            "reconnect daemon server",
-            |_| vec![SettingsAction::Reconnect],
-            |app, row, cx| {
-                app.render_button_row(
-                    row,
-                    row_description("connection").into(),
-                    "Reconnect",
-                    SettingsAction::Reconnect,
-                    false,
-                    cx,
-                )
-            },
-        ),
-    ),
-    grouped(
-        RECOVERY_GROUP,
+        CONFIGURATION_GROUP,
         row(
             "diagnostics",
             SettingsSection::Advanced,
-            "Diagnostics",
-            "Inspect connection and rendering details.",
-            "debug connection rendering",
+            "Connection details",
+            "The window's connection, server and rendering details, for a bug report.",
+            "debug connection rendering diagnostics",
             |_| vec![SettingsAction::OpenDiagnostics],
             |app, row, cx| {
                 app.render_button_row(
                     row,
                     row_description("diagnostics").into(),
-                    "Open diagnostics",
+                    "Show details",
                     SettingsAction::OpenDiagnostics,
                     false,
                     cx,
@@ -1613,15 +1692,22 @@ static ROWS: &[Row] = &[
         ),
     ),
     grouped(
-        RECOVERY_GROUP,
+        "Colors",
         row(
-            "restart-daemon",
+            "terminal-colors",
             SettingsSection::Advanced,
-            "Restart daemon",
-            "Restart the terminal server; running terminals stop.",
-            "daemon server restart stop terminals",
-            |_| vec![SettingsAction::RestartDaemon],
-            |app, row, cx| app.render_restart_daemon_row(row, cx),
+            "Terminal colors",
+            "Override the theme's terminal colors; colors set by programs stay unchanged.",
+            "theme palette ansi override follow",
+            |app| {
+                let mut stops = Vec::with_capacity(2);
+                if app.scoped_appearance().terminal_theme_override {
+                    stops.push(SettingsAction::FollowTheme);
+                }
+                stops.push(SettingsAction::AllThemes(CatalogTarget::Terminal));
+                stops
+            },
+            |app, row, cx| app.render_terminal_colors_row(row, cx),
         ),
     ),
 ];
@@ -1633,7 +1719,8 @@ pub(super) fn row_description(id: &str) -> &'static str {
         .map_or("", |row| row.description)
 }
 
-/// The theme grid's keyboard order: its search, filter, More, the tiles, the star.
+/// The theme list's keyboard order below its title line: its search, filter, More, the
+/// rows, the star.
 fn theme_grid_stops() -> Vec<SettingsAction> {
     vec![
         SettingsAction::ThemeSearch,
@@ -1641,6 +1728,15 @@ fn theme_grid_stops() -> Vec<SettingsAction> {
         SettingsAction::ThemeMore,
         SettingsAction::ThemeList,
         SettingsAction::ThemeFavorite,
+    ]
+}
+
+/// The Theme row's stops where it is drawn without the list (search results, Quick
+/// Appearance): the mode switch, then Change.
+fn theme_row_stops() -> Vec<SettingsAction> {
+    vec![
+        SettingsAction::AppearanceMode,
+        SettingsAction::AllThemes(CatalogTarget::Both),
     ]
 }
 
@@ -1669,8 +1765,9 @@ fn rows_for(section: SettingsSection, query: &str) -> impl Iterator<Item = &'sta
     let searching = !query.trim().is_empty();
     ROWS.iter().filter(move |row| {
         if searching {
-            row.matches(query)
-                || (row.id == COMMANDS_ROW && commands::search(query).next().is_some())
+            !row.disclosure
+                && (row.matches(query)
+                    || (row.id == COMMANDS_ROW && commands::search(query).next().is_some()))
         } else {
             row.section == section
         }
@@ -1763,31 +1860,17 @@ fn side_name(distribution: Option<&str>, side: AgentSide) -> &str {
 /// The line under `section`'s heading: what its page covers.
 fn section_summary(section: SettingsSection) -> &'static str {
     match section {
-        SettingsSection::General => {
-            "How you work: what new tabs open, which agent new threads use, the shell, and \
-             closing."
-        }
-        SettingsSection::Terminal => "Starting folder, font, dev servers, prompt and shell.",
-        SettingsSection::Chat => "How agent chats look and behave.",
-        SettingsSection::Agents => {
-            "Every agent: where it is installed and its version, and how agents ask before \
-             they run tools."
-        }
+        SettingsSection::General => "Where new work starts and how it closes.",
+        SettingsSection::Terminal => "Your prompt, where shells start and what dev servers do.",
+        SettingsSection::Chat => "Where threads open and what Enter does while an agent works.",
+        SettingsSection::Agents => "Which agents are installed, and how they ask before acting.",
         SettingsSection::Projects => "Saved folders and their settings.",
-        SettingsSection::Appearance => {
-            "Theme, window, interface font, pane layout, tab details and focus."
-        }
-        SettingsSection::Keyboard => {
-            "Click a shortcut, then press the new keys. Escape cancels; Backspace leaves the \
-             command without one."
-        }
-        SettingsSection::Notifications => {
-            "When and where Compi tells you a program needs you, and where program status \
-             shows."
-        }
+        SettingsSection::Appearance => "Theme, window, fonts and pane layout.",
+        SettingsSection::Keyboard => "Click a shortcut, then press the new keys.",
+        SettingsSection::Notifications => "When Compi tells you a program needs you.",
         SettingsSection::Monitor => "This computer's processes and what they use.",
         SettingsSection::Updates => "Compi's version, what's new and how it updates.",
-        SettingsSection::Advanced => "Terminal colors and performance details.",
+        SettingsSection::Advanced => "Recovery, performance, the configuration file and colors.",
     }
 }
 
@@ -1812,18 +1895,7 @@ fn focus_order(
     order
 }
 
-/// The choice after (`forward`) or before `index` of `count`: at the ends it stays, or
-/// with `wrap` goes round.
-pub(super) fn choice_index(index: usize, count: usize, forward: bool, wrap: bool) -> usize {
-    match (forward, wrap) {
-        (true, true) => (index + 1) % count,
-        (true, false) => (index + 1).min(count - 1),
-        (false, true) => (index + count - 1) % count,
-        (false, false) => index.saturating_sub(1),
-    }
-}
-
-/// Shell's choices, in the order its tiles show them.
+/// Shell's choices, in the order its dropdown lists them.
 const WINDOWS_SHELLS: [WindowsShell; 3] = [
     WindowsShell::Automatic,
     WindowsShell::PowerShell,
@@ -1948,32 +2020,32 @@ fn theme_search_events(
 impl CompiApp {
     /// The rows the Settings pane `pane` shows now.
     fn pane_rows(&self, pane: &SettingsPane) -> Vec<&'static Row> {
-        rows_for(pane.section, &pane.query)
+        pane.advanced
+            .rows(pane.section, &pane.query)
             .filter(|row| (row.shown)(self))
             .collect()
     }
 
-    /// The Appearance rows Quick Appearance shows now: the scope and Window, then the
-    /// theme's way on to Settings.
+    /// The Appearance rows Quick Appearance shows now, in page order: the scope (on its
+    /// title line), the theme, then Window.
     fn quick_rows(&self) -> Vec<&'static Row> {
-        let mut rows: Vec<_> = rows_for(SettingsSection::Appearance, "")
+        rows_for(SettingsSection::Appearance, "")
             .filter(|row| quick(row) && (row.shown)(self))
-            .collect();
-        rows.sort_by_key(|row| row.id == THEME_ROW);
-        rows
+            .collect()
     }
 
     /// The keyboard order where `host` draws.
     fn settings_order(&self, host: &SettingsHost) -> Vec<Stop> {
         let pane_id = match host {
             SettingsHost::Quick => {
-                // Quick Appearance draws the theme as one button on to Settings.
+                // Quick Appearance draws the theme as the mode switch and the theme in
+                // effect with its Change, never the list.
                 let rows = self.quick_rows();
                 let mut order = focus_order(
                     false,
                     rows.iter().map(|row| {
                         if row.id == THEME_ROW {
-                            (row.id, vec![SettingsAction::AllThemes(CatalogTarget::Both)])
+                            (row.id, theme_row_stops())
                         } else {
                             (row.id, (row.stops)(self))
                         }
@@ -3002,12 +3074,6 @@ impl CompiApp {
             SettingsHost::Pane(pane) => Some(pane.clone()),
             SettingsHost::Quick => None,
         };
-        // A choice's Left and Right pick the one before or after.
-        if let ("left" | "right", Some(Stop::Control { action, .. })) = (key.key.as_str(), current)
-            && self.step_choice(action, key.key == "right", false, window, cx)
-        {
-            return true;
-        }
         let next = match (key.key.as_str(), current) {
             (
                 "up" | "down" | "home" | "end",
@@ -3026,20 +3092,8 @@ impl CompiApp {
                     ..
                 }),
             ) => {
-                // Arrows move the preview across the grid: a tile, or a row of them.
-                let columns = pane
-                    .as_ref()
-                    .and_then(|pane| self.settings.panes.get(pane))
-                    .map_or(1, |ui| ui.grid_columns.get());
-                self.move_catalog_selection(
-                    match key.key.as_str() {
-                        "up" => GridStep::Up,
-                        "down" => GridStep::Down,
-                        "left" => GridStep::Previous,
-                        _ => GridStep::Next,
-                    },
-                    columns,
-                );
+                // Arrows move the preview through the list, one theme at a time.
+                self.move_catalog_selection(matches!(key.key.as_str(), "down" | "right"));
                 current
             }
             (
@@ -3069,21 +3123,11 @@ impl CompiApp {
             (
                 "left" | "right",
                 Some(Stop::Control {
-                    action: SettingsAction::Project(ProjectControl::Agent),
+                    action: SettingsAction::AppearanceMode,
                     ..
                 }),
             ) => {
-                self.step_project_agent(key.key == "right", false, cx);
-                current
-            }
-            (
-                "left" | "right",
-                Some(Stop::Control {
-                    action: SettingsAction::Project(ProjectControl::Worktree),
-                    ..
-                }),
-            ) => {
-                self.step_project_worktree(key.key == "right", false, cx);
+                self.step_appearance_mode(key.key == "right", false, window, cx);
                 current
             }
             ("tab", _) => step(&order, current, !modifiers.shift),
@@ -3184,6 +3228,17 @@ impl CompiApp {
         cx: &mut Context<Self>,
     ) {
         match action {
+            SettingsAction::ToggleAdvanced => {
+                if let Some(SettingsFocus {
+                    host: SettingsHost::Pane(id),
+                    stop: Stop::Control { row, .. },
+                }) = &self.settings.focus
+                    && let Some(pane) = self.settings.panes.get_mut(id)
+                {
+                    pane.advanced.toggle(row);
+                    window.focus(&pane.focus, cx);
+                }
+            }
             SettingsAction::Update(control) => self.activate_update_control(control, window, cx),
             SettingsAction::Metadata(index) => {
                 let mut settings = self.config.metadata.clone();
@@ -3202,19 +3257,6 @@ impl CompiApp {
                     self.global_error = Some(error);
                 }
             }
-            SettingsAction::ChatEnter
-            | SettingsAction::ChatOpen
-            | SettingsAction::ChatWorktree
-            | SettingsAction::ChatAgent
-            | SettingsAction::NewTab
-            | SettingsAction::TabBarVisibility
-            | SettingsAction::Shell
-            | SettingsAction::DevServer
-            | SettingsAction::Density
-            | SettingsAction::FocusIndicator
-            | SettingsAction::Spinner => {
-                self.step_choice(action, true, true, window, cx);
-            }
             SettingsAction::CopyInstallCommand(agent) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                     agent.entry().install.to_owned(),
@@ -3222,13 +3264,6 @@ impl CompiApp {
                 self.settings.install_copied = Some(agent);
             }
             SettingsAction::UpdateAgent(agent, side) => self.update_agent(agent, side, cx),
-            SettingsAction::AgentSide(agent) => {
-                let side = match self.config.chat_prefer(agent) {
-                    Some(AgentSide::Windows) => AgentSide::Linux,
-                    _ => AgentSide::Windows,
-                };
-                self.set_agent_side(agent, side);
-            }
             SettingsAction::ToggleChatAgentsBar => {
                 self.set_chat_agents_bar(!self.config.chat_agents_bar, cx);
             }
@@ -3302,6 +3337,7 @@ impl CompiApp {
                 // Quick Appearance goes on to the Settings pane.
                 None => self.open_theme_settings(target, window, cx),
             },
+            SettingsAction::AppearanceMode => self.step_appearance_mode(true, true, window, cx),
             SettingsAction::ThemeBack => {
                 self.close_theme_list();
                 if let Some(pane) = self.highlighted_pane() {
@@ -3373,6 +3409,7 @@ impl CompiApp {
             SettingsAction::CopyPerformance => self.copy_performance_diagnostics(cx),
             SettingsAction::Reconnect => self.execute(Command::Reconnect, window, cx),
             SettingsAction::OpenDiagnostics => self.execute(Command::OpenDiagnostics, window, cx),
+            SettingsAction::RestartCompi => self.execute(Command::RestartCompi, window, cx),
             SettingsAction::RestartDaemon => self.execute(Command::RestartDaemon, window, cx),
             SettingsAction::Prompt(action) => self.activate_prompt_action(action),
             SettingsAction::ChooseStartingFolder => self.choose_starting_folder(cx),
@@ -3387,92 +3424,6 @@ impl CompiApp {
                 self.open_settings(Some(SettingsSection::Appearance), None, window, cx)
             }
         }
-    }
-
-    /// Picks the choice of `action` after the current one (`forward`) or before it:
-    /// at the ends it stops there, or with `wrap` goes round. False when `action` is
-    /// not a choice.
-    fn step_choice(
-        &mut self,
-        action: SettingsAction,
-        forward: bool,
-        wrap: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        use crate::theme::{FocusIndicator, WorkspaceDensity};
-        fn next<T: Copy + PartialEq>(all: &[T], current: T, forward: bool, wrap: bool) -> T {
-            let index = all.iter().position(|choice| *choice == current);
-            all[choice_index(index.unwrap_or(0), all.len(), forward, wrap)]
-        }
-        match action {
-            SettingsAction::ChatEnter => {
-                let enter = next(&ChatEnter::ALL, self.config.chat_enter, forward, wrap);
-                self.set_chat_enter(enter, cx);
-            }
-            SettingsAction::ChatOpen => {
-                let open = next(&ChatOpen::ALL, self.config.chat_open, forward, wrap);
-                self.set_chat_open(open, cx);
-            }
-            SettingsAction::ChatWorktree => {
-                let mode = next(
-                    &ChatWorktreeMode::ALL,
-                    self.config.chat_worktree,
-                    forward,
-                    wrap,
-                );
-                self.set_chat_worktree(mode, cx);
-            }
-            SettingsAction::ChatAgent => self.step_chat_agent(forward, wrap, cx),
-            SettingsAction::NewTab => {
-                let current = self.config.new_tab.unwrap_or_default();
-                self.set_new_tab(next(&NewTab::ALL, current, forward, wrap), cx);
-            }
-            SettingsAction::TabBarVisibility => {
-                let visibility = next(
-                    &TabBarVisibility::ALL,
-                    self.config.tab_bar_visibility,
-                    forward,
-                    wrap,
-                );
-                self.set_tab_bar_visibility(visibility, cx);
-            }
-            SettingsAction::Shell => {
-                if let Some(current) = self.windows_shell() {
-                    self.set_windows_shell(next(&WINDOWS_SHELLS, current, forward, wrap), cx);
-                }
-            }
-            SettingsAction::DevServer => {
-                let action = next(&DevServer::ALL, self.config.dev_server, forward, wrap);
-                self.set_dev_server(action, cx);
-            }
-            SettingsAction::Density => {
-                let density = next(&WorkspaceDensity::ALL, self.config.density, forward, wrap);
-                self.apply_density(density, window, cx);
-            }
-            SettingsAction::FocusIndicator => {
-                let indicator = next(
-                    &FocusIndicator::ALL,
-                    self.config.focus_indicator,
-                    forward,
-                    wrap,
-                );
-                if let Err(error) = self.config.save_focus_indicator(indicator) {
-                    self.global_error = Some(error);
-                }
-            }
-            SettingsAction::Spinner => {
-                let style = next(
-                    &crate::theme::SpinnerStyle::ALL,
-                    self.config.spinner,
-                    forward,
-                    wrap,
-                );
-                self.set_spinner(style, cx);
-            }
-            _ => return false,
-        }
-        true
     }
 
     /// Global defaults or this window; a theme preview of the other scope ends.
@@ -3501,6 +3452,32 @@ impl CompiApp {
                 (index + count - 1) % count
             }],
         );
+    }
+
+    /// The appearance mode next to the one shown (`forward`: toward Dark), stopping at
+    /// the ends unless `wrap`.
+    fn step_appearance_mode(
+        &mut self,
+        forward: bool,
+        wrap: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modes = crate::theme::AppearanceMode::ALL;
+        let index = modes
+            .iter()
+            .position(|mode| *mode == self.scoped_mode())
+            .unwrap_or(0);
+        let last = modes.len() - 1;
+        let next = match (forward, wrap) {
+            (true, true) => (index + 1) % modes.len(),
+            (true, false) => (index + 1).min(last),
+            (false, true) => (index + last) % modes.len(),
+            (false, false) => index.saturating_sub(1),
+        };
+        if next != index {
+            self.set_appearance_mode(modes[next], window, cx);
+        }
     }
 
     fn adjust_opacity(&mut self, delta: f32, window: &mut Window, cx: &mut Context<Self>) {
@@ -3995,11 +3972,11 @@ impl CompiApp {
         let colors = *self.colors();
         div()
             .min_w_0()
-            .min_h(px(48.0))
+            .min_h(px(56.0))
             .py(px(10.0))
             .flex()
             .when(compact, |row| row.flex_col().items_start().gap(px(10.0)))
-            .when(!compact, |row| row.items_center().justify_between().gap_4())
+            .when(!compact, |row| row.items_center().justify_between().gap_6())
             .child(
                 div()
                     .min_w_0()
@@ -4025,7 +4002,9 @@ impl CompiApp {
                 div()
                     .min_w_0()
                     .when(compact, |control| control.w_full())
-                    .when(!compact, |control| control.flex_none())
+                    .when(!compact, |control| {
+                        control.flex_none().min_w(px(CONTROL_WIDTH)).justify_end()
+                    })
                     .flex()
                     .items_center()
                     .child(control),
@@ -4034,7 +4013,7 @@ impl CompiApp {
     }
 
     /// A setting's current value beside its control, muted: "237 px", "80%".
-    fn settings_value(&self, value: impl Into<SharedString>) -> Div {
+    pub(super) fn settings_value(&self, value: impl Into<SharedString>) -> Div {
         let colors = *self.colors();
         div()
             .flex_none()
@@ -4140,7 +4119,7 @@ impl CompiApp {
             row.title,
             detail.into(),
             self.settings_switch(row, enabled, action, cx),
-            false,
+            row.compact,
         )
     }
 
@@ -4164,22 +4143,6 @@ impl CompiApp {
                 cx,
             ),
             row.compact,
-        )
-    }
-
-    /// Monitor's Open as pane: a button at the right end of the page's heading line
-    /// or, in search results, a row.
-    fn render_open_monitor_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
-        if row.header {
-            return self.settings_button(row, 0, row.title, SettingsAction::OpenMonitor, cx);
-        }
-        self.render_button_row(
-            row,
-            row_description(row.row).into(),
-            "Open as pane",
-            SettingsAction::OpenMonitor,
-            false,
-            cx,
         )
     }
 
@@ -4224,33 +4187,85 @@ impl CompiApp {
         }
         self.settings_row(
             row.title,
-            match self.settings_scope {
-                SettingsScope::Global => "Defaults for windows without an override.",
-                SettingsScope::Window => "Only this window; global defaults stay unchanged.",
-            }
-            .into(),
+            row_description(row.row).into(),
             switch,
-            false,
+            row.compact,
         )
     }
 
-    /// Theme outside the Appearance page (search results, Quick Appearance): the
-    /// current theme and the way on to the grid in Settings. The page draws the grid
-    /// itself; see `render_theme_section`.
+    /// Theme outside the Appearance page (search results): the mode switch, then the
+    /// theme in effect with its Change (see `render_current_theme`). The page draws the
+    /// list itself; see `render_theme_section`. Quick Appearance draws the two apart.
     fn render_theme_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
-        let theme = self.resolve_theme(&self.scoped_appearance().theme);
-        self.settings_row(
-            row.title,
-            theme.label().to_owned(),
-            self.settings_button(
-                row,
-                0,
-                "Browse themes…",
-                SettingsAction::AllThemes(CatalogTarget::Both),
-                cx,
-            ),
-            false,
-        )
+        div()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .pb_3()
+            .child(self.settings_row(
+                row.title,
+                row_description(row.row).into(),
+                self.render_appearance_mode(row, false, cx),
+                row.compact,
+            ))
+            .child(self.render_current_theme(row, cx))
+            .into_any_element()
+    }
+
+    /// The theme in effect for the Settings scope, drawn as its row in the theme list
+    /// is (mark, dots, name, ◐ when its family has both sides), with Change › at the
+    /// right: Settings → Appearance and its theme list.
+    pub(super) fn render_current_theme(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
+        let theme_row = self.theme_row_of(&self.scoped_appearance().theme);
+        let theme = &theme_row.theme;
+        let own = theme.colors();
+        let muted = color(own.muted);
+        let foreground = color(own.foreground);
+        let action = SettingsAction::AllThemes(CatalogTarget::Both);
+        let focused = self.settings_focused(row, action);
+        let change = div()
+            .id((row.row, 1_usize))
+            .flex_none()
+            .h(px(24.0))
+            .px_1p5()
+            .flex()
+            .items_center()
+            .gap_0p5()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .text_color(muted)
+            .hover(move |style| style.text_color(foreground))
+            .on_click(self.settings_click(row, action, cx))
+            .child("Change")
+            .child(controls::glyph(IconName::ChevronRight, muted));
+        div()
+            .min_w_0()
+            .h(px(38.0))
+            .px_3()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .rounded_lg()
+            .border_1()
+            .border_color(color(own.border))
+            .bg(material_color(own.background, 1.0))
+            .text_color(foreground)
+            .children(super::catalog::theme_swatch(theme, row.compact))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(theme_row.label().to_owned()),
+            )
+            .when(theme_row.paired, |line| {
+                line.child(super::catalog::half_mark(theme))
+            })
+            .child(
+                controls::highlight(focused, change, cx)
+                    .child(self.settings_focus_anchor(focused, cx)),
+            )
+            .into_any_element()
     }
 
     fn render_opacity_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
@@ -4367,11 +4382,7 @@ impl CompiApp {
             .into_any_element();
         self.settings_row(
             row.title,
-            if enabled {
-                row_description(row.row).into()
-            } else {
-                "Needs a transparent background.".into()
-            },
+            row_description(row.row).into(),
             control,
             row.compact,
         )
@@ -4424,13 +4435,20 @@ impl CompiApp {
             },
             options,
             selected,
-            self.popup == Some(popup),
+            focused && self.popup == Some(popup),
         )
         .placeholder(value)
+        .full_width()
         .focused(focused)
-        .anchor(Anchor::TopRight)
+        .anchor(if row.compact {
+            Anchor::TopLeft
+        } else {
+            Anchor::TopRight
+        })
         .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
-            this.focus_settings_control(&open_row, action);
+            if *open {
+                this.focus_settings_control(&open_row, action);
+            }
             this.set_popup(popup, *open);
             cx.notify();
         }))
@@ -4444,56 +4462,58 @@ impl CompiApp {
             }
             cx.notify();
         }));
+        self.settings_select_slot(row, select.into_any_element(), focused, cx)
+    }
+
+    /// A row's select, `CONTROL_WIDTH` wide so a page's dropdowns line up, or the row's
+    /// width under its label when stacked.
+    fn settings_select_slot(
+        &self,
+        row: &RowCx,
+        select: AnyElement,
+        focused: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         div()
             .relative()
-            .flex_none()
+            .when(row.compact, |slot| slot.w_full())
+            .when(!row.compact, |slot| slot.flex_none().w(px(CONTROL_WIDTH)))
             .child(select)
             .child(self.settings_focus_anchor(focused, cx))
             .into_any_element()
     }
 
-    /// Shell (Windows): what new tabs and splits start, picked for their folder, Windows
-    /// PowerShell or WSL, as tiles of each one's console. Saved to the configuration and
+    /// Shell (Windows): what new tabs and splits start. Saved to the configuration and
     /// given to every window; running shells keep theirs.
     fn render_shell_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
-        let current = self.windows_shell();
-        let tiles = WINDOWS_SHELLS.map(|shell| Tile {
-            label: match shell {
-                WindowsShell::Automatic => "Automatic",
-                WindowsShell::PowerShell => "PowerShell",
-                WindowsShell::Wsl => "WSL",
-            }
-            .into(),
-            preview: match shell {
-                // Half each: whichever the folder calls for.
-                WindowsShell::Automatic => div()
-                    .flex()
-                    .child(self.sketch_powershell(true))
-                    .child(self.sketch_ubuntu(true)),
-                WindowsShell::PowerShell => div().flex().child(self.sketch_powershell(false)),
-                WindowsShell::Wsl => div().flex().child(self.sketch_ubuntu(false)),
-            },
-            picked: current == Some(shell),
-            unavailable: None,
-        });
-        let detail = match current {
-            Some(WindowsShell::Automatic) => {
-                "New tabs and splits in a Linux folder start WSL; elsewhere Windows PowerShell, which starts without waiting for WSL. Open tabs keep their shell."
-            }
-            Some(WindowsShell::PowerShell) => {
-                "New tabs and splits start Windows PowerShell. Open tabs keep their shell."
-            }
-            Some(WindowsShell::Wsl) => {
-                "New tabs and splits start your default WSL distribution. Open tabs keep their shell."
-            }
-            None => "Fix the configuration file to choose a shell.",
+        let Some(current) = self.windows_shell() else {
+            return self.settings_row(
+                row.title,
+                "Fix the configuration file to choose a shell.".into(),
+                div().into_any_element(),
+                row.compact,
+            );
         };
-        self.render_tile_row(
+        let tint = color(modal_text_color(self.colors().foreground, self.colors()));
+        self.render_choice_row(
             row,
-            SettingsAction::Shell,
-            detail.into(),
-            tiles,
-            Rc::new(|this, index, _, cx| this.set_windows_shell(WINDOWS_SHELLS[index], cx)),
+            Popup::Shell,
+            (&WINDOWS_SHELLS, current),
+            |shell| {
+                let (label, detail) = match shell {
+                    WindowsShell::Automatic => {
+                        ("Automatic", "WSL in Linux folders, PowerShell elsewhere")
+                    }
+                    WindowsShell::PowerShell => ("PowerShell", "PowerShell in every folder"),
+                    WindowsShell::Wsl => ("WSL", "Your default WSL distribution"),
+                };
+                controls::select_option(label)
+                    .detail(detail)
+                    .preview(move |_, _| {
+                        controls::glyph(IconName::SquareTerminal, tint).into_any_element()
+                    })
+            },
+            |app, shell, _, cx| app.set_windows_shell(shell, cx),
             cx,
         )
     }
@@ -4515,48 +4535,16 @@ impl CompiApp {
 
     /// Approvals: a dropdown of how a chat's agent asks before it runs tools.
     fn render_chat_approval_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
-        let popup = Popup::ChatApproval;
-        let action = SettingsAction::Select(popup);
-        let focused = self.settings_focused(row, action);
-        let current = self.config.chat_approval;
-        let options = crate::config::CHAT_APPROVALS.into_iter().map(|approval| {
-            controls::select_option(chat_approval_label(approval))
-                .detail(chat_approval_detail(approval))
-        });
-        let open_row = row.clone();
-        let select = controls::select(
-            "chat-approval-select",
-            options,
-            crate::config::CHAT_APPROVALS
-                .iter()
-                .position(|approval| *approval == current),
-            self.popup == Some(popup),
-        )
-        .placeholder(chat_approval_label(current))
-        .focused(focused)
-        .anchor(Anchor::TopRight)
-        .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
-            this.focus_settings_control(&open_row, action);
-            this.set_popup(popup, *open);
-            cx.notify();
-        }))
-        .on_pick(cx.listener(|this, index: &usize, _, cx| {
-            if let Some(approval) = crate::config::CHAT_APPROVALS.get(*index) {
-                this.set_chat_approval(*approval, cx);
-            }
-            cx.notify();
-        }));
-        let control = div()
-            .relative()
-            .flex_none()
-            .child(select)
-            .child(self.settings_focus_anchor(focused, cx))
-            .into_any_element();
-        self.settings_row(
-            row.title,
-            row_description("chat-approval").into(),
-            control,
-            row.compact,
+        self.render_choice_row(
+            row,
+            Popup::ChatApproval,
+            (&crate::config::CHAT_APPROVALS, self.config.chat_approval),
+            |approval| {
+                controls::select_option(chat_approval_label(approval))
+                    .detail(chat_approval_detail(approval))
+            },
+            |app, approval, _, cx| app.set_chat_approval(approval, cx),
+            cx,
         )
     }
 
@@ -4570,177 +4558,116 @@ impl CompiApp {
         share_config_change(cx, move |config| config.chat_approval = approval);
     }
 
-    /// Enter while the agent works: Steer or Queue, as a switch.
     fn render_chat_enter_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
-        let current = self.config.chat_enter;
-        let detail = match current {
-            ChatEnter::Steer => {
-                format!("Enter steers the running turn; {SECONDARY_KEY} queues for after it.")
-            }
-            ChatEnter::Queue => {
-                format!("Enter queues for after the running turn; {SECONDARY_KEY} steers it.")
-            }
-        };
         self.render_choice_row(
             row,
-            SettingsAction::ChatEnter,
-            ChatEnter::ALL.map(|enter| {
-                (
-                    enter.label(),
-                    match enter {
-                        ChatEnter::Steer => "Into the running turn",
-                        ChatEnter::Queue => "After the running turn",
-                    },
-                    enter == current,
-                )
-            }),
-            |app, index, cx| app.set_chat_enter(ChatEnter::ALL[index], cx),
-            detail,
+            Popup::ChatEnter,
+            (&ChatEnter::ALL, self.config.chat_enter),
+            |enter| {
+                controls::select_option(enter.label()).detail(match enter {
+                    ChatEnter::Steer => format!("Enter steers; {SECONDARY_KEY} queues"),
+                    ChatEnter::Queue => format!("Enter queues; {SECONDARY_KEY} steers"),
+                })
+            },
+            |app, enter, _, cx| app.set_chat_enter(enter, cx),
             cx,
         )
     }
 
     /// Default checkout for new threads in Git repositories: Local or Worktree.
     fn render_chat_worktree_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
-        let current = self.config.chat_worktree;
-        let detail = match current {
-            ChatWorktreeMode::Local => {
-                "New threads start in the main project folder; switch to Worktree on any draft."
-            }
-            ChatWorktreeMode::Worktree => {
-                "New threads in Git repos default to a linked worktree under ~/.compi/worktrees."
-            }
-        };
         self.render_choice_row(
             row,
-            SettingsAction::ChatWorktree,
-            ChatWorktreeMode::ALL.map(|mode| {
-                (
-                    mode.label(),
-                    match mode {
-                        ChatWorktreeMode::Local => "Work in the main checkout",
-                        ChatWorktreeMode::Worktree => "Create a linked worktree on first send",
-                    },
-                    mode == current,
-                )
-            }),
-            |app, index, cx| app.set_chat_worktree(ChatWorktreeMode::ALL[index], cx),
-            detail.to_owned(),
+            Popup::ChatWorktree,
+            (&ChatWorktreeMode::ALL, self.config.chat_worktree),
+            |mode| {
+                controls::select_option(mode.label()).detail(match mode {
+                    ChatWorktreeMode::Local => "Work in the main checkout",
+                    ChatWorktreeMode::Worktree => "Create a linked worktree on first send",
+                })
+            },
+            |app, mode, _, cx| app.set_chat_worktree(mode, cx),
             cx,
         )
     }
 
     fn render_tab_bar_visibility_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
-        let current = self.config.tab_bar_visibility;
-        let detail = match current {
-            TabBarVisibility::Always => "The tab bar stays visible.",
-            TabBarVisibility::OnHover => {
-                "Move the pointer to the top of the workspace to reveal the tab bar."
-            }
-            TabBarVisibility::SidebarOnly => "The tab bar is hidden; tabs remain in the sidebar.",
-        };
         self.render_choice_row(
             row,
-            SettingsAction::TabBarVisibility,
-            TabBarVisibility::ALL.map(|visibility| {
-                (
-                    visibility.label(),
-                    match visibility {
-                        TabBarVisibility::Always => "Always show the tab bar",
-                        TabBarVisibility::OnHover => "Reveal at the top of the workspace",
-                        TabBarVisibility::SidebarOnly => "Use the sidebar for tabs",
-                    },
-                    visibility == current,
-                )
-            }),
-            |app, index, cx| app.set_tab_bar_visibility(TabBarVisibility::ALL[index], cx),
-            detail.into(),
-            cx,
-        )
-    }
-
-    /// New tabs: Chat first or Terminal first, as tiles of a new thread and a new shell.
-    /// Unset reads as Terminal first, what + opens until it is chosen.
-    fn render_new_tab_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
-        let current = self.config.new_tab.unwrap_or_default();
-        let detail = match current {
-            NewTab::Chat => {
-                "The tab strip's + and Ctrl+T open a new thread; right-click + for a terminal."
-            }
-            NewTab::Terminal => {
-                "The tab strip's + and Ctrl+T open a shell; right-click + for a new thread."
-            }
-        };
-        let tiles = NewTab::ALL.map(|new_tab| Tile {
-            label: new_tab.label().into(),
-            preview: div().flex().child(match new_tab {
-                NewTab::Chat => self.sketch_chat(),
-                NewTab::Terminal => self.sketch_shell(),
-            }),
-            picked: new_tab == current,
-            unavailable: None,
-        });
-        self.render_tile_row(
-            row,
-            SettingsAction::NewTab,
-            detail.into(),
-            tiles,
-            Rc::new(|this, index, _, cx| this.set_new_tab(NewTab::ALL[index], cx)),
-            cx,
-        )
-    }
-
-    /// Opening a chat: in place of the shell or beside it, as tiles of the pane.
-    fn render_chat_open_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
-        let current = self.config.chat_open;
-        let detail = match current {
-            ChatOpen::InPlace => {
-                "New chat and compi chat show the chat over the terminal's shell, which keeps running."
-            }
-            ChatOpen::Beside => {
-                "New chat and compi chat open the chat in a new pane beside the terminal."
-            }
-        };
-        let seam = color(self.colors().border);
-        let tiles = ChatOpen::ALL.map(|open| Tile {
-            label: open.label().into(),
-            preview: match open {
-                ChatOpen::InPlace => div().flex().child(self.sketch_chat()),
-                ChatOpen::Beside => div()
-                    .flex()
-                    .child(self.sketch_shell())
-                    .child(div().flex_none().w(px(1.0)).bg(seam))
-                    .child(self.sketch_chat()),
+            Popup::TabBarVisibility,
+            (&TabBarVisibility::ALL, self.config.tab_bar_visibility),
+            |visibility| {
+                controls::select_option(visibility.label()).detail(match visibility {
+                    TabBarVisibility::Always => "Always show the tab bar",
+                    TabBarVisibility::OnHover => "Reveal at the top of the workspace",
+                    TabBarVisibility::SidebarOnly => "Use the sidebar for tabs",
+                })
             },
-            picked: open == current,
-            unavailable: None,
-        });
-        self.render_tile_row(
-            row,
-            SettingsAction::ChatOpen,
-            detail.into(),
-            tiles,
-            Rc::new(|this, index, _, cx| this.set_chat_open(ChatOpen::ALL[index], cx)),
+            |app, visibility, _, cx| app.set_tab_bar_visibility(visibility, cx),
             cx,
         )
     }
 
-    /// Default agent: a tile per agent, its own mark and name; one not installed where
-    /// new chats open is dimmed, says so, and can't be picked.
-    fn render_chat_agent_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
-        let current = self.config.chat_agent;
-        let tiles = ChatHarness::ALL.map(|agent| Tile {
-            label: agent.name().into(),
-            preview: self.sketch_agent(agent),
-            picked: agent == current,
-            unavailable: (!self.chat_agent_installed(agent)).then_some("Not installed"),
-        });
-        self.render_tile_row(
+    /// New tabs: Chat first or Terminal first. Unset reads as Terminal first, what +
+    /// opens until it is chosen.
+    fn render_new_tab_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
+        let tint = color(modal_text_color(self.colors().foreground, self.colors()));
+        self.render_choice_row(
             row,
-            SettingsAction::ChatAgent,
-            row_description(row.row).into(),
-            tiles,
-            Rc::new(|this, index, _, cx| this.set_chat_agent(ChatHarness::ALL[index], cx)),
+            Popup::NewTab,
+            (&NewTab::ALL, self.config.new_tab.unwrap_or_default()),
+            |new_tab| {
+                let (detail, icon) = match new_tab {
+                    NewTab::Chat => ("A thread with the default agent", IconName::MessageSquare),
+                    NewTab::Terminal => ("A shell in the current folder", IconName::SquareTerminal),
+                };
+                controls::select_option(new_tab.label())
+                    .detail(detail)
+                    .preview(move |_, _| controls::glyph(icon, tint).into_any_element())
+            },
+            |app, new_tab, _, cx| app.set_new_tab(new_tab, cx),
+            cx,
+        )
+    }
+
+    fn render_chat_open_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
+        self.render_choice_row(
+            row,
+            Popup::ChatOpen,
+            (&ChatOpen::ALL, self.config.chat_open),
+            |open| {
+                controls::select_option(open.label()).detail(match open {
+                    ChatOpen::InPlace => "Show the chat over the running shell",
+                    ChatOpen::Beside => "Open a new pane beside the terminal",
+                })
+            },
+            |app, open, _, cx| app.set_chat_open(open, cx),
+            cx,
+        )
+    }
+
+    fn render_chat_agent_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
+        self.render_choice_row(
+            row,
+            Popup::ChatAgent,
+            (&ChatHarness::ALL, self.config.chat_agent),
+            |agent| {
+                let option = controls::select_option(agent.name()).preview(move |_, _| {
+                    gpui::img(super::chat::harness_mark(agent))
+                        .size(px(14.0))
+                        .into_any_element()
+                });
+                if self.chat_agent_installed(agent) {
+                    option
+                } else {
+                    option.disabled_because("Not installed")
+                }
+            },
+            |app, agent, _, cx| {
+                if app.chat_agent_installed(agent) {
+                    app.set_chat_agent(agent, cx);
+                }
+            },
             cx,
         )
     }
@@ -4872,7 +4799,7 @@ impl CompiApp {
                     .then_some(SettingsAction::CopyInstallCommand(agent));
                 let side = self
                     .agent_on_both_sides(agent)
-                    .then_some(SettingsAction::AgentSide(agent));
+                    .then_some(SettingsAction::Select(Popup::AgentSide(agent)));
                 copy.into_iter().chain(side).chain(
                     self.agent_update_offers(agent)
                         .into_iter()
@@ -5081,7 +5008,7 @@ impl CompiApp {
                     .agents
                     .iter()
                     .find(|install| install.harness == agent)?;
-                Some(self.render_side_switch(
+                Some(self.render_side_select(
                     row,
                     agent,
                     install,
@@ -5120,10 +5047,8 @@ impl CompiApp {
             .into_any_element()
     }
 
-    /// The switch between `agent`'s two programs: a pill with each side's mark, name and
-    /// version, the one new chats use on a thumb that slides to it. A narrow card's pill
-    /// leaves the versions out to fit.
-    fn render_side_switch(
+    /// The program new chats start when the agent is installed on both sides.
+    fn render_side_select(
         &self,
         row: &RowCx,
         agent: ChatHarness,
@@ -5132,292 +5057,124 @@ impl CompiApp {
         windows_used: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let half_width = if row.compact { 104.0 } else { 132.0 };
-        const PAD: f32 = 3.0;
-        const HEIGHT: f32 = 34.0;
-        let colors = *self.colors();
-        let foreground = color(colors.foreground);
-        let muted = color(modal_text_color(colors.muted, &colors));
-        let chosen = usize::from(windows_used);
-        let half = |side: AgentSide, index: usize| {
-            let program = match side {
-                AgentSide::Linux => &install.linux,
-                AgentSide::Windows => &install.windows,
-            };
-            let version = program
-                .as_ref()
-                .and_then(|program| program.version.clone())
-                .filter(|_| !row.compact);
-            let name = side_name(distribution, side);
-            let picked = index == chosen;
-            let mark = match side {
-                AgentSide::Windows => Some("brands/windows.svg"),
-                AgentSide::Linux if name.starts_with("Ubuntu") => Some("brands/ubuntu.svg"),
-                AgentSide::Linux => None,
-            };
-            let mark = match mark {
-                Some(path) => gpui::img(path).size(px(15.0)).into_any_element(),
-                None => {
-                    controls::glyph(IconName::Terminal, if picked { foreground } else { muted })
-                        .into_any_element()
-                }
-            };
-            div()
-                .id(("agent-side", agent as usize * 2 + index))
-                .w(px(half_width))
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(7.0))
-                .rounded_full()
-                .cursor_pointer()
-                .text_size(px(UI_SMALL_TEXT_SIZE))
-                .text_color(if picked { foreground } else { muted })
-                .when(!picked, |half| {
-                    half.hover(move |half| half.text_color(foreground))
-                })
-                .child(div().when(!picked, |mark| mark.opacity(0.55)).child(mark))
-                .child(
-                    div()
-                        .font_weight(if picked {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .child(name.to_owned()),
-                )
-                .children(version.map(|version| {
-                    div()
-                        .text_size(px(UI_MICRO_TEXT_SIZE))
-                        .text_color(muted)
-                        .child(version)
-                }))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.set_agent_side(agent, side);
-                    cx.notify();
-                }))
-        };
-        let (from, to) = (
-            px(PAD + half_width * (1 - chosen) as f32),
-            px(PAD + half_width * chosen as f32),
-        );
-        let reduced = *super::focus::REDUCED_MOTION;
-        let thumb = div()
-            .absolute()
-            .top(px(PAD))
-            .bottom(px(PAD))
-            .left(to)
-            .w(px(half_width))
-            .rounded_full()
-            .bg(color(colors.accent).opacity(0.16))
-            .border_1()
-            .border_color(color(colors.accent).opacity(0.7))
-            .with_animation(
-                SharedString::from(format!("agent-side-thumb-{}-{chosen}", agent as usize)),
-                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                move |thumb, progress| {
-                    let progress = if reduced { 1.0 } else { progress };
-                    thumb.left(from + (to - from) * progress)
-                },
-            );
-        let track = div()
-            .relative()
-            .flex_none()
-            .flex()
-            .items_center()
-            .h(px(HEIGHT))
-            .p(px(PAD))
-            .rounded_full()
-            .border_1()
-            .border_color(color(colors.border))
-            .bg(color(colors.background))
-            .child(thumb)
-            .child(half(AgentSide::Linux, 0))
-            .child(half(AgentSide::Windows, 1));
-        controls::highlight(
-            self.settings_focused(row, SettingsAction::AgentSide(agent)),
-            track,
-            cx,
-        )
-        .into_any_element()
-    }
-
-    /// Default agent from the keyboard: the next installed agent after the current one,
-    /// `forward` or back; Enter (`wrap`) goes round from the last to the first, Left and
-    /// Right stop at the ends.
-    fn step_chat_agent(&mut self, forward: bool, wrap: bool, cx: &mut Context<Self>) {
-        let agents = ChatHarness::ALL;
-        let start = agents
-            .iter()
-            .position(|agent| *agent == self.config.chat_agent)
-            .unwrap_or(0);
-        let order: Vec<usize> = if forward {
-            (start + 1..agents.len())
-                .chain((0..start).filter(|_| wrap))
-                .collect()
+        let current = if windows_used {
+            AgentSide::Windows
         } else {
-            (0..start)
-                .rev()
-                .chain((start + 1..agents.len()).rev().filter(|_| wrap))
-                .collect()
+            AgentSide::Linux
         };
-        if let Some(agent) = order
-            .into_iter()
-            .map(|index| agents[index])
-            .find(|agent| self.chat_agent_installed(*agent))
-        {
-            self.set_chat_agent(agent, cx);
-        }
-    }
-
-    /// When a dev server starts: tiles of the terminal with the card, the page in its
-    /// place, and the terminal as it is.
-    fn render_dev_server_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
-        let colors = *self.colors();
-        let current = self.config.dev_server;
-        let detail = match current {
-            DevServer::Offer => {
-                "A card at the terminal's bottom right offers the page once the address answers."
-            }
-            DevServer::Open => {
-                "The page shows in place of the shell once the address answers, one time for each start of the server."
-            }
-            DevServer::Nothing => "The terminal stays as it is.",
-        };
-        let card = || {
-            div()
-                .absolute()
-                .right(px(5.0))
-                .bottom(px(5.0))
-                .w(px(46.0))
-                .h(px(16.0))
-                .px(px(4.0))
-                .flex()
-                .items_center()
-                .gap(px(3.0))
-                .rounded(px(3.0))
-                .border_1()
-                .border_color(color(colors.accent))
-                .bg(material_color(colors.background, 1.0))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(5.0))
-                        .rounded_full()
-                        .bg(color(colors.accent)),
-                )
-                .child(self.sketch_line(24.0))
-        };
-        let page = || {
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .bg(color(colors.surface))
-                .child(
-                    div()
-                        .flex_none()
-                        .h(px(12.0))
-                        .px(px(4.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(2.0))
-                        .border_b_1()
-                        .border_color(color(colors.border))
-                        .children((0..3).map(|_| {
-                            div()
-                                .flex_none()
-                                .size(px(3.0))
-                                .rounded_full()
-                                .bg(color(colors.muted).opacity(0.6))
-                        }))
-                        .child(
-                            div()
-                                .ml(px(3.0))
-                                .h(px(6.0))
-                                .w(px(52.0))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(color(colors.border)),
-                        ),
-                )
-                .child(
-                    div()
-                        .p(px(5.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .h(px(6.0))
-                                .w(px(34.0))
-                                .rounded(px(2.0))
-                                .bg(color(colors.accent).opacity(0.8)),
-                        )
-                        .child(self.sketch_line(52.0))
-                        .child(self.sketch_line(40.0)),
-                )
-        };
-        let tiles = DevServer::ALL.map(|action| Tile {
-            label: action.label().into(),
-            preview: match action {
-                DevServer::Offer => div()
-                    .relative()
-                    .flex()
-                    .child(self.sketch_shell())
-                    .child(card()),
-                DevServer::Open => div().flex().child(page()),
-                DevServer::Nothing => div().flex().child(self.sketch_shell()),
-            },
-            picked: action == current,
-            unavailable: None,
-        });
-        self.render_tile_row(
+        self.preference_select(
             row,
-            SettingsAction::DevServer,
-            detail.into(),
-            tiles,
-            Rc::new(|this, index, _, cx| this.set_dev_server(DevServer::ALL[index], cx)),
+            Popup::AgentSide(agent),
+            (&[AgentSide::Linux, AgentSide::Windows], current),
+            |side| {
+                let program = match side {
+                    AgentSide::Linux => &install.linux,
+                    AgentSide::Windows => &install.windows,
+                };
+                let name = side_name(distribution, side);
+                let mark = match side {
+                    AgentSide::Windows => Some("brands/windows.svg"),
+                    AgentSide::Linux if name.starts_with("Ubuntu") => Some("brands/ubuntu.svg"),
+                    AgentSide::Linux => None,
+                };
+                let tint = color(self.colors().foreground);
+                let option =
+                    controls::select_option(name.to_owned()).preview(move |_, _| match mark {
+                        Some(path) => gpui::img(path).size(px(14.0)).into_any_element(),
+                        None => controls::glyph(IconName::Terminal, tint).into_any_element(),
+                    });
+                if let Some(version) = program.as_ref().and_then(|program| program.version.clone())
+                {
+                    option.detail(version)
+                } else {
+                    option
+                }
+            },
+            move |this, side, _, _| this.set_agent_side(agent, side),
             cx,
         )
     }
 
-    /// A choice among `options` (label, tooltip detail, picked) as a segmented switch, one
-    /// stop for `action`: a click or Left and Right pick, Enter moves to the next.
-    fn render_choice_row<const N: usize>(
+    fn render_dev_server_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
+        self.render_choice_row(
+            row,
+            Popup::DevServer,
+            (&DevServer::ALL, self.config.dev_server),
+            |action| {
+                controls::select_option(action.label()).detail(match action {
+                    DevServer::Offer => "Offer to open the page in the terminal",
+                    DevServer::Open => "Open the page when the server is ready",
+                    DevServer::Nothing => "Leave the terminal as it is",
+                })
+            },
+            |app, action, _, cx| app.set_dev_server(action, cx),
+            cx,
+        )
+    }
+
+    /// A preference uses its registered description, independent of its current value.
+    fn render_choice_row<T: Copy + PartialEq + 'static>(
         &self,
         row: &RowCx,
-        action: SettingsAction,
-        options: [(&'static str, &'static str, bool); N],
-        pick: fn(&mut Self, usize, &mut Context<Self>),
-        detail: String,
+        popup: Popup,
+        choices: (&'static [T], T),
+        option: impl Fn(T) -> controls::SelectOption,
+        pick: impl Fn(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let focused = self.settings_focused(row, action);
-        let buttons = options
-            .into_iter()
-            .enumerate()
-            .map(|(index, (label, tip, picked))| {
-                let row = row.clone();
-                controls::text_button((row.row, index), label)
-                    .selected(picked)
-                    .detail(tip)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.focus_settings_control(&row, action);
-                        pick(this, index, cx);
-                        cx.notify();
-                    }))
-            });
-        let switch = controls::highlight(
-            focused,
-            controls::segmented((row.row, 9_usize), buttons),
-            cx,
+        let control = self.preference_select(row, popup, choices, option, pick, cx);
+        self.settings_row(
+            row.title,
+            row_description(row.row).into(),
+            control,
+            row.compact,
         )
-        .child(self.settings_focus_anchor(focused, cx))
-        .into_any_element();
-        self.settings_row(row.title, detail, switch, row.compact)
+    }
+
+    pub(super) fn preference_select<T: Copy + PartialEq + 'static>(
+        &self,
+        row: &RowCx,
+        popup: Popup,
+        (choices, current): (&'static [T], T),
+        option: impl Fn(T) -> controls::SelectOption,
+        pick: impl Fn(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let action = SettingsAction::Select(popup);
+        let focused = self.settings_focused(row, action);
+        let owner = row.clone();
+        // A project or agent page has several controls sharing one registry row.
+        let id = match popup {
+            Popup::AgentSide(agent) => ("agent-side", agent as usize),
+            Popup::ProjectAgent => ("project-agent", 0),
+            Popup::ProjectWorktree => ("project-worktree", 0),
+            _ => (row.row, 0),
+        };
+        let select = controls::select(
+            id,
+            choices.iter().copied().map(option),
+            choices.iter().position(|choice| *choice == current),
+            focused && self.popup == Some(popup),
+        )
+        .full_width()
+        .anchor(if row.compact {
+            Anchor::TopLeft
+        } else {
+            Anchor::TopRight
+        })
+        .focused(focused)
+        .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
+            if *open {
+                this.focus_settings_control(&owner, action);
+            }
+            this.set_popup(popup, *open);
+            cx.notify();
+        }))
+        .on_pick(cx.listener(move |this, index: &usize, window, cx| {
+            pick(this, choices[*index], window, cx);
+            cx.notify();
+        }));
+        self.settings_select_slot(row, select.into_any_element(), focused, cx)
     }
 
     /// Saves what Enter does while the agent works and gives it to every window.
@@ -5579,316 +5336,19 @@ impl CompiApp {
         });
     }
 
-    /// A choice drawn as picture tiles, one stop for `action` (`id` tells apart rows
-    /// that share a row id): a click picks a tile (`pick` with its index), Left and
-    /// Right pick the one before or after, Enter the next. While the stop has the
-    /// highlight, the picked tile has the ring. The tiles wrap to the width they get.
-    pub(super) fn render_tiles(
-        &self,
-        row: &RowCx,
-        (id, action): (usize, SettingsAction),
-        tiles: impl IntoIterator<Item = Tile>,
-        pick: PickTile,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let colors = *self.colors();
-        let muted = color(modal_text_color(colors.muted, &colors));
-        let focused = self.settings_focused(row, action);
-        let tiles: Vec<Tile> = tiles.into_iter().collect();
-        // With none picked, the first tile takes the ring.
-        let ringed = tiles.iter().position(|tile| tile.picked).unwrap_or(0);
-        let tiles = tiles.into_iter().enumerate().map(|(index, tile)| {
-            let picked = tile.picked;
-            let preview = tile
-                .preview
-                .h(px(TILE_PREVIEW_HEIGHT))
-                .w_full()
-                .rounded_md()
-                .overflow_hidden()
-                .bg(material_color(colors.background, 1.0))
-                .when(picked, |preview| {
-                    preview.border_2().border_color(color(colors.accent))
-                })
-                .when(!picked, |preview| {
-                    preview.border_1().border_color(color(colors.border))
-                });
-            let label = div()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .text_size(px(UI_SMALL_TEXT_SIZE))
-                .line_height(px(UI_SMALL_LINE_HEIGHT))
-                .child(
-                    div()
-                        .text_color(if picked {
-                            color(modal_text_color(colors.foreground, &colors))
-                        } else {
-                            muted
-                        })
-                        .when(picked, |label| label.font_weight(FontWeight::MEDIUM))
-                        .child(tile.label),
-                )
-                .children(
-                    tile.unavailable
-                        .map(|why| div().text_color(muted).child(why)),
-                );
-            let (tile_row, pick) = (row.clone(), pick.clone());
-            let card = div()
-                .id((row.row, id * 16 + index))
-                .w(px(TILE_WIDTH))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(preview)
-                .child(label)
-                .when_some(tile.unavailable, |card, _| card.opacity(0.55))
-                .when(tile.unavailable.is_none(), |card| {
-                    card.cursor_pointer()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.focus_settings_control(&tile_row, action);
-                            pick(this, index, window, cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }))
-                });
-            let ring = focused && index == ringed;
-            controls::highlight(ring, card, cx).child(self.settings_focus_anchor(ring, cx))
-        });
-        div()
-            .min_w_0()
-            .flex()
-            .flex_wrap()
-            .gap_3()
-            .children(tiles)
-            .into_any_element()
-    }
-
-    /// A setting whose choice is picture tiles, under its title and `detail`.
-    fn render_tile_row(
-        &self,
-        row: &RowCx,
-        action: SettingsAction,
-        detail: String,
-        tiles: impl IntoIterator<Item = Tile>,
-        pick: PickTile,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let tiles = self.render_tiles(row, (0, action), tiles, pick, cx);
-        self.settings_row(row.title, detail, tiles, true)
-    }
-
-    /// A line of text in a tile's drawing, `width` long.
-    fn sketch_line(&self, width: f32) -> Div {
-        div()
-            .flex_none()
-            .h(px(3.0))
-            .w(px(width))
-            .rounded_full()
-            .bg(color(self.colors().muted).opacity(0.5))
-    }
-
-    /// Terminal text in a tile's drawing.
-    fn sketch_text(&self, text: &'static str, tint: impl Into<gpui::Hsla>) -> Div {
-        div()
-            .flex_none()
-            .whitespace_nowrap()
-            .font(self.typography.font.clone())
-            .text_size(px(9.0))
-            .line_height(px(11.0))
-            .text_color(tint.into())
-            .child(text)
-    }
-
-    /// A terminal's cursor in a tile's drawing.
-    fn sketch_cursor(tint: impl Into<gpui::Hsla>) -> Div {
-        div().flex_none().w(px(5.0)).h(px(9.0)).bg(tint.into())
-    }
-
-    /// A pane of a tile's drawing: the surface with two lines of text.
-    fn sketch_pane(&self) -> Div {
-        div()
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .p(px(6.0))
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .bg(color(self.colors().surface))
-            .child(self.sketch_line(22.0))
-            .child(self.sketch_line(14.0))
-    }
-
-    /// A chat in a tile's drawing: its title, a reply, and the message box at the foot.
-    fn sketch_chat(&self) -> Div {
-        let colors = *self.colors();
-        div()
-            .flex_1()
-            .min_w_0()
-            .p(px(5.0))
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .bg(color(colors.surface))
-            .child(
-                self.sketch_line(30.0)
-                    .h(px(4.0))
-                    .bg(color(colors.foreground).opacity(0.7)),
-            )
-            .child(self.sketch_line(44.0))
-            .child(self.sketch_line(32.0))
-            .child(div().flex_1())
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(12.0))
-                    .w_full()
-                    .px(px(2.0))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .rounded(px(3.0))
-                    .border_1()
-                    .border_color(color(colors.border))
-                    .bg(material_color(colors.background, 1.0))
-                    .child(div().size(px(6.0)).rounded_full().bg(color(colors.accent))),
-            )
-    }
-
-    /// A shell in a tile's drawing: a command, its output, and the prompt with the
-    /// cursor.
-    fn sketch_shell(&self) -> Div {
-        let colors = *self.colors();
-        div()
-            .flex_1()
-            .min_w_0()
-            .p(px(5.0))
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .bg(color(colors.surface))
-            .child(self.sketch_text("$ ls", color(colors.muted)))
-            .child(self.sketch_line(40.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(3.0))
-                    .child(self.sketch_text("$", color(colors.accent)))
-                    .child(Self::sketch_cursor(color(colors.foreground))),
-            )
-    }
-
-    /// A shell of `background` in a tile's drawing, its prompt `parts` (text and
-    /// color) and the cursor under a line of earlier output.
-    fn sketch_prompt(&self, background: u32, parts: &[(&'static str, u32)]) -> Div {
-        let text = parts.last().map_or(0xffffff, |(_, tint)| *tint);
-        div()
-            .flex_1()
-            .min_w_0()
-            .p(px(5.0))
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .bg(gpui::rgb(background))
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(3.0))
-                    .w(px(34.0))
-                    .rounded_full()
-                    .bg(gpui::Hsla::from(gpui::rgb(text)).opacity(0.35)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(1.0))
-                    .children(
-                        parts
-                            .iter()
-                            .map(|(part, tint)| self.sketch_text(part, gpui::rgb(*tint))),
-                    )
-                    .child(Self::sketch_cursor(gpui::rgb(text))),
-            )
-    }
-
-    /// Windows PowerShell's console in a tile's drawing; `short` for half a tile.
-    fn sketch_powershell(&self, short: bool) -> Div {
-        let prompt = if short { "PS>" } else { "PS C:\\>" };
-        self.sketch_prompt(0x012456, &[(prompt, 0xeeedf0)])
-    }
-
-    /// Ubuntu's shell under WSL in a tile's drawing; `short` for half a tile.
-    fn sketch_ubuntu(&self, short: bool) -> Div {
-        if short {
-            self.sketch_prompt(0x300a24, &[("~$", 0xeeeeec)])
-        } else {
-            self.sketch_prompt(0x300a24, &[("ubuntu", 0x8ae234), (":~$", 0xeeeeec)])
-        }
-    }
-
-    /// An agent's tile drawing: its own mark.
-    pub(super) fn sketch_agent(&self, agent: ChatHarness) -> Div {
-        div().flex().items_center().justify_center().child(
-            gpui::img(super::chat::harness_mark(agent))
-                .flex_none()
-                .size(px(AGENT_MARK_SIZE + 4.0)),
-        )
-    }
-
     fn render_density_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
         use crate::theme::WorkspaceDensity;
-        let colors = *self.colors();
-        let tiles = WorkspaceDensity::ALL.map(|density| {
-            let comfy = density == WorkspaceDensity::Comfy;
-            let pane = |sketch: Div| {
-                if comfy {
-                    sketch
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(color(colors.border))
-                } else {
-                    sketch
-                }
-            };
-            let seam = color(colors.border);
-            let preview = div()
-                .flex()
-                .when(comfy, |preview| preview.p(px(5.0)).gap(px(4.0)))
-                .child(pane(self.sketch_pane()).flex_none().w(px(28.0)))
-                .when(!comfy, |preview| preview.child(div().w(px(1.0)).bg(seam)))
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .when(comfy, |column| column.gap(px(4.0)))
-                        .child(pane(self.sketch_pane()))
-                        .when(!comfy, |column| column.child(div().h(px(1.0)).bg(seam)))
-                        .child(pane(self.sketch_pane())),
-                );
-            Tile {
-                label: density.label().into(),
-                preview,
-                picked: self.config.density == density,
-                unavailable: None,
-            }
-        });
-        self.render_tile_row(
+        self.render_choice_row(
             row,
-            SettingsAction::Density,
-            match self.config.density {
-                WorkspaceDensity::Comfy => "Rounded panes with gaps between them, in every window.",
-                WorkspaceDensity::Compact => {
-                    "Edge-to-edge panes for the most terminal space, in every window."
-                }
-            }
-            .into(),
-            tiles,
-            Rc::new(|this, index, window, cx| {
-                this.apply_density(WorkspaceDensity::ALL[index], window, cx);
-            }),
+            Popup::Density,
+            (&WorkspaceDensity::ALL, self.config.density),
+            |density| {
+                controls::select_option(density.label()).detail(match density {
+                    WorkspaceDensity::Comfy => "Rounded panes with space between them",
+                    WorkspaceDensity::Compact => "Edge-to-edge panes",
+                })
+            },
+            Self::apply_density,
             cx,
         )
     }
@@ -5924,96 +5384,45 @@ impl CompiApp {
 
     fn render_focus_indicator_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
         use crate::theme::FocusIndicator;
-        let colors = *self.colors();
-        let tiles = FocusIndicator::ALL.map(|indicator| {
-            let island = |sketch: Div| {
-                sketch
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(color(colors.border))
-            };
-            let focused = match indicator {
-                FocusIndicator::Marker => island(self.sketch_pane()).child(
-                    div()
-                        .absolute()
-                        .top(px(-1.0))
-                        .left(px(6.0))
-                        .w(px(14.0))
-                        .h(px(2.0))
-                        .rounded_full()
-                        .bg(color(colors.accent)),
-                ),
-                FocusIndicator::Outline => {
-                    island(self.sketch_pane()).border_color(color(colors.accent))
-                }
-                FocusIndicator::Dim | FocusIndicator::None => island(self.sketch_pane()),
-            }
-            // Every indicator keeps the focused pane's cursor.
-            .child(div().w(px(5.0)).h(px(7.0)).bg(color(colors.foreground)));
-            let other = island(self.sketch_pane())
-                .when(indicator == FocusIndicator::Dim, |pane| pane.opacity(0.4));
-            let preview = div()
-                .flex()
-                .p(px(5.0))
-                .gap(px(4.0))
-                .child(focused)
-                .child(other);
-            Tile {
-                label: indicator.label().into(),
-                preview,
-                picked: self.config.focus_indicator == indicator,
-                unavailable: None,
-            }
-        });
-        self.render_tile_row(
+        self.render_choice_row(
             row,
-            SettingsAction::FocusIndicator,
-            match self.config.focus_indicator {
-                FocusIndicator::Marker => {
-                    "A short accent bar on the focused pane; an outline flashes when focus moves."
-                }
-                FocusIndicator::Outline => "An accent outline around the focused pane.",
-                FocusIndicator::Dim => "Other panes are dimmed.",
-                FocusIndicator::None => "Only the cursor, which unfocused panes do not draw.",
-            }
-            .into(),
-            tiles,
-            Rc::new(|this, index, _, _| {
-                if let Err(error) = this.config.save_focus_indicator(FocusIndicator::ALL[index]) {
+            Popup::FocusIndicator,
+            (&FocusIndicator::ALL, self.config.focus_indicator),
+            |indicator| {
+                controls::select_option(indicator.label()).detail(match indicator {
+                    FocusIndicator::Marker => "A short accent bar on the focused pane",
+                    FocusIndicator::Outline => "An accent outline around the focused pane",
+                    FocusIndicator::Dim => "Dim the other panes",
+                    FocusIndicator::None => "Show only the cursor",
+                })
+            },
+            |this, indicator, _, _| {
+                if let Err(error) = this.config.save_focus_indicator(indicator) {
                     this.global_error = Some(error);
                 }
-            }),
+            },
             cx,
         )
     }
 
-    /// Spinner: each style as a tile, animating.
+    /// Show the selected animation on the closed control and preview candidates in the menu.
     fn render_spinner_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
         use crate::theme::SpinnerStyle;
         let tint = color(self.colors().foreground);
-        let tiles = SpinnerStyle::ALL.map(|style| Tile {
-            label: style.label().into(),
-            preview: div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(controls::spinner_at(style, tint, 18.0)),
-            picked: self.config.spinner == style,
-            unavailable: None,
-        });
-        self.render_tile_row(
+        self.render_choice_row(
             row,
-            SettingsAction::Spinner,
-            match self.config.spinner {
-                SpinnerStyle::Spokes => "Eight spokes with a sweeping, fading trail.",
-                SpinnerStyle::Arc => "A bright arc turning on a faint ring.",
-                SpinnerStyle::Grid => "A small grid with a diagonal shimmer.",
-                SpinnerStyle::Braille => "Braille dots, as terminal tools spin.",
-            }
-            .into(),
-            tiles,
-            Rc::new(|this, index, _, cx| this.set_spinner(SpinnerStyle::ALL[index], cx)),
+            Popup::Spinner,
+            (&SpinnerStyle::ALL, self.config.spinner),
+            |style| {
+                controls::select_option(style.label()).preview(move |active, _| {
+                    if active {
+                        controls::spinner_at(style, tint, 14.0)
+                    } else {
+                        controls::spinner_still(style, tint, 14.0)
+                    }
+                })
+            },
+            |app, style, _, cx| app.set_spinner(style, cx),
             cx,
         )
     }
@@ -6473,6 +5882,31 @@ impl CompiApp {
             .into_any_element()
     }
 
+    fn render_advanced_disclosure(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
+        let open = matches!(&row.host, SettingsHost::Pane(id) if
+            self.settings.panes.get(id).is_some_and(|pane| pane.advanced.open.contains(&row.row)));
+        let chevron = if open {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
+        div()
+            .py_2()
+            .child(
+                self.settings_control(
+                    row,
+                    SettingsAction::ToggleAdvanced,
+                    controls::text_button(row.row, row.title)
+                        .ghost()
+                        .header()
+                        .icon(chevron)
+                        .tab_stop(false),
+                    cx,
+                ),
+            )
+            .into_any_element()
+    }
+
     /// Repair (Windows) and Open update log.
     fn render_update_advanced(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
         let buttons = div()
@@ -6819,6 +6253,23 @@ impl CompiApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let colors = *self.colors();
+        let mark = div()
+            .flex_none()
+            .size(px(36.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_lg()
+            .border_1()
+            .border_color(color(colors.border))
+            .bg(color(colors.surface))
+            .child(
+                controls::glyph(
+                    section_icon(section),
+                    color(modal_text_color(colors.accent, &colors)),
+                )
+                .with_size(gpui_component::Size::Medium),
+            );
         div()
             .min_w_0()
             .flex()
@@ -6830,20 +6281,29 @@ impl CompiApp {
                 div()
                     .min_w_0()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
+                    .items_center()
+                    .gap_3()
+                    .child(mark)
                     .child(
                         div()
-                            .text_size(px(18.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(section.label()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(UI_SMALL_TEXT_SIZE))
-                            .line_height(px(UI_SMALL_LINE_HEIGHT))
-                            .text_color(color(modal_text_color(colors.muted, &colors)))
-                            .child(section_summary(section)),
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(20.0))
+                                    .line_height(px(24.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(section.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(UI_SMALL_TEXT_SIZE))
+                                    .line_height(px(UI_SMALL_LINE_HEIGHT))
+                                    .text_color(color(modal_text_color(colors.muted, &colors)))
+                                    .child(section_summary(section)),
+                            ),
                     ),
             )
             .when(!header.is_empty(), |heading| {
@@ -6860,8 +6320,7 @@ impl CompiApp {
 
     /// `rows` in cards: consecutive rows of one section and group share a card, with
     /// hairlines between its rows; a page row draws in place of a card, `width` wide.
-    /// A label above a card names its group; in search results (`search`) every card
-    /// has one, "Section · Group" or just the section.
+    /// Search labels each group with its section so results keep their context.
     fn render_settings_cards(
         &self,
         host: &SettingsHost,
@@ -6918,7 +6377,6 @@ impl CompiApp {
         }
         elements
     }
-
     /// A Settings pane: the header line, then the section's page, the search results
     /// or the terminal colors page, and the theme preview's bar at the foot. The terminal
     /// colors page fills the pane, the grid taking the height left in its own scroll;
@@ -6935,7 +6393,6 @@ impl CompiApp {
         };
         let colors = *self.colors();
         let host = SettingsHost::Pane(pane_id.clone());
-        // Narrow panes stack their rows and give the margins' room to the page.
         let stacked = width < STACKED_PANE_WIDTH;
         let margin = if stacked { 16.0 } else { 24.0 };
         let page_width = (width - 2.0 * margin).clamp(1.0, PAGE_MAX_WIDTH);
@@ -6949,10 +6406,6 @@ impl CompiApp {
                 &catalog.pane == pane_id && catalog.target == CatalogTarget::Both
             });
         let page = if terminal_page || appearance_page {
-            // The grid's frame, padding and scrollbar come off the page width.
-            let columns =
-                super::catalog::theme_grid_columns(page_width - super::catalog::THEME_GRID_INSET);
-            pane.grid_columns.set(columns);
             let grid_row = RowCx {
                 host: host.clone(),
                 row: if terminal_page {
@@ -6971,11 +6424,10 @@ impl CompiApp {
                     &pane.grid.handle,
                     self.settings_scroll_viewport(host.clone(), true, cx),
                 ),
-                columns,
                 terminal_page,
                 cx,
             );
-            let page = div().flex_1().min_w_0().flex().flex_col().gap_6();
+            let page = div().flex_1().min_w_0().flex().flex_col().gap_8();
             let page = if terminal_page {
                 // No `min_h_0`: the page is at least the grid's minimum, so a short pane
                 // scrolls the page instead of drawing past its bottom.
@@ -6993,11 +6445,7 @@ impl CompiApp {
                     cx,
                 )))
                 .child(grid)
-                .children(
-                    self.render_settings_cards(&host, &rows, false, stacked, page_width, cx)
-                        .into_iter()
-                        .map(|card| div().flex_none().child(card)),
-                )
+                .children(self.render_settings_cards(&host, &rows, false, stacked, page_width, cx))
             };
             // Appearance's page scrolls on the pane's scroll, so the keyboard brings its
             // cards into view; the terminal colors page keeps the page it came from's.
@@ -7022,7 +6470,7 @@ impl CompiApp {
                         })
                         .px(px(margin))
                         .py_5()
-                        .child(page.w_full().max_w(px(PAGE_MAX_WIDTH)).mx_auto()),
+                        .child(page.w_full().max_w(px(page_width)).mx_auto()),
                 )
                 .when(!terminal_page, |page| {
                     page.child(self.settings_scroll_viewport(host.clone(), false, cx))
@@ -7043,13 +6491,16 @@ impl CompiApp {
                 self.render_settings_cards(&host, &rows, true, stacked, page_width, cx)
             } else {
                 let (header, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row.header);
-                let mut body = Vec::new();
+                let mut body =
+                    self.render_settings_cards(&host, &rows, false, stacked, page_width, cx);
                 if pane.section != SettingsSection::Projects {
-                    body.push(self.render_settings_heading(&host, pane.section, &header, cx));
+                    let heading = self.render_settings_heading(&host, pane.section, &header, cx);
+                    body.splice(
+                        0..0,
+                        std::iter::once(heading)
+                            .chain(self.render_settings_preview(pane.section, stacked)),
+                    );
                 }
-                body.extend(
-                    self.render_settings_cards(&host, &rows, false, stacked, page_width, cx),
-                );
                 body
             };
             div()
@@ -7072,12 +6523,12 @@ impl CompiApp {
                         .child(
                             div()
                                 .w_full()
-                                .max_w(px(PAGE_MAX_WIDTH))
+                                .max_w(px(page_width))
                                 .mx_auto()
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .gap_6()
+                                .gap_8()
                                 .children(body),
                         ),
                 )
@@ -7132,9 +6583,10 @@ impl CompiApp {
         self.popup = Some(Popup::QuickAppearance);
     }
 
-    /// Quick Appearance: the Appearance rows in a popover on `trigger`, with a way on
-    /// to all settings; a `full_width` trigger fills its slot. It holds the keyboard
-    /// while open; see `quick_appearance_key`.
+    /// Quick Appearance: its title with the scope switch, the theme (the mode switch
+    /// and the theme in effect with Change), the Window rows, then how to flip light and
+    /// dark and a way on to all settings; a `full_width` trigger fills its slot. It holds
+    /// the keyboard while open; see `quick_appearance_key`.
     pub(super) fn render_quick_appearance(
         &self,
         id: &'static str,
@@ -7174,6 +6626,41 @@ impl CompiApp {
             header: false,
         };
         let rows = self.quick_rows();
+        let colors = *self.colors();
+        let muted = color(modal_text_color(colors.muted, &colors));
+        let (header, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row.header);
+        let (theme, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row.id == THEME_ROW);
+        let theme = theme.first().map(|row| {
+            let row = RowCx {
+                host: host.clone(),
+                row: row.id,
+                title: row.title,
+                compact: false,
+                header: false,
+            };
+            div()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(settings_group_label("Theme", &colors))
+                        .child(
+                            div()
+                                .ml_auto()
+                                .child(self.render_appearance_mode(&row, false, cx)),
+                        ),
+                )
+                .child(self.render_current_theme(&row, cx))
+        });
+        let flip = self
+            .configured_shortcut(Command::ToggleThemeAppearance)
+            .map(|key| format!("{} flips light and dark", controls::key_label(key)));
         popover
             .content(
                 div()
@@ -7183,8 +6670,20 @@ impl CompiApp {
                     .gap_3()
                     .child(
                         div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Quick Appearance"),
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Quick Appearance"),
+                            )
+                            .children(header.iter().map(|row| {
+                                self.draw_settings_row(&host, row, true, false, 0.0, cx)
+                            })),
                     )
                     .child(
                         div()
@@ -7196,30 +6695,50 @@ impl CompiApp {
                                     .max_h(px((viewport_height - 160.0).max(160.0)))
                                     .overflow_y_scroll()
                                     .track_scroll(&self.settings.quick.handle)
-                                    .child(div().min_w_0().flex().flex_col().gap_3().children(
-                                        self.render_settings_cards(
-                                            &host,
-                                            &rows,
-                                            false,
-                                            false,
-                                            QUICK_APPEARANCE_WIDTH,
-                                            cx,
-                                        ),
-                                    )),
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_3()
+                                            .children(theme)
+                                            .children(self.render_settings_cards(
+                                                &host,
+                                                &rows,
+                                                false,
+                                                false,
+                                                QUICK_APPEARANCE_WIDTH,
+                                                cx,
+                                            )),
+                                    ),
                             )
                             .child(self.settings_scroll_viewport(host, false, cx)),
                     )
                     .child(
-                        div().flex().justify_end().child(
-                            self.settings_control(
-                                &all,
-                                SettingsAction::OpenSettings,
-                                controls::text_button("open-full-settings", all.title)
-                                    .header()
-                                    .primary(),
-                                cx,
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(UI_SMALL_TEXT_SIZE))
+                                    .text_color(muted)
+                                    .children(flip),
+                            )
+                            .child(
+                                self.settings_control(
+                                    &all,
+                                    SettingsAction::OpenSettings,
+                                    controls::text_button("open-full-settings", all.title)
+                                        .header()
+                                        .primary(),
+                                    cx,
+                                ),
                             ),
-                        ),
                     ),
             )
             .into_any_element()
@@ -7233,7 +6752,7 @@ pub(super) fn settings_card(colors: &ThemeColors) -> Div {
         .w_full()
         .flex()
         .flex_col()
-        .rounded_md()
+        .rounded_lg()
         .border_1()
         .border_color(color(colors.border))
         .bg(color(colors.surface))
@@ -7289,16 +6808,17 @@ fn opens_strip_group(section: SettingsSection) -> bool {
     )
 }
 
-/// A group's label: the line above its card, or a heading inside one. Quiet, so a page
-/// reads as its cards.
+/// A group's label above its card: small capitals, quiet, so a page reads as its cards.
 pub(super) fn settings_group_label(label: impl Into<SharedString>, colors: &ThemeColors) -> Div {
+    let label: SharedString = label.into();
     div()
         .min_w_0()
-        .text_size(px(UI_SMALL_TEXT_SIZE))
-        .line_height(px(UI_SMALL_LINE_HEIGHT))
-        .font_weight(FontWeight::MEDIUM)
+        .px(px(2.0))
+        .text_size(px(11.0))
+        .line_height(px(14.0))
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(color(modal_text_color(colors.muted, colors)))
-        .child(label.into())
+        .child(SharedString::from(label.to_uppercase()))
 }
 
 /// Seconds since the Unix epoch, for the update views' "Checked 5 min ago".
@@ -7366,9 +6886,84 @@ mod tests {
     use super::*;
 
     fn ids(query: &str) -> Vec<&'static str> {
-        rows_for(SettingsSection::Appearance, query)
+        AdvancedGroups::default()
+            .rows(SettingsSection::Appearance, query)
             .map(|row| row.id)
             .collect()
+    }
+
+    #[test]
+    fn advanced_groups_reveal_only_their_own_controls_in_traversal_order() {
+        let mut groups = AdvancedGroups::default();
+        let order = |groups: &AdvancedGroups| {
+            focus_order(
+                false,
+                groups
+                    .rows(SettingsSection::Advanced, "")
+                    .filter_map(|row| {
+                        let action = match row.id {
+                            "advanced-recovery" | "advanced-performance" => {
+                                SettingsAction::ToggleAdvanced
+                            }
+                            "restart-daemon" => SettingsAction::RestartDaemon,
+                            "show-fps" => SettingsAction::ToggleFps,
+                            REBUILD_ROW => SettingsAction::RebuildRenderer,
+                            DIAGNOSTICS_ROW => SettingsAction::CopyPerformance,
+                            "configuration" => SettingsAction::OpenConfiguration,
+                            _ => return None,
+                        };
+                        Some((row.id, vec![action]))
+                    }),
+            )
+        };
+        let trigger = Stop::Control {
+            row: "advanced-performance",
+            action: SettingsAction::ToggleAdvanced,
+        };
+        let next_group = Stop::Control {
+            row: "configuration",
+            action: SettingsAction::OpenConfiguration,
+        };
+        let hidden = Stop::Control {
+            row: REBUILD_ROW,
+            action: SettingsAction::RebuildRenderer,
+        };
+        let closed = order(&groups);
+        assert_eq!(step(&closed, Some(trigger), true), Some(next_group));
+        assert_eq!(step(&closed, Some(next_group), false), Some(trigger));
+        groups.toggle("advanced-performance");
+        let expanded = order(&groups);
+        assert_eq!(step(&expanded, Some(trigger), true), Some(hidden));
+        assert_eq!(step(&expanded, Some(hidden), false), Some(trigger));
+        assert!(!expanded.iter().any(|stop| matches!(
+            stop,
+            Stop::Control {
+                row: "restart-daemon",
+                ..
+            }
+        )));
+        assert_eq!(order(&AdvancedGroups::default()), closed);
+        groups.toggle("advanced-performance");
+        assert_eq!(order(&groups), closed);
+    }
+
+    #[test]
+    fn search_reaches_folded_rows_without_changing_which_groups_are_open() {
+        let mut groups = AdvancedGroups::default();
+        groups.toggle("advanced-tab-details");
+        let rows = |query: &str| {
+            groups
+                .rows(SettingsSection::Appearance, query)
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+        };
+        let before = rows("");
+        assert!(before.contains(&"metadata-dimensions"));
+        assert!(!before.contains(&"custom-typography"));
+        let matched = rows("fallback fonts");
+        assert!(matched.contains(&"custom-typography"));
+        assert!(!matched.contains(&"advanced-fonts"));
+        assert_eq!(rows("   "), before);
     }
 
     #[test]
@@ -7425,13 +7020,18 @@ mod tests {
                 "blur",
                 "window-overrides",
                 "ui-font",
+                "terminal-font",
+                "font-size",
+                "file-text-size",
+                "chat-text-size",
+                "advanced-fonts",
                 "density",
                 "sidebar-width",
                 "window-layout",
                 "metadata-directory",
                 "metadata-process",
                 "metadata-git",
-                "metadata-dimensions",
+                "advanced-tab-details",
                 "focus-indicator",
                 "spinner"
             ]
@@ -7483,12 +7083,12 @@ mod tests {
         assert_eq!(
             ids("font"),
             [
+                "ui-font",
                 "terminal-font",
                 "font-size",
                 "file-text-size",
-                "custom-typography",
                 "chat-text-size",
-                "ui-font",
+                "custom-typography",
                 COMMANDS_ROW
             ]
         );
@@ -7505,13 +7105,19 @@ mod tests {
         assert_eq!(settings("opacity"), ["transparency", "opacity"]);
         // Descriptions.
         assert_eq!(settings("foreground process"), ["metadata-process"]);
-        // Compi's performance tools are Advanced's; Monitor's words find its page.
+        // Compi's performance tools and its restart are Advanced's; Monitor's words find
+        // its button.
         assert_eq!(settings("rebuild"), [REBUILD_ROW]);
-        assert_eq!(
-            settings("fps"),
-            ["show-fps", RESOURCES_ROW, DIAGNOSTICS_ROW]
-        );
-        assert!(ids("network").contains(&MONITOR_ROW));
+        assert_eq!(settings("fps"), ["show-fps", DIAGNOSTICS_ROW]);
+        assert_eq!(settings("frozen"), ["restart-compi"]);
+        assert!(ids("network").contains(&"monitor-open"));
+        // A font can be found by the name shown in its picker, even after it moves.
+        for font in TerminalFontPreset::ALL.iter() {
+            assert!(settings(font.label()).contains(&"terminal-font"));
+        }
+        for font in UiFontPreset::ALL.iter() {
+            assert!(settings(font.label()).contains(&"ui-font"));
+        }
         // Every agent's program and name find Default agent and the Agents page.
         for agent in ChatHarness::ALL {
             for word in [agent.program(), agent.name()] {
@@ -7672,27 +7278,21 @@ mod tests {
             })
         );
         // The scope switch sits on the page's heading line, so it comes first in its
-        // sections, ahead of their first group: Theme, and Colors in Advanced.
+        // sections, ahead of their first group: Theme, and Recovery in Advanced.
         for (section, group) in [
             (SettingsSection::Appearance, "Theme"),
-            (SettingsSection::Advanced, "Colors"),
+            (SettingsSection::Advanced, RECOVERY_GROUP),
         ] {
             let mut rows = rows_for(section, "");
             assert!(rows.next().unwrap().header);
             assert_eq!(rows.next().unwrap().group, Some(group));
         }
-        // Monitor's Open as pane leads its page the same way, above Overview.
-        let mut monitor = rows_for(SettingsSection::Monitor, "");
-        assert!(monitor.next().unwrap().header);
-        assert_eq!(monitor.next().unwrap().id, MONITOR_ROW);
-        assert_eq!(ROWS.iter().filter(|row| row.header).count(), 3);
+        assert_eq!(ROWS.iter().filter(|row| row.header).count(), 2);
     }
 
     #[test]
     fn rows_sit_under_group_labels_in_a_fixed_order() {
-        // No group: General's rows, which are its whole page under its heading, and the
-        // page rows that draw their own labels: the project list, the command list,
-        // Overview and the release notes.
+        // Specialized pages supply their own labels; every other row has a group.
         let ungrouped: Vec<_> = ROWS
             .iter()
             .filter(|row| !row.header && row.group.is_none())
@@ -7700,23 +7300,7 @@ mod tests {
             .collect();
         assert_eq!(
             ungrouped,
-            [
-                "new-tab",
-                "tab-bar-visibility",
-                "chat-agent",
-                "shell",
-                "confirm-close",
-                PROJECTS_ROW,
-                COMMANDS_ROW,
-                MONITOR_ROW,
-                "update-notes"
-            ]
-        );
-        assert!(
-            ROWS.iter()
-                .filter(|row| ungrouped.contains(&row.id))
-                .all(|row| row.section == SettingsSection::General
-                    || matches!(row.draw, Draw::Page(_)))
+            [PROJECTS_ROW, COMMANDS_ROW, "monitor-open", "update-notes"]
         );
         // Each section's labels top to bottom; a page row stands for its own.
         let groups = |section| {
@@ -7734,30 +7318,25 @@ mod tests {
             [
                 "Theme",
                 "Window",
-                "Text",
+                "Fonts",
                 "Layout",
                 "Tab details",
-                "Focus",
-                "Motion"
+                "Focus and motion"
             ]
         );
         assert_eq!(
             groups(SettingsSection::Notifications),
             ["Delivery", "Events", "Sound", "Program status"]
         );
-        // General draws no group label; its shell choice is Windows only.
-        assert!(rows_for(SettingsSection::General, "").all(|row| row.group.is_none()));
+        assert_eq!(groups(SettingsSection::General), ["New work", "Window"]);
+        assert_eq!(groups(SettingsSection::Chat), ["Messages", "Threads"]);
         assert_eq!(
             groups(SettingsSection::Terminal),
-            ["Shell", "Font", "Dev servers", "Prompt"]
+            ["Prompt", "Shell", "Dev servers"]
         );
         assert_eq!(
             groups(SettingsSection::Agents),
-            ["Programs", "Permissions", "OMP"]
-        );
-        assert_eq!(
-            groups(SettingsSection::Chat),
-            ["Messages", "Opening", "Worktrees"]
+            ["Programs", "Agent behavior"]
         );
         assert_eq!(groups(SettingsSection::Projects), ["Projects"]);
         assert_eq!(groups(SettingsSection::Keyboard), ["Commands"]);
@@ -7768,7 +7347,12 @@ mod tests {
         );
         assert_eq!(
             groups(SettingsSection::Advanced),
-            ["Colors", PERFORMANCE_GROUP, RECOVERY_GROUP]
+            [
+                RECOVERY_GROUP,
+                PERFORMANCE_GROUP,
+                CONFIGURATION_GROUP,
+                "Colors"
+            ]
         );
         // Every page says what it covers, and every row what it does, without
         // repeating its group's label.
@@ -7822,18 +7406,5 @@ mod tests {
         );
         assert!(agent_places(Some("Ubuntu"), Some(&install(None, None))).is_empty());
         assert!(agent_places(Some("Ubuntu"), None).is_empty());
-    }
-
-    #[test]
-    fn left_and_right_stop_at_a_choices_ends_and_enter_goes_round() {
-        // Left and Right (no wrap) stay at the ends.
-        assert_eq!(choice_index(0, 3, false, false), 0);
-        assert_eq!(choice_index(1, 3, false, false), 0);
-        assert_eq!(choice_index(1, 3, true, false), 2);
-        assert_eq!(choice_index(2, 3, true, false), 2);
-        // Enter (forward, wrapping) goes from the last to the first.
-        assert_eq!(choice_index(2, 3, true, true), 0);
-        assert_eq!(choice_index(0, 3, false, true), 2);
-        assert_eq!(choice_index(0, 1, true, true), 0);
     }
 }

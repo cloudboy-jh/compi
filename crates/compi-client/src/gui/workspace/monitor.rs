@@ -10,11 +10,10 @@
 //! window's.
 //!
 //! Watchers per source feed it (`watch`): a source's totals while a Monitor pane
-//! showing it, or Settings → Monitor (the host's), is drawn; its processes while a
-//! drawn pane on it shows Overview (Memory by app) or Processes, or Settings → Monitor
-//! (which draws Overview's cards) is drawn; and one window-wide fetcher of the apps'
-//! icons (`icons`). Totals and process IDs of two sources never mix. Pausing freezes
-//! what is drawn while samples keep arriving; resuming jumps to the newest.
+//! showing it is drawn; its processes while a drawn pane on it shows Overview (Memory
+//! by app) or Processes; and one window-wide fetcher of the apps' icons (`icons`).
+//! Totals and process IDs of two sources never mix. Pausing freezes what is drawn
+//! while samples keep arriving; resuming jumps to the newest.
 use super::*;
 use crate::gui::controls::IconName;
 use crate::monitor::history::ProcessHistory;
@@ -59,14 +58,6 @@ const HEADER_SUBTITLE_MIN_WIDTH: f32 = 440.0;
 /// Over a page whose samples stopped coming.
 const STALE_NOTE: &str =
     "Not updating: no new sample from the daemon for a while; the values shown are out of date.";
-
-/// Where Overview's cards are drawn: in a Monitor pane, or in Settings → Monitor, whose
-/// cards open Monitor.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum OverviewHost {
-    Pane(PaneId),
-    Settings,
-}
 
 /// What a click on Overview opens: a page, or Processes on an app of Memory by app.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,8 +150,7 @@ enum SourceList {
 #[derive(Default)]
 pub(in crate::gui) struct MonitorUi {
     panes: HashMap<PaneId, MonitorPane>,
-    /// The feeds of each source a pane (or Settings → Monitor) shows or showed until
-    /// its watchers stopped.
+    /// The feeds of each source a pane shows or showed until its watchers stopped.
     sources: HashMap<MonitorSource, SourceFeeds>,
     /// Stands in for a source with no feeds yet: nothing read.
     unread: SourceFeeds,
@@ -171,9 +161,6 @@ pub(in crate::gui) struct MonitorUi {
     /// How much history the graphs show.
     span: Span,
     paused: bool,
-    /// What the next Monitor pane drawn opens on: set when Settings → Monitor opens
-    /// Monitor from a card before the pane has client state.
-    pending: Option<MonitorTarget>,
     /// A Processes header being resized or moved.
     column_drag: Option<ColumnDrag>,
 }
@@ -236,16 +223,6 @@ impl CompiApp {
     /// carries it), else shows it in place of the focused terminal, else opens one
     /// beside the focused pane (in a tab of its own when the window has none).
     pub(super) fn open_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_monitor_on(None, window, cx);
-    }
-
-    /// Opens Monitor as `open_monitor` does, then shows `target` in it.
-    fn open_monitor_on(
-        &mut self,
-        target: Option<MonitorTarget>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
         if self.overlay.is_some() {
             self.dismiss_overlay();
         }
@@ -258,18 +235,9 @@ impl CompiApp {
                 self.select_terminal(tab, false);
             }
             self.reveal_view(&pane_id);
-            self.focus_pane(pane_id.clone());
-            match target {
-                Some(target) if self.monitor.panes.contains_key(&pane_id) => {
-                    // Settings → Monitor's cards are the host's.
-                    self.set_monitor_source(&pane_id, MonitorSource::Host);
-                    self.show_monitor_target(&pane_id, target);
-                }
-                target => self.monitor.pending = target,
-            }
+            self.focus_pane(pane_id);
             return;
         }
-        self.monitor.pending = target;
         let content = PaneContent::Monitor(MonitorContent::default());
         if let Some(terminal) = self.focused_terminal() {
             self.show_view(&terminal, content, window, cx);
@@ -339,21 +307,6 @@ impl CompiApp {
         }
     }
 
-    /// A click on Overview: in a pane it shows `target` there; in Settings it opens
-    /// Monitor on `target`.
-    fn open_overview_target(
-        &mut self,
-        host: &OverviewHost,
-        target: MonitorTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match host {
-            OverviewHost::Pane(pane_id) => self.show_monitor_target(pane_id, target),
-            OverviewHost::Settings => self.open_monitor_on(Some(target), window, cx),
-        }
-    }
-
     /// Shows `target` in the Monitor pane `pane_id`.
     fn show_monitor_target(&mut self, pane_id: &PaneId, target: MonitorTarget) {
         match target {
@@ -365,9 +318,9 @@ impl CompiApp {
     }
 
     /// Before drawing: state for each Monitor pane shown, its page and source sent to
-    /// the daemon when they changed, the watchers of each source running while wanted
-    /// (Settings → Monitor wants the host's that a pane showing Overview does), the
-    /// daemon's sources read once, and the inspectors shown asking about their process.
+    /// the daemon when they changed, the watchers of each source running while wanted,
+    /// the daemon's sources read once, and the inspectors shown asking about their
+    /// process.
     pub(super) fn prepare_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(workspace) = &self.workspace else {
             return;
@@ -387,13 +340,9 @@ impl CompiApp {
         for (pane_id, daemon) in &shown {
             self.sync_monitor_pane(pane_id, daemon, window, cx);
         }
-        let settings = self.settings_row_shown(super::settings::MONITOR_ROW);
         // Per source, whether its totals and its processes are wanted. Overview's Memory
         // by app needs the processes too; resource pages do not.
         let mut wanted: HashMap<MonitorSource, (bool, bool)> = HashMap::new();
-        if settings {
-            wanted.insert(MonitorSource::Host, (true, true));
-        }
         for (pane_id, _) in &shown {
             if let Some(pane) = self.monitor.panes.get(pane_id) {
                 let want = wanted.entry(pane.source.clone()).or_default();
@@ -485,11 +434,6 @@ impl CompiApp {
             None => {
                 let pane = self.new_monitor_pane(pane_id, daemon.clone(), window, cx);
                 self.monitor.panes.insert(pane_id.clone(), pane);
-                if let Some(target) = self.monitor.pending.take() {
-                    // Pending targets come from Settings → Monitor, which shows the host.
-                    self.set_monitor_source(pane_id, MonitorSource::Host);
-                    self.show_monitor_target(pane_id, target);
-                }
             }
             Some(pane) => {
                 let adopt = if pane.sent.as_ref() == Some(daemon) {

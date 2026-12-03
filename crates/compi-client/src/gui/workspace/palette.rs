@@ -1221,7 +1221,8 @@ mod tests {
             project_files: ProjectFiles::NoProject,
             now_ms: 0,
         };
-        // "compi" names a tab, Quit Compi, a project and (in this search) a file.
+        // "compi" names a tab, Quit Compi, Restart Compi, a project and (in this search)
+        // a file.
         let groups = choices("compi", None, &sources);
         assert_eq!(
             kinds(&groups),
@@ -1232,7 +1233,9 @@ mod tests {
                 GroupKind::Files
             ]
         );
-        assert_eq!(groups[1].rows[0].target, Target::Command(Command::Quit));
+        let commands: Vec<_> = groups[1].rows.iter().map(|row| &row.target).collect();
+        assert!(commands.contains(&&Target::Command(Command::Quit)));
+        assert!(commands.contains(&&Target::Command(Command::RestartCompi)));
         let groups = choices("tab", None, &sources);
         assert_eq!(kinds(&groups), [GroupKind::Commands, GroupKind::Files]);
         // With a query, commands are one group.

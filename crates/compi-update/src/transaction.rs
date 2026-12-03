@@ -1098,7 +1098,8 @@ fn validate_request(request: &RelaunchRequest) -> Result<()> {
     }
     Ok(())
 }
-fn process_alive(pid: u32) -> Result<bool> {
+/// Whether process `pid` is still running.
+pub fn process_alive(pid: u32) -> Result<bool> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::{

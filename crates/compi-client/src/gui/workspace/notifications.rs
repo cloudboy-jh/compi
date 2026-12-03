@@ -17,7 +17,7 @@
 //! A system notification carries its own sound; a toast shown only in Compi plays it
 //! through the same system quiet checks.
 
-use super::settings::{RowCx, SettingsAction};
+use super::settings::{RowCx, SettingsAction, row_description};
 use super::*;
 use crate::config::{NotificationDelivery, NotificationSound};
 use crate::gui::controls::IconName;
@@ -41,7 +41,7 @@ const OS_STATUS_TTL: Duration = Duration::from_secs(3);
 /// The waits Settings offers for Focused pane, in seconds; 0 is Never.
 const FOCUSED_PANE_CHOICES: [u32; 6] = [0, 15, 30, 60, 120, 300];
 /// What Settings and test results call the system that shows notifications.
-const SYSTEM_NAME: &str = if cfg!(windows) {
+pub(super) const SYSTEM_NAME: &str = if cfg!(windows) {
     "Windows"
 } else if cfg!(target_os = "macos") {
     "macOS"
@@ -227,20 +227,6 @@ fn wait_text(seconds: u32) -> String {
         60 => "1 minute".into(),
         seconds if seconds % 60 == 0 => format!("{} minutes", seconds / 60),
         seconds => format!("{seconds} seconds"),
-    }
-}
-
-/// What a delivery mode does, in a sentence.
-fn delivery_detail(delivery: NotificationDelivery) -> String {
-    match delivery {
-        NotificationDelivery::Automatic => format!(
-            "In Compi while it is the active app; from {SYSTEM_NAME} while it is in the background."
-        ),
-        NotificationDelivery::InApp => {
-            "Only in Compi, at the bottom right of the window showing the terminal.".into()
-        }
-        NotificationDelivery::Os => format!("Only from {SYSTEM_NAME}, even while Compi is active."),
-        NotificationDelivery::Both => format!("In Compi and from {SYSTEM_NAME}, each time."),
     }
 }
 
@@ -749,52 +735,36 @@ impl CompiApp {
         row: &RowCx,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let popup = Popup::NotificationDelivery;
-        let action = SettingsAction::Select(popup);
-        let current = self.config.notifications.delivery;
-        let focused = self.settings_focused(row, action);
-        let options = NotificationDelivery::ALL.into_iter().map(|delivery| {
-            controls::select_option(delivery.label()).detail(match delivery {
-                NotificationDelivery::Automatic => {
-                    format!("In Compi while it's active, else from {SYSTEM_NAME}")
-                }
-                NotificationDelivery::InApp => "Only in Compi".into(),
-                NotificationDelivery::Os => format!("Only from {SYSTEM_NAME}"),
-                NotificationDelivery::Both => format!("In Compi and from {SYSTEM_NAME}"),
-            })
-        });
-        let open_row = row.clone();
-        let select = controls::select(
-            "notification-delivery-select",
-            options,
-            NotificationDelivery::ALL
-                .iter()
-                .position(|delivery| *delivery == current),
-            self.popup == Some(popup),
+        let control = self.preference_select(
+            row,
+            Popup::NotificationDelivery,
+            (
+                &NotificationDelivery::ALL,
+                self.config.notifications.delivery,
+            ),
+            |delivery| {
+                controls::select_option(delivery.label()).detail(match delivery {
+                    NotificationDelivery::Automatic => {
+                        format!("In Compi while it's active, else from {SYSTEM_NAME}")
+                    }
+                    NotificationDelivery::InApp => "Only in Compi".into(),
+                    NotificationDelivery::Os => format!("Only from {SYSTEM_NAME}"),
+                    NotificationDelivery::Both => format!("In Compi and from {SYSTEM_NAME}"),
+                })
+            },
+            |app, delivery, _, cx| {
+                let mut settings = app.config.notifications;
+                settings.delivery = delivery;
+                app.set_notification_settings(settings, cx);
+            },
+            cx,
+        );
+        self.settings_row(
+            row.title,
+            row_description(row.row).into(),
+            control,
+            row.compact,
         )
-        .placeholder(current.label())
-        .focused(focused)
-        .anchor(Anchor::TopRight)
-        .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
-            this.focus_settings_control(&open_row, action);
-            this.set_popup(popup, *open);
-            cx.notify();
-        }))
-        .on_pick(cx.listener(|this, index: &usize, _, cx| {
-            if let Some(delivery) = NotificationDelivery::ALL.get(*index) {
-                let mut settings = this.config.notifications;
-                settings.delivery = *delivery;
-                this.set_notification_settings(settings, cx);
-            }
-            cx.notify();
-        }));
-        let control = div()
-            .relative()
-            .flex_none()
-            .child(select)
-            .child(self.settings_focus_anchor(focused, cx))
-            .into_any_element();
-        self.settings_row(row.title, delivery_detail(current), control, row.compact)
     }
 
     /// Focused pane: a dropdown of how long the focused pane of the active window goes
@@ -821,13 +791,19 @@ impl CompiApp {
                 .iter()
                 .map(|seconds| controls::select_option(focused_pane_label(*seconds))),
             choices.iter().position(|seconds| *seconds == current),
-            self.popup == Some(popup),
+            focused && self.popup == Some(popup),
         )
         .placeholder(focused_pane_label(current))
         .focused(focused)
-        .anchor(Anchor::TopRight)
+        .anchor(if row.compact {
+            Anchor::TopLeft
+        } else {
+            Anchor::TopRight
+        })
         .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
-            this.focus_settings_control(&open_row, action);
+            if *open {
+                this.focus_settings_control(&open_row, action);
+            }
             this.set_popup(popup, *open);
             cx.notify();
         }))
@@ -845,14 +821,12 @@ impl CompiApp {
             .child(select)
             .child(self.settings_focus_anchor(focused, cx))
             .into_any_element();
-        let detail = match current {
-            0 => "The pane you're in stays quiet while Compi is the active app.".to_owned(),
-            seconds => format!(
-                "The pane you're in notifies too once you haven't typed, clicked or scrolled in its window for {}.",
-                wait_text(seconds)
-            ),
-        };
-        self.settings_row(row.title, detail, control, row.compact)
+        self.settings_row(
+            row.title,
+            row_description(row.row).into(),
+            control,
+            row.compact,
+        )
     }
 
     /// Sound: a dropdown (Off, or the system's notification sound) and Play, which plays
@@ -874,13 +848,19 @@ impl CompiApp {
                 .iter()
                 .map(|sound| controls::select_option(sound.label())),
             sounds.iter().position(|sound| *sound == current),
-            self.popup == Some(popup),
+            focused && self.popup == Some(popup),
         )
         .placeholder(current.label())
         .focused(focused)
-        .anchor(Anchor::TopRight)
+        .anchor(if row.compact {
+            Anchor::TopLeft
+        } else {
+            Anchor::TopRight
+        })
         .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
-            this.focus_settings_control(&open_row, action);
+            if *open {
+                this.focus_settings_control(&open_row, action);
+            }
             this.set_popup(popup, *open);
             cx.notify();
         }))
@@ -906,19 +886,30 @@ impl CompiApp {
                 control.child(play)
             })
             .into_any_element();
-        let detail = match (&self.notifications.sound_result, current) {
-            (Some(result), _) => result.clone(),
-            (None, NotificationSound::Off) => "Notifications are silent.".into(),
-            (None, sound) if sound.on_this_system() != sound => format!(
+        let setting = self.settings_row(
+            row.title,
+            row_description(row.row).into(),
+            control,
+            row.compact,
+        );
+        let note =
+            self.notifications.sound_result.clone().or_else(|| {
+                (current.on_this_system() != current).then(|| format!(
                 "{} is a {OTHER_SYSTEM_NAME} sound, so {SYSTEM_NAME} plays its default sound.",
-                sound.label()
-            ),
-            (None, _) if cfg!(target_os = "macos") => "Plays once per notification, unless Focus is on or Compi's notification sounds are off in System Settings.".into(),
-            (None, _) => format!(
-                "Plays once per notification, as your {SYSTEM_NAME} sound scheme sets it, unless {SYSTEM_NAME} is quiet (Do Not Disturb, presenting, a full-screen app) or its notification sounds are off."
-            ),
-        };
-        self.settings_row(row.title, detail, control, row.compact)
+                current.label()
+            ))
+            });
+        match note {
+            Some(note) => div()
+                .child(setting)
+                .child(
+                    div()
+                        .pb_2()
+                        .child(self.item_detail(note, self.colors().muted)),
+                )
+                .into_any_element(),
+            None => setting,
+        }
     }
 
     /// Play: the notification sound now, through the same checks as a notification.

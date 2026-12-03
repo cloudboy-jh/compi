@@ -180,7 +180,7 @@ unsafe extern "system" fn clear_on_destroy(
 }
 
 /// The root launcher of an installation, else the running program.
-fn relaunch_program() -> PathBuf {
+pub(crate) fn relaunch_program() -> PathBuf {
     if let Ok(install) = compi_update::InstallTarget::detect()
         && install.kind == compi_update::InstallationKind::InstalledWindows
     {

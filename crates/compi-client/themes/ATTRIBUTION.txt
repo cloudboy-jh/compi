@@ -1,16 +1,21 @@
 COMPI BUNDLED THEME ATTRIBUTION
 
 Dark Glass and Warm Carbon are Compi's existing original palettes. Warm Carbon
-uses amber focus, cursor and selection colors.
+uses amber focus, cursor and selection colors. Amoled is a Compi original
+pure-black palette for OLED displays.
 
 The following upstream palettes and terminal mappings were adapted into
 Compi's whole-application semantic roles. Chrome layers, focus accents, muted
 text, selection backgrounds and newly constructed ANSI tables are Compi
 adaptations, not claims of exact upstream UI reproduction. Original terminal
-ANSI values are retained for Catppuccin, Tokyo Night and Dracula. Solarized
-follows the upstream Xresources dark/light base remapping. Nord's ANSI mapping
-uses its named base palette. Retrieved 2026-09-12. All palette data is bundled;
-builds do not use the network.
+ANSI values are retained for Catppuccin, Tokyo Night, Dracula, Rosé Pine,
+Monokai, Night Owl, One Dark Pro, Palenight, Carbonfox and Modus. Synthwave
+'84 retains its upstream ANSI values; Compi fills the black and white entries
+it leaves unset. Vesper and Oxocarbon ANSI tables are constructed by Compi from
+their named palettes. Solarized follows the upstream Xresources dark/light base
+remapping. Nord's ANSI mapping uses its named base palette. Retrieved
+2026-09-12; Rosé Pine through Modus retrieved 2026-12-02. All palette data is
+bundled; builds do not use the network.
 
 CATPPUCCIN (Latte, Frappe, Macchiato, Mocha)
 Copyright (c) 2021 Catppuccin
@@ -62,8 +67,80 @@ License:
 https://github.com/can1357/oh-my-pi/blob/8fad7f10066247d394a962a32302d3d0b5e7efb9/LICENSE
 MIT License
 
-The MIT license terms below apply separately to each of the six projects and
-their copyright notices above:
+ROSÉ PINE (Rosé Pine, Moon, Dawn)
+Copyright (c) mvllow
+Palette: https://github.com/rose-pine/palette/blob/main/palette.json
+License: https://github.com/rose-pine/palette/blob/main/LICENSE
+MIT License
+Copyright (c) Rosé Pine
+Terminal mappings: https://github.com/rose-pine/kitty/tree/main/dist
+License: https://github.com/rose-pine/kitty/blob/main/LICENSE
+MIT License
+
+MONOKAI
+Original Monokai palette by Wimer Hazenberg.
+Copyright (c) 2019 Fabrizio Destro <fabrizio@destro.dev>
+Terminal mapping:
+https://github.com/dexpota/kitty-themes/blob/master/themes/Monokai.conf
+License: https://github.com/dexpota/kitty-themes/blob/master/LICENSE.md
+MIT License
+Copyright (c) 2015 - present Microsoft Corporation
+Chrome colors:
+https://github.com/microsoft/vscode/blob/main/extensions/theme-monokai/themes/monokai-color-theme.json
+License: https://github.com/microsoft/vscode/blob/main/LICENSE.txt
+MIT License
+
+NIGHT OWL (Night Owl, Light Owl)
+Copyright (c) 2018 Sarah Drasner
+Palette and terminal mappings:
+https://github.com/sdras/night-owl-vscode-theme/blob/main/themes/Night%20Owl-color-theme.json
+https://github.com/sdras/night-owl-vscode-theme/blob/main/themes/Night%20Owl-Light-color-theme.json
+License: https://github.com/sdras/night-owl-vscode-theme/blob/main/LICENSE.md
+MIT License
+
+ONE DARK PRO (One Dark Pro, One Dark Pro Darker)
+Copyright (c) 2013-2022 Binaryify
+Palette and terminal mappings:
+https://github.com/Binaryify/OneDark-Pro/blob/master/src/themes/data/oneDarkPro.ts
+https://github.com/Binaryify/OneDark-Pro/blob/master/src/themes/data/oneDarkProDarker.ts
+License: https://github.com/Binaryify/OneDark-Pro/blob/master/LICENSE.txt
+MIT License
+
+PALENIGHT
+Copyright (c) 2017-present Olaolu Olawuyi
+Palette and terminal mapping:
+https://github.com/whizkydee/vscode-palenight-theme/blob/master/themes/palenight.json
+License: https://github.com/whizkydee/vscode-palenight-theme/blob/master/license.md
+MIT License
+
+SYNTHWAVE '84
+Copyright (c) 2019 Robb Owen
+Palette and terminal mapping:
+https://github.com/robb0wen/synthwave-vscode/blob/master/themes/synthwave-color-theme.json
+License: https://github.com/robb0wen/synthwave-vscode/blob/master/LICENSE
+MIT License
+
+VESPER
+Copyright (c) 2023 Rauno Freiberg
+Palette: https://github.com/raunofreiberg/vesper/blob/main/themes/Vesper-dark-color-theme.json
+License: https://github.com/raunofreiberg/vesper/blob/main/LICENSE.md
+MIT License
+
+OXOCARBON
+Copyright (c) 2022 Riccardo Mazzarini
+Palette: https://github.com/nyoom-engineering/oxocarbon.nvim/blob/main/lua/oxocarbon/init.lua
+License: https://github.com/nyoom-engineering/oxocarbon.nvim/blob/main/LICENSE
+MIT License
+
+NIGHTFOX (Carbonfox)
+Copyright (c) 2021 James Simpson
+Palette: https://github.com/EdenEast/nightfox.nvim/blob/main/lua/nightfox/palette/carbonfox.lua
+Terminal mapping: https://github.com/EdenEast/nightfox.nvim/blob/main/extra/carbonfox/kitty.conf
+License: https://github.com/EdenEast/nightfox.nvim/blob/main/LICENSE
+MIT License
+
+The MIT license terms below apply separately to each of the projects and their
+copyright notices above:
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -296,3 +373,20 @@ Apache License
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+
+ALACRITTY THEME (Modus Vivendi, Modus Operandi)
+Copyright 2019-2023 indrajit
+Copyright 2023-     The Alacritty Project
+Source revision: 52d05307d64d988e16678f98f876b54592c2777f
+Palette and terminal mappings:
+https://github.com/alacritty/alacritty-theme/blob/52d05307d64d988e16678f98f876b54592c2777f/themes/modus_vivendi.toml
+https://github.com/alacritty/alacritty-theme/blob/52d05307d64d988e16678f98f876b54592c2777f/themes/modus_operandi.toml
+License:
+https://github.com/alacritty/alacritty-theme/blob/52d05307d64d988e16678f98f876b54592c2777f/LICENSE
+Apache License 2.0; the full license text is reproduced above under TOKYO NIGHT.
+The repository had no NOTICE file at retrieval.
+
+These ports carry the Modus themes palettes by Protesilaos Stavrou
+(https://protesilaos.com/emacs/modus-themes). The Emacs package itself is
+GPL-3.0 and is not bundled; Compi takes only the color values published in the
+Apache-2.0 terminal ports above and constructs the application chrome from them.

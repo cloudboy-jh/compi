@@ -125,6 +125,7 @@ gpui_kit_assets::icon_assets!(
         ArchiveRestore,
         Trash,
         CornerDownLeft,
+        Monitor,
     ]
 );
 
@@ -988,7 +989,8 @@ pub(super) fn spinner(tint: gpui::Hsla) -> AnyElement {
     spinner_at(spinner_style(), tint, SPINNER_SIZE)
 }
 
-/// A spinner of `style`, `size` pixels square: Settings' previews.
+/// A spinner of `style`, `size` pixels square, turning: Settings' preview of the chosen
+/// style and of the one under the pointer.
 pub(super) fn spinner_at(style: SpinnerStyle, tint: gpui::Hsla, size: f32) -> AnyElement {
     let step = spinner_step(style);
     let frame = (SPINNER_EPOCH.elapsed().as_millis() / u128::from(step)) as usize;
@@ -998,6 +1000,18 @@ pub(super) fn spinner_at(style: SpinnerStyle, tint: gpui::Hsla, size: f32) -> An
             paint_spinner(style, frame, tint, bounds, window);
             next_spinner_step(step, window, cx);
         },
+    )
+    .flex_none()
+    .size(px(size))
+    .into_any_element()
+}
+
+/// A spinner of `style`, `size` pixels square, standing on its first frame: Settings'
+/// preview of a style neither chosen nor under the pointer, which costs no redraws.
+pub(super) fn spinner_still(style: SpinnerStyle, tint: gpui::Hsla, size: f32) -> AnyElement {
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| paint_spinner(style, 0, tint, bounds, window),
     )
     .flex_none()
     .size(px(size))
@@ -1524,12 +1538,17 @@ impl RenderOnce for PopoverControl {
     }
 }
 
+/// Draws an option's mark beside its label; `true` in the closed control.
+type OptionPreview = Rc<dyn Fn(bool, &App) -> AnyElement>;
+
 /// One choice of a [`select`].
 #[derive(Clone)]
 pub(super) struct SelectOption {
     label: SharedString,
     detail: Option<SharedString>,
     font: Option<SharedString>,
+    disabled: bool,
+    preview: Option<OptionPreview>,
 }
 
 pub(super) fn select_option(label: impl Into<SharedString>) -> SelectOption {
@@ -1537,6 +1556,8 @@ pub(super) fn select_option(label: impl Into<SharedString>) -> SelectOption {
         label: label.into(),
         detail: None,
         font: None,
+        disabled: false,
+        preview: None,
     }
 }
 
@@ -1552,6 +1573,19 @@ impl SelectOption {
         self.font = Some(family.into());
         self
     }
+
+    /// Remains visible, with a reason, but cannot be picked by pointer or keyboard.
+    pub(super) fn disabled_because(mut self, reason: impl Into<SharedString>) -> Self {
+        self.disabled = true;
+        self.detail = Some(reason.into());
+        self
+    }
+
+    /// Draws a sample before the label. Only the selected or highlighted sample is active.
+    pub(super) fn preview(mut self, draw: impl Fn(bool, &App) -> AnyElement + 'static) -> Self {
+        self.preview = Some(Rc::new(draw));
+        self
+    }
 }
 
 /// A choice among options. Build with [`select`].
@@ -1564,6 +1598,7 @@ pub(super) struct Select {
     open: bool,
     focused: bool,
     anchor: Anchor,
+    full_width: bool,
     on_open_change: Option<OpenHandler>,
     on_pick: Option<PickHandler>,
 }
@@ -1586,6 +1621,7 @@ pub(super) fn select(
         open,
         focused: false,
         anchor: Anchor::TopLeft,
+        full_width: false,
         on_open_change: None,
         on_pick: None,
     }
@@ -1608,6 +1644,12 @@ impl Select {
     /// the right end of a row, so its list opens leftward instead of past the edge.
     pub(super) fn anchor(mut self, anchor: Anchor) -> Self {
         self.anchor = anchor;
+        self
+    }
+
+    /// Fills its slot instead of fitting its value, so a column of selects lines up.
+    pub(super) fn full_width(mut self) -> Self {
+        self.full_width = true;
         self
     }
 
@@ -1639,7 +1681,7 @@ struct SelectList {
 
 /// Where typing `typed` jumps from `from`: the next option starting with it, or for a
 /// repeated letter the next option starting with that letter.
-fn jump_target(labels: &[SharedString], from: usize, typed: &str) -> Option<usize> {
+fn jump_target(options: &[SelectOption], from: usize, typed: &str) -> Option<usize> {
     let mut letters = typed.chars();
     let first = letters.next()?;
     let (prefix, start) = if letters.all(|letter| letter == first) {
@@ -1647,48 +1689,67 @@ fn jump_target(labels: &[SharedString], from: usize, typed: &str) -> Option<usiz
     } else {
         (typed.to_owned(), from)
     };
-    (0..labels.len())
-        .map(|offset| (start + offset) % labels.len())
-        .find(|&index| labels[index].to_lowercase().starts_with(&prefix))
+    (0..options.len())
+        .map(|offset| (start + offset) % options.len())
+        .find(|&index| {
+            !options[index].disabled && options[index].label.to_lowercase().starts_with(&prefix)
+        })
+}
+
+/// The first available choice at or beyond `start` in the given direction, wrapping.
+fn available_option(options: &[SelectOption], start: usize, forward: bool) -> Option<usize> {
+    let count = options.len();
+    (0..count)
+        .map(|offset| (start + if forward { offset } else { count - offset }) % count)
+        .find(|&index| !options[index].disabled)
 }
 
 impl RenderOnce for Select {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (colors, palette) = control_theme(cx);
         let focus = popup_focus(&self.id, window, cx);
-        let current = self
-            .selected
-            .and_then(|index| self.options.get(index))
-            .cloned();
+        let current = self.selected.and_then(|index| self.options.get(index));
         let ring = self.open || self.focused;
-        let trigger = div()
-            .flex_none()
-            .h(px(ControlSize::Header.height()))
-            .max_w(px(POPUP_MAX_WIDTH))
-            .px_2()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .rounded(px(CONTROL_RADIUS))
-            .border_1()
-            .border_color(color(if ring { colors.accent } else { colors.border }))
-            .bg(color(palette.outline[0]))
-            .hover(move |style| style.bg(color(palette.outline[1])))
-            .cursor_pointer()
-            .text_size(px(UI_SMALL_TEXT_SIZE))
-            .text_color(color(palette.outline_text))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .when_some(
-                        current.as_ref().and_then(|option| option.font.clone()),
-                        |label, font| label.font_family(font),
-                    )
-                    .child(current.map_or(self.placeholder.clone(), |option| option.label)),
-            )
-            .child(glyph(IconName::ChevronDown, color(palette.outline_text)))
-            .into_any_element();
+        let trigger =
+            div()
+                .when(self.full_width, |trigger| trigger.w_full())
+                .when(!self.full_width, |trigger| {
+                    trigger.flex_none().max_w(px(POPUP_MAX_WIDTH))
+                })
+                .h(px(ControlSize::Header.height()))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .rounded(px(CONTROL_RADIUS))
+                .border_1()
+                .border_color(color(if ring { colors.accent } else { colors.border }))
+                .bg(color(palette.outline[0]))
+                .hover(move |style| style.bg(color(palette.outline[1])))
+                .cursor_pointer()
+                .text_size(px(UI_SMALL_TEXT_SIZE))
+                .text_color(color(palette.outline_text))
+                .children(
+                    current
+                        .and_then(|option| option.preview.as_ref())
+                        .map(|draw| draw(true, cx)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .when(self.full_width, |label| label.flex_1())
+                        .truncate()
+                        .when_some(
+                            current.and_then(|option| option.font.clone()),
+                            |label, font| label.font_family(font),
+                        )
+                        .child(current.map_or_else(
+                            || self.placeholder.clone(),
+                            |option| option.label.clone(),
+                        )),
+                )
+                .child(glyph(IconName::ChevronDown, color(palette.outline_text)))
+                .into_any_element();
         let content = self
             .open
             .then(|| self.render_list(&focus, palette, window, cx));
@@ -1701,6 +1762,9 @@ impl RenderOnce for Select {
         )
         .track_focus(&focus)
         .p_1()
+        .when(self.full_width, |popover| {
+            popover.trigger_style(StyleRefinement::default().w_full())
+        })
         .when_some(content, |popover, content| popover.child(content))
     }
 }
@@ -1715,7 +1779,8 @@ impl Select {
     ) -> Div {
         let selected = self.selected;
         let list = window.use_keyed_state(child_id(&self.id, "list"), cx, |_, _| {
-            let highlight = selected.unwrap_or(0);
+            let highlight =
+                available_option(&self.options, selected.unwrap_or(0), true).unwrap_or(0);
             let scroll = ScrollHandle::new();
             scroll.scroll_to_item(highlight);
             SelectList {
@@ -1741,33 +1806,34 @@ impl Select {
                 }
             })
         };
-        let labels: Rc<[SharedString]> = self
-            .options
-            .iter()
-            .map(|option| option.label.clone())
-            .collect();
+        let options = self.options.clone();
         let on_key: KeyHandler = {
             let list = list.clone();
             let pick = pick.clone();
             Rc::new(move |key, window, cx| {
-                let count = labels.len();
+                let count = options.len();
                 if count == 0 {
                     return;
                 }
                 let current = list.read(cx).highlight;
                 let next = match key.key.as_str() {
-                    "up" => (current + count - 1) % count,
-                    "down" => (current + 1) % count,
-                    "home" | "pageup" => 0,
-                    "end" | "pagedown" => count - 1,
-                    "enter" => return pick(&current, window, cx),
+                    "up" => available_option(&options, (current + count - 1) % count, false),
+                    "down" => available_option(&options, (current + 1) % count, true),
+                    "home" | "pageup" => available_option(&options, 0, true),
+                    "end" | "pagedown" => available_option(&options, count - 1, false),
+                    "enter" => {
+                        if options.get(current).is_some_and(|option| !option.disabled) {
+                            pick(&current, window, cx);
+                        }
+                        return;
+                    }
                     _ => {
                         let modified =
                             key.modifiers.control || key.modifiers.alt || key.modifiers.platform;
                         let Some(letter) = key.key_char.as_deref().filter(|_| !modified) else {
                             return;
                         };
-                        let Some(next) = list.update(cx, |list, _| {
+                        list.update(cx, |list, _| {
                             let now = Instant::now();
                             if list
                                 .typed_at
@@ -1777,13 +1843,11 @@ impl Select {
                             }
                             list.typed.push_str(&letter.to_lowercase());
                             list.typed_at = Some(now);
-                            jump_target(&labels, current, &list.typed)
-                        }) else {
-                            return;
-                        };
-                        next
+                            jump_target(&options, current, &list.typed)
+                        })
                     }
                 };
+                let Some(next) = next else { return };
                 list.update(cx, |list, cx| {
                     list.highlight = next;
                     list.scroll.scroll_to_item(next);
@@ -1803,19 +1867,22 @@ impl Select {
                 .items_center()
                 .gap_2()
                 .rounded(px(CONTROL_RADIUS))
-                .when(index == highlight, |row| row.bg(color(palette.ghost_hover)))
-                .cursor_pointer()
-                .on_mouse_move(move |_, _, cx| {
-                    list.update(cx, |list, cx| {
-                        if list.highlight != index {
-                            list.highlight = index;
-                            cx.notify();
-                        }
-                    });
-                })
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    pick(&index, window, cx);
+                .when(option.disabled, |row| row.opacity(0.55))
+                .when(!option.disabled, |row| {
+                    row.when(index == highlight, |row| row.bg(color(palette.ghost_hover)))
+                        .cursor_pointer()
+                        .on_mouse_move(move |_, _, cx| {
+                            list.update(cx, |list, cx| {
+                                if list.highlight != index {
+                                    list.highlight = index;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            pick(&index, window, cx);
+                        })
                 })
                 .child(
                     div()
@@ -1824,6 +1891,12 @@ impl Select {
                         .when(selected == Some(index), |mark| {
                             mark.child(glyph(IconName::Check, color(palette.popup_text)))
                         }),
+                )
+                .children(
+                    option
+                        .preview
+                        .as_ref()
+                        .map(|draw| draw(selected == Some(index) || index == highlight, cx)),
                 )
                 .child(
                     div()
@@ -2367,10 +2440,8 @@ mod tests {
 
     #[test]
     fn typing_jumps_by_prefix_and_a_repeated_letter_cycles() {
-        let labels: Vec<SharedString> =
-            ["System", "JetBrains Mono", "IBM Plex", "Inter", "Iosevka"]
-                .map(SharedString::from)
-                .to_vec();
+        let labels =
+            ["System", "JetBrains Mono", "IBM Plex", "Inter", "Iosevka"].map(select_option);
         assert_eq!(jump_target(&labels, 0, "i"), Some(2));
         assert_eq!(jump_target(&labels, 2, "i"), Some(3));
         assert_eq!(jump_target(&labels, 2, "ii"), Some(3));
@@ -2378,6 +2449,22 @@ mod tests {
         assert_eq!(jump_target(&labels, 2, "io"), Some(4));
         assert_eq!(jump_target(&labels, 2, "ib"), Some(2));
         assert_eq!(jump_target(&labels, 0, "x"), None);
+    }
+
+    #[test]
+    fn unavailable_choices_are_skipped_by_arrows_and_typing() {
+        let options = [
+            select_option("Alpha").disabled_because("Not installed"),
+            select_option("Another"),
+            select_option("Beta").disabled_because("Not installed"),
+            select_option("Bravo"),
+        ];
+        assert_eq!(available_option(&options, 0, true), Some(1));
+        assert_eq!(available_option(&options, 0, false), Some(3));
+        assert_eq!(available_option(&options, 2, true), Some(3));
+        assert_eq!(jump_target(&options, 3, "a"), Some(1));
+        assert_eq!(jump_target(&options, 1, "be"), None);
+        assert_eq!(available_option(&options[..1], 0, true), None);
     }
 
     #[test]
@@ -2426,6 +2513,9 @@ mod tests {
             IconName::ChevronLeft,
             IconName::ChevronRight,
             IconName::Ellipsis,
+            IconName::Monitor,
+            IconName::Sun,
+            IconName::Moon,
         ] {
             let path = icon.path();
             assert!(

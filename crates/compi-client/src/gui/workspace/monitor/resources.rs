@@ -267,13 +267,7 @@ impl CompiApp {
             breakdown: memory
                 .filter(|memory| !memory.kinds.is_empty())
                 .map(|memory| {
-                    self.render_memory_by_type(
-                        &OverviewHost::Pane(pane_id.clone()),
-                        memory,
-                        content_width,
-                        false,
-                        cx,
-                    )
+                    self.render_memory_by_type(pane_id, memory, content_width, false, cx)
                 }),
         }
     }

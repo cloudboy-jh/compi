@@ -10,7 +10,7 @@ use crate::{
     },
     monitor::ColumnLayout,
     project_history::ProjectHistory,
-    theme::{BackgroundEffect, ThemeId},
+    theme::{AppearanceMode, BackgroundEffect, ThemeId},
 };
 use compi_protocol::{
     ContentEnvironment, LayoutNode, PaneId, Project, ServerId, SessionId, TabId, TerminalIdentity,
@@ -91,6 +91,8 @@ pub struct WindowAppearanceOverrides {
     pub terminal_opacity: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_effect: Option<BackgroundEffect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<AppearanceMode>,
 }
 
 impl WindowAppearanceOverrides {

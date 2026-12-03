@@ -141,10 +141,10 @@ pub fn overview_layout(page_width: f32, memory_by_type: bool) -> OverviewLayout 
     }
 }
 
-/// Overview's cards across `content_width`, without padding (Settings → Monitor draws
-/// them on its own page): the most columns (of 3, 2, 1) whose cards stay at least
-/// [`MIN_CARD_WIDTH`], and the cards placed so every row is full.
-pub fn overview_grid(content_width: f32, memory_by_type: bool) -> OverviewLayout {
+/// Overview's cards across `content_width`, without padding: the most columns (of 3,
+/// 2, 1) whose cards stay at least [`MIN_CARD_WIDTH`], and the cards placed so every
+/// row is full.
+fn overview_grid(content_width: f32, memory_by_type: bool) -> OverviewLayout {
     let content_width = content_width.clamp(1.0, MAX_CONTENT_WIDTH);
     let gap = gap(content_width);
     let per_column = |columns: usize| (content_width - gap * (columns - 1) as f32) / columns as f32;
