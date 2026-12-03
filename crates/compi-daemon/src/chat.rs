@@ -22,7 +22,7 @@ use compi_protocol::chat::{
     MAX_CHAT_PROMPT_BYTES, MAX_CHAT_QUEUED, ThreadActivity, ThreadInfo,
 };
 use compi_protocol::program_status::{BlockedKind, ProgramState, ProgramStatusRecord};
-use compi_protocol::{ContentEnvironment, LayoutNode, SurfaceId, WorkspaceSnapshot};
+use compi_protocol::{ContentEnvironment, LayoutNode, Project, SurfaceId, WorkspaceSnapshot};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -35,6 +35,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod acp;
 mod claude;
 mod codex;
+mod commits;
 mod handoff;
 mod launch;
 mod login;
@@ -52,12 +53,16 @@ use opencode::OpenCode;
 use pi::Pi;
 use threads::{ThreadRecord, ThreadStore};
 
+pub(crate) use commits::{ChatCommits, CommitSpan};
+
 /// Standard error kept to explain an exit.
 const STDERR_TAIL_BYTES: usize = 2048;
 /// How long a stopping harness may take to exit on its own once its input closes.
 const STOP_GRACE: Duration = Duration::from_millis(500);
 /// How long a window waits for the harness to list its sessions.
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the caller waits for OMP to confirm a live model selection.
+const MODEL_SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// A whole state sent to a window stays this small; tool output and diffs of the oldest
 /// calls are left out beyond it, so a long session still fits one control frame.
 const WATCH_STATE_BYTES: usize = 6 * 1024 * 1024;
@@ -67,6 +72,10 @@ const AGENT_ACTIVITY_CHARS: usize = 160;
 const MAX_THREAD_TITLE_CHARS: usize = 200;
 #[cfg(windows)]
 pub(crate) const WSL_EXE: &str = r"C:\Windows\System32\wsl.exe";
+
+/// Per saved thread, the calls that ran `git commit` and the change of the thread they
+/// were read at.
+type SavedCommits = HashMap<String, (u64, Arc<[CommitSpan]>)>;
 
 /// Every chat this daemon runs.
 #[derive(Default)]
@@ -78,6 +87,7 @@ pub struct ChatHub {
     /// The daemon's instance, which harnesses get as a terminal's shell does.
     instance: OnceLock<Option<String>>,
     threads: Arc<ThreadStore>,
+    commits: Mutex<SavedCommits>,
 }
 
 /// The daemon's chats.
@@ -135,6 +145,7 @@ impl ChatHub {
                     self.instance.get().cloned().flatten(),
                     approval,
                     picks.clone(),
+                    None,
                     surface,
                     thread,
                 );
@@ -213,8 +224,11 @@ impl ChatHub {
         };
         // RFC 3339 times in UTC, as every agent's listing gives them, sort as text.
         sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
-        let fill = lock(&chat.inner).driver.wire().fill_sessions;
-        fill(&chat.content, &mut sessions);
+        let (fill, environment) = {
+            let inner = lock(&chat.inner);
+            (inner.driver.wire().fill_sessions, inner.agent_environment())
+        };
+        fill(&environment, &mut sessions);
         Ok(sessions)
     }
 
@@ -450,6 +464,62 @@ impl ChatHub {
         threads
     }
 
+    /// The threads of `project` that ran `git commit` while `[from_ms, to_ms]` was not far
+    /// off, with when those calls ran.
+    pub(crate) fn commits(&self, project: &Project, from_ms: u64, to_ms: u64) -> Vec<ChatCommits> {
+        let now = now_ms();
+        self.threads
+            .list()
+            .into_iter()
+            .filter_map(|stored| {
+                let running = lock(&self.chats).get(&stored.chat.id).cloned();
+                let until_ms = if running.is_some() {
+                    now
+                } else {
+                    stored.updated_ms
+                };
+                if !commits::overlaps((stored.created_ms, until_ms), (from_ms, to_ms))
+                    || crate::project::project_of(
+                        &stored.chat.environment,
+                        stored.chat.project_folder(),
+                    )
+                    .is_none_or(|found| found.project != *project)
+                {
+                    return None;
+                }
+                let spans = match running {
+                    Some(chat) => {
+                        commits::commit_spans(&lock(&chat.inner).state.entries, now).into()
+                    }
+                    None => self.saved_commits(&stored.chat.id, stored.updated_ms),
+                };
+                (!spans.is_empty()).then_some(ChatCommits {
+                    chat: stored.chat.id,
+                    harness: stored.chat.harness,
+                    spans,
+                })
+            })
+            .collect()
+    }
+
+    /// The calls of saved thread `id`, last changed at `updated_ms`, that ran `git commit`;
+    /// read from its transcript once per change.
+    fn saved_commits(&self, id: &str, updated_ms: u64) -> Arc<[CommitSpan]> {
+        if let Some((read_at, spans)) = lock(&self.commits).get(id)
+            && *read_at == updated_ms
+        {
+            return spans.clone();
+        }
+        let spans: Arc<[CommitSpan]> = self
+            .threads
+            .load(id)
+            .map(|record| commits::commit_spans(&record.entries, record.updated_ms))
+            .unwrap_or_default()
+            .into();
+        lock(&self.commits).insert(id.to_owned(), (updated_ms, spans.clone()));
+        spans
+    }
+
     /// Deletes thread `id`: its harness stops and its transcript goes. A thread a pane or
     /// view of `workspace` holds is kept.
     pub fn delete_thread(&self, id: &str, workspace: &WorkspaceSnapshot) -> Result<(), String> {
@@ -464,6 +534,7 @@ impl ChatHub {
             chat.close();
         }
         self.threads.delete(id);
+        lock(&self.commits).remove(id);
         Ok(())
     }
 
@@ -815,8 +886,8 @@ struct Wire {
     /// The agent's sessions in the chat's folder.
     list_sessions: fn(&Chat, &mut Inner) -> Result<SessionsReply, String>,
     /// Adds what the agent's files tell of each listed session (first prompt, last
-    /// reply) when its listing lacks it.
-    fill_sessions: fn(&ChatContent, &mut [ChatSessionInfo]),
+    /// reply) when its listing lacks it, from the side the program runs on.
+    fill_sessions: fn(&ContentEnvironment, &mut [ChatSessionInfo]),
     /// Opens a session, or a new one, in the running program, for an agent that can
     /// switch sessions (OMP); one that can't starts again on it.
     switch_session: Option<fn(&Chat, &mut Inner, Option<String>)>,
@@ -902,6 +973,9 @@ struct Inner {
     /// The running program, as its launch reports it: a Windows one, and the chat's
     /// folder as it names it. Until it says, the chat's folder.
     started: Option<launch::Started>,
+    /// The distribution the chat's Linux program runs in: a WSL chat's own, or the one
+    /// a chat in a Windows folder falls back to.
+    distribution: Option<String>,
     /// What the running program is told at start: the Linux program's note and the
     /// Windows program's (WSL chats).
     notes: (Option<String>, Option<String>),
@@ -1000,6 +1074,7 @@ impl Chat {
         instance: Option<String>,
         approval: ChatApproval,
         picks: ChatPicks,
+        required_model: Option<String>,
         surface: Option<SurfaceId>,
         thread: Option<ThreadRecord>,
     ) -> Arc<Self> {
@@ -1018,6 +1093,9 @@ impl Chat {
             driver: Driver::new(content.harness),
             ..Inner::default()
         };
+        if let Some(model) = required_model {
+            inner.require_model(model);
+        }
         if let Some(thread) = thread {
             inner.seed(thread);
         }
@@ -1093,6 +1171,7 @@ impl Chat {
         }
         inner.notes = (prepared.linux_note.clone(), prepared.windows_note.clone());
         inner.started = None;
+        inner.distribution = prepared.distribution(&self.content);
         let own = (wire.environment)(inner);
         let wsl = prepared.runs_in_wsl(&self.content);
         let mut child = match crate::shell_integration::cli_environment(
@@ -1256,6 +1335,15 @@ impl Chat {
         if inner.closed {
             return Err("The chat was closed before the message was sent.".into());
         }
+        // A pick immediately followed by Send waits as a queued turn, never a steer
+        // into a turn that started on another provider.
+        let delivery = if inner.switching_model() {
+            ChatDelivery::Queue
+        } else if let Some(message) = inner.model_refusal() {
+            return Err(message.to_owned());
+        } else {
+            delivery
+        };
         let steer = delivery == ChatDelivery::Steer;
         // An agent that takes prompts only as turns of their own queues a steer.
         let steer_now = inner
@@ -1335,8 +1423,34 @@ impl Chat {
         let Some(shown) = inner.state.options.iter().find(|shown| shown.id == option) else {
             return Err(format!("the harness has no setting {option}"));
         };
+        let omp_model =
+            matches!(inner.driver, Driver::Acp(_)) && shown.category.as_deref() == Some("model");
         if !shown.choices.iter().any(|choice| choice.value == value) {
-            return Err(format!("{value} is not a choice of {}", shown.name));
+            let message = format!("{value} is not a choice of {}", shown.name);
+            if omp_model && !inner.switching_model() {
+                inner.reject_model(format!("{message}. Choose a model before sending."));
+            }
+            return Err(message);
+        }
+        if omp_model {
+            let receiver = inner.switch_model(option, value)?;
+            drop(inner);
+            return match receiver.recv_timeout(MODEL_SWITCH_TIMEOUT) {
+                Ok(result) => result,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    Err("The OMP session ended before confirming the model.".into())
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Serialize retiring the waiter with an answer right at the deadline.
+                    let _inner = self.lock();
+                    let result = receiver.try_recv().unwrap_or_else(|_| {
+                        Err("OMP hasn't confirmed the model change. Wait for it or restart the chat."
+                            .into())
+                    });
+                    drop(receiver);
+                    result
+                }
+            };
         }
         (inner.driver.wire().set_option)(self, &mut inner, option, value)
     }
@@ -1711,27 +1825,8 @@ impl Chat {
         let _ = thread::Builder::new()
             .name("compi-chat-providers".into())
             .spawn(move || {
-                let harness = chat.content.harness;
-                let args: Vec<Arg> = login::status_args(harness)
-                    .iter()
-                    .map(|arg| Arg::word(*arg))
-                    .collect();
-                let Ok((mut command, _)) =
-                    launch::command(&chat.content, &[], &args, &launch::programs(&chat.content))
-                else {
-                    return;
-                };
-                let Ok(output) = command.stdin(Stdio::null()).output() else {
-                    return;
-                };
-                // Codex says it on standard error.
-                let said = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
                 let model_providers = chat.lock().model_providers();
-                if let Some(providers) = login::providers(harness, &said, &model_providers) {
+                if let Some(providers) = login::check_providers(&chat.content, &model_providers) {
                     chat.show_providers(providers);
                 }
             });
@@ -2043,6 +2138,20 @@ impl Inner {
         }
     }
 
+    /// Where the running program keeps its own files: Windows for a Windows program,
+    /// else the distribution its Linux program runs in. A chat in a Windows folder can
+    /// run the Linux program, and a WSL chat the Windows one.
+    fn agent_environment(&self) -> ContentEnvironment {
+        match &self.distribution {
+            Some(distribution) if !self.started.as_ref().is_some_and(|started| started.windows) => {
+                ContentEnvironment::Wsl {
+                    distribution: distribution.clone(),
+                }
+            }
+            _ => ContentEnvironment::Host,
+        }
+    }
+
     /// What the running program is told at start, when it is told anything: the note
     /// of its side.
     fn note(&self) -> Option<&str> {
@@ -2249,7 +2358,7 @@ impl Inner {
         if self.queue_held || !matches!(self.state.status, ChatStatus::Ready) {
             return;
         }
-        if !self.has_session() {
+        if !self.has_session() || self.model_refusal().is_some() {
             return;
         }
         let Some((_, prompt)) = self.queue.pop_front() else {
@@ -3972,6 +4081,146 @@ mod tests {
         assert_eq!(inner.state.status, ChatStatus::Ready);
     }
 
+    /// Two providers advertise the same model name; only their ACP values distinguish them.
+    fn provider_options(provider: &str) -> Value {
+        json!([{
+            "type": "select", "id": "active_model", "name": "Model", "category": "model",
+            "currentValue": format!("{provider}/gemini"),
+            "options": [
+                { "value": "google/gemini", "name": "Gemini" },
+                { "value": "openrouter/gemini", "name": "Gemini" }
+            ]
+        }])
+    }
+
+    fn provider_chat(id: &str) -> Arc<Chat> {
+        let chat = Arc::new(Chat {
+            content: thread_chat(id),
+            instance: None,
+            inner: Mutex::new(Inner::default()),
+        });
+        chat.answered(
+            &mut chat.lock(),
+            Pending::NewSession,
+            Ok(json!({ "sessionId": "s1", "configOptions": provider_options("google") })),
+        );
+        chat
+    }
+
+    fn finish_model_switch(chat: &Chat, result: Result<Value, String>) {
+        let mut inner = chat.lock();
+        let id = *inner
+            .acp_state()
+            .pending
+            .iter()
+            .find(|(_, request)| matches!(request, Pending::SwitchModel { .. }))
+            .unwrap()
+            .0;
+        let request = inner.acp().pending.remove(&id).unwrap();
+        chat.answered(&mut inner, request, result);
+    }
+
+    #[test]
+    fn immediate_send_waits_for_the_provider_qualified_model_on_the_same_session() {
+        let chat = provider_chat("provider-switch");
+        chat.send(text_prompt("first"), ChatDelivery::Prompt)
+            .unwrap();
+        let reply = chat
+            .lock()
+            .switch_model("active_model".into(), "openrouter/gemini".into())
+            .unwrap();
+        chat.send(text_prompt("second"), ChatDelivery::Steer)
+            .unwrap();
+        {
+            let mut inner = chat.lock();
+            inner.prompt_ended(Ok(json!({})));
+            assert!(!inner.state.working());
+            assert_eq!(inner.state.queued[0].text, "second");
+        }
+
+        finish_model_switch(
+            &chat,
+            Ok(json!({ "configOptions": provider_options("openrouter") })),
+        );
+        assert_eq!(reply.try_recv().unwrap(), Ok(()));
+        let inner = chat.lock();
+        assert!(inner.state.working());
+        assert!(inner.state.queued.is_empty());
+        assert_eq!(inner.state.session.as_deref(), Some("s1"));
+        assert_eq!(
+            inner.state.option("model").unwrap().current,
+            "openrouter/gemini"
+        );
+        let users: Vec<_> = inner
+            .state
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["first", "second"]);
+    }
+
+    #[test]
+    fn rejected_or_unconfirmed_model_holds_the_queue_and_refuses_new_prompts() {
+        for (result, reason) in [
+            (Err("provider signed out".into()), "provider signed out"),
+            (
+                Ok(json!({ "configOptions": provider_options("google") })),
+                "didn't confirm",
+            ),
+            (Ok(json!({})), "didn't confirm"),
+        ] {
+            let chat = provider_chat("provider-rejected");
+            let reply = chat
+                .lock()
+                .switch_model("active_model".into(), "openrouter/gemini".into())
+                .unwrap();
+            chat.send(text_prompt("wait for the switch"), ChatDelivery::Prompt)
+                .unwrap();
+            finish_model_switch(&chat, result);
+            let error = reply.try_recv().unwrap().unwrap_err();
+            assert!(error.contains(reason) && error.contains("openrouter/gemini"));
+            assert_eq!(
+                chat.send(text_prompt("new"), ChatDelivery::Queue),
+                Err(error.clone())
+            );
+            let inner = chat.lock();
+            assert_eq!(inner.state.queued[0].text, "wait for the switch");
+            assert!(
+                matches!(inner.state.entries.as_slice(), [ChatEntry::Error { message }] if *message == error)
+            );
+            assert!(
+                !inner
+                    .acp_state()
+                    .pending
+                    .values()
+                    .any(|p| matches!(p, Pending::Prompt | Pending::Steer(_)))
+            );
+        }
+    }
+
+    #[test]
+    fn moved_draft_does_not_send_on_a_worktrees_fallback_model() {
+        let chat = provider_chat("moved-draft");
+        let mut inner = chat.lock();
+        inner.require_model("custom/gemini".into());
+        inner.enqueue(text_prompt("first message in the worktree"), false);
+        chat.answered(
+            &mut inner,
+            Pending::NewSession,
+            Ok(json!({ "sessionId": "worktree", "configOptions": provider_options("google") })),
+        );
+        assert_eq!(inner.state.queued[0].text, "first message in the worktree");
+        assert!(matches!(
+            inner.state.entries.as_slice(),
+            [ChatEntry::Error { message }] if message.contains("custom/gemini")
+        ));
+        assert!(!inner.state.working());
+    }
+
     #[test]
     fn a_prompt_after_a_model_change_follows_a_switch_naming_only_that_change() {
         let user = |text: &str| ChatEntry::User {
@@ -4436,5 +4685,41 @@ mod tests {
         assert_eq!(listed[0].chat.id, "chat-sent");
         assert_eq!(listed[0].title.as_deref(), Some("go"));
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_agent_keeps_its_files_on_the_side_its_program_runs() {
+        let started = |windows| {
+            Some(launch::Started {
+                windows,
+                folder: String::new(),
+            })
+        };
+        let wsl = ContentEnvironment::Wsl {
+            distribution: "Ubuntu".into(),
+        };
+        // A chat in a Windows folder running the Linux program, before and after its
+        // launch says so; a WSL chat likewise.
+        for started in [None, started(false)] {
+            let inner = Inner {
+                distribution: Some("Ubuntu".into()),
+                started,
+                ..Inner::default()
+            };
+            assert_eq!(inner.agent_environment(), wsl);
+        }
+        // The Windows program, in a WSL chat or a Windows folder.
+        let inner = Inner {
+            distribution: Some("Ubuntu".into()),
+            started: started(true),
+            ..Inner::default()
+        };
+        assert_eq!(inner.agent_environment(), ContentEnvironment::Host);
+        // No distribution: the program runs where the daemon does.
+        let inner = Inner {
+            started: started(false),
+            ..Inner::default()
+        };
+        assert_eq!(inner.agent_environment(), ContentEnvironment::Host);
     }
 }

@@ -3,9 +3,9 @@
 //! the same program, credentials and broker as the chat; OpenCode's go through its
 //! server instead (`opencode::accounts`).
 //!
-//! - OMP: `omp login <provider>` signs in (it picks the way itself), `omp usage --json`
-//!   lists the accounts and the ones it gave up on (`disabledCredentials`). It has no
-//!   sign-out outside its own window.
+//! - OMP: `get_login_providers` in ephemeral RPC mode lists the active install's
+//!   sign-ins, including extensions. `omp usage --json` adds account details and lost
+//!   credentials. `omp login <provider>` signs in; sign-out is in its own window.
 //! - Claude Code: `claude auth login --claudeai|--console`, `claude auth logout`,
 //!   `claude auth status --json`.
 //! - Codex: `codex login` (ChatGPT) or `codex login --with-api-key` (the key on its
@@ -16,11 +16,14 @@
 //! A login's output is read as it comes (`Output`): it says the page to open, what it
 //! waits for and whether it worked; its prompts end a line without ending it, and the
 //! answer goes to its standard input.
-use super::launch::LAUNCH_MARK;
+use super::launch::{self, Arg, LAUNCH_MARK};
 use compi_protocol::chat::{
-    API_KEY_METHOD, ChatAccount, ChatHarness, ChatProvider, ChatSignInMethod, valid_provider,
+    API_KEY_METHOD, ChatAccount, ChatContent, ChatHarness, ChatProvider, ChatSignInMethod,
+    valid_provider,
 };
+use serde::Deserialize;
 use serde_json::Value;
+use std::{collections::HashMap, process::Stdio};
 
 /// What a login's output said.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,59 +246,145 @@ pub(super) fn sign_out_args(harness: ChatHarness) -> Result<&'static [&'static s
     }
 }
 
-/// The arguments that make `harness` say what it is signed in to.
-pub(super) fn status_args(harness: ChatHarness) -> &'static [&'static str] {
-    match harness {
-        ChatHarness::Omp => &["usage", "--json"],
-        ChatHarness::Claude => &["auth", "status", "--json"],
-        ChatHarness::Codex => &["login", "status"],
-        ChatHarness::OpenCode => unreachable!("OpenCode says it through its server"),
-        ChatHarness::Pi => unreachable!("Pi's providers are its models' (`pi_providers`)"),
-    }
-}
-
-/// The providers in what `harness`'s status command (`status_args`) wrote, besides
-/// the ones its models come from (`model_providers`); `None` when it said nothing
-/// readable.
-pub(super) fn providers(
-    harness: ChatHarness,
-    said: &str,
+/// Asks the same install, from the same folder, as the chat. OpenCode and Pi get their
+/// providers from the running agent instead.
+pub(super) fn check_providers(
+    content: &ChatContent,
     model_providers: &[String],
 ) -> Option<Vec<ChatProvider>> {
-    match harness {
-        ChatHarness::Omp => Some(omp_providers(&json(said)?, model_providers)),
-        ChatHarness::Claude => Some(vec![claude_provider(&json(said)?)]),
-        ChatHarness::Codex => codex_provider(said).map(|provider| vec![provider]),
-        ChatHarness::OpenCode | ChatHarness::Pi => None,
+    let prepared = launch::programs(content);
+    let command = |words: &[&str]| {
+        let args: Vec<_> = words.iter().map(|word| Arg::word(*word)).collect();
+        launch::command(content, &[], &args, &prepared)
+            .ok()
+            .map(|(command, _)| command)
+    };
+    let args: &[&str] = match content.harness {
+        ChatHarness::Omp => {
+            let read = |args: &[&str], request: Option<&[u8]>| {
+                launch::output_within(command(args)?, super::LIST_TIMEOUT, request)
+            };
+            // ACP exposes usage but no login registry. Do not save a session, send a
+            // prompt, or let an extension ask questions during this one RPC request.
+            let registry = read(
+                &["--mode", "rpc", "--no-session", "--no-ui"],
+                Some(b"{\"type\":\"get_login_providers\",\"id\":\"providers\"}\n"),
+            )
+            .and_then(|output| rpc_registry(&output))
+            .or_else(|| {
+                // Older agents may only expose the broker's sign-in catalogue.
+                let output = read(&["auth-broker", "list", "--json"], None)?;
+                serde_json::from_str(json_body(&output)).ok()
+            })
+            .unwrap_or_default();
+            if registry.is_empty() {
+                return Some(Vec::new());
+            }
+            let usage = read(&["usage", "--json"], None).and_then(|output| json(&output));
+            let mut providers = omp_providers(registry, &usage.unwrap_or(Value::Null));
+            check_unreported_accounts(&mut providers, |id| {
+                model_providers
+                    .iter()
+                    .any(|model| model == id)
+                    .then(|| read(&["usage", "--json", "--provider", id], None))
+                    .flatten()
+            });
+            return Some(providers);
+        }
+        ChatHarness::Claude => &["auth", "status", "--json"],
+        ChatHarness::Codex => &["login", "status"],
+        ChatHarness::OpenCode | ChatHarness::Pi => return None,
+    };
+    let output = command(args)?.stdin(Stdio::null()).output().ok()?;
+    let provider = match content.harness {
+        ChatHarness::Claude => claude_provider(&json(&String::from_utf8_lossy(&output.stdout))?),
+        // Codex can write its status to stderr rather than stdout.
+        ChatHarness::Codex => codex_provider(&String::from_utf8_lossy(&output.stdout))
+            .or_else(|| codex_provider(&String::from_utf8_lossy(&output.stderr)))?,
+        _ => unreachable!(),
+    };
+    Some(vec![provider])
+}
+
+/// Shell profiles can write output before the launch mark. Its folder can itself
+/// contain JSON delimiters; skip the entire line.
+fn json_body(said: &str) -> &str {
+    said.split_once(LAUNCH_MARK)
+        .and_then(|(_, mark)| mark.split_once('\n'))
+        .map_or(said, |(_, rest)| rest)
+        .trim()
+}
+
+fn json(said: &str) -> Option<Value> {
+    let body = json_body(said);
+    serde_json::from_str(&body[body.find('{')?..]).ok()
+}
+
+/// OMP omits providers without usage endpoints from its general report. Naming
+/// one explicitly returns its stored accounts, without exposing any keys.
+pub(super) fn check_unreported_accounts(
+    providers: &mut [ChatProvider],
+    mut status: impl FnMut(&str) -> Option<String>,
+) {
+    for provider in providers {
+        if provider
+            .accounts
+            .iter()
+            .any(|account| account.expired.is_none())
+        {
+            continue;
+        }
+        if let Some(usage) = status(&provider.id).and_then(|said| json(&said))
+            && let Some(scoped) = omp_providers(
+                vec![OmpLoginProvider {
+                    id: provider.id.clone(),
+                    name: None,
+                    available: None,
+                    authenticated: None,
+                }],
+                &usage,
+            )
+            .into_iter()
+            .find(|scoped| scoped.id == provider.id)
+        {
+            provider.accounts.extend(
+                scoped
+                    .accounts
+                    .into_iter()
+                    .filter(|account| account.expired.is_none()),
+            );
+        }
     }
 }
 
-/// The JSON object in `said`, after the launch script's mark line.
-fn json(said: &str) -> Option<Value> {
-    serde_json::from_str(&said[said.find('{')?..]).ok()
+#[derive(Deserialize)]
+struct OmpLoginProvider {
+    id: String,
+    name: Option<String>,
+    // The older broker catalogue gives neither availability nor authentication.
+    available: Option<bool>,
+    authenticated: Option<bool>,
 }
 
-/// OMP's providers: the accounts `omp usage --json` reports and the ones it disabled
-/// (`disabledCredentials`), then the providers of its models no account is for.
-fn omp_providers(usage: &Value, model_providers: &[String]) -> Vec<ChatProvider> {
-    let mut providers: Vec<ChatProvider> = Vec::new();
-    let mut add = |id: &str, account: Option<ChatAccount>| {
-        let index = match providers.iter().position(|provider| provider.id == id) {
-            Some(index) => index,
-            None => {
-                providers.push(ChatProvider {
-                    id: id.to_owned(),
-                    name: None,
-                    accounts: Vec::new(),
-                    methods: Vec::new(),
-                    sign_out: false,
-                    adds_accounts: true,
-                });
-                providers.len() - 1
-            }
-        };
-        providers[index].accounts.extend(account);
-    };
+fn rpc_registry(output: &str) -> Option<Vec<OmpLoginProvider>> {
+    output.lines().find_map(|line| {
+        let mut frame: Value = serde_json::from_str(line).ok()?;
+        if frame["type"] != "response"
+            || frame["id"] != "providers"
+            || frame["command"] != "get_login_providers"
+            || frame["success"] != true
+        {
+            return None;
+        }
+        serde_json::from_value(frame.get_mut("data")?.get_mut("providers")?.take()).ok()
+    })
+}
+
+/// Only the install's login registry says which providers accept `omp login`. Its
+/// model catalogue can also include local endpoints with no sign-in. Conversely a
+/// registry provider need not have any models yet.
+fn omp_providers(registry: Vec<OmpLoginProvider>, usage: &Value) -> Vec<ChatProvider> {
+    let mut details: HashMap<&str, Vec<ChatAccount>> = HashMap::new();
     for report in usage["reports"].as_array().into_iter().flatten() {
         let Some(id) = report["provider"].as_str() else {
             continue;
@@ -305,15 +394,29 @@ fn omp_providers(usage: &Value, model_providers: &[String]) -> Vec<ChatProvider>
             .as_str()
             .or_else(|| metadata["planType"].as_str())
             .map(capitalized);
-        add(
-            id,
-            Some(ChatAccount {
-                id: None,
-                label: metadata["email"].as_str().map(str::to_owned),
-                plan,
-                expired: None,
-            }),
-        );
+        details.entry(id).or_default().push(ChatAccount {
+            id: None,
+            label: metadata["email"].as_str().map(str::to_owned),
+            plan,
+            expired: None,
+        });
+    }
+    for account in usage["accountsWithoutUsage"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let Some(id) = account["provider"].as_str() else {
+            continue;
+        };
+        details.entry(id).or_default().push(ChatAccount {
+            label: account["email"]
+                .as_str()
+                .or_else(|| account["accountId"].as_str())
+                .map(str::to_owned),
+            plan: (account["type"] == "api_key").then(|| "API key".to_owned()),
+            ..ChatAccount::default()
+        });
     }
     for credential in usage["disabledCredentials"]
         .as_array()
@@ -323,23 +426,38 @@ fn omp_providers(usage: &Value, model_providers: &[String]) -> Vec<ChatProvider>
         let Some(id) = credential["provider"].as_str() else {
             continue;
         };
-        add(
-            id,
-            Some(ChatAccount {
-                id: None,
-                label: credential["email"]
-                    .as_str()
-                    .or_else(|| credential["accountId"].as_str())
-                    .map(str::to_owned),
-                plan: None,
-                expired: Some(reason(credential["cause"].as_str().unwrap_or("Signed out"))),
-            }),
-        );
+        details.entry(id).or_default().push(ChatAccount {
+            id: None,
+            label: credential["email"]
+                .as_str()
+                .or_else(|| credential["accountId"].as_str())
+                .map(str::to_owned),
+            plan: None,
+            expired: Some(reason(credential["cause"].as_str().unwrap_or("Signed out"))),
+        });
     }
-    for id in model_providers {
-        add(id, None);
-    }
-    providers
+    registry
+        .into_iter()
+        .filter(|provider| provider.available != Some(false))
+        .map(|provider| {
+            let mut accounts = details.remove(provider.id.as_str()).unwrap_or_default();
+            // API keys, external credentials and extension providers need not have a
+            // usage endpoint. Respect OMP's positive auth result without double counting.
+            if provider.authenticated == Some(true)
+                && !accounts.iter().any(|account| account.expired.is_none())
+            {
+                accounts.insert(0, ChatAccount::default());
+            }
+            ChatProvider {
+                id: provider.id,
+                name: provider.name,
+                accounts,
+                methods: Vec::new(),
+                sign_out: false,
+                adds_accounts: true,
+            }
+        })
+        .collect()
 }
 
 /// Pi's providers: the ones its models come from, each with credentials Pi does not
@@ -552,11 +670,14 @@ mod tests {
     }
 
     #[test]
-    fn omp_lists_its_accounts_the_ones_it_disabled_and_its_models_providers() {
+    fn omp_login_catalog_keeps_model_less_extensions_and_merges_accounts_by_id() {
         let usage = serde_json::json!({
             "reports": [{
                 "provider": "anthropic",
                 "metadata": { "email": "me@example.com", "subscriptionPlan": "Max 5x" }
+            }],
+            "accountsWithoutUsage": [{
+                "provider": "openrouter", "type": "api_key"
             }],
             "disabledCredentials": [{
                 "id": 4,
@@ -569,13 +690,16 @@ mod tests {
                 "cause": "revoked"
             }]
         });
-        let said = format!("\u{1e}compi-agent linux /home/me\n{usage}");
-        let providers = providers(
-            ChatHarness::Omp,
-            &said,
-            &["anthropic".into(), "moonshot".into()],
-        )
-        .unwrap();
+        let output = concat!(
+            "\u{1e}compi-agent linux /home/[me]\n{\"type\":\"ready\"}\n",
+            r#"{"id":"providers","type":"response","command":"get_login_providers","success":true,"data":{"providers":["#,
+            r#"{"id":"anthropic","authenticated":true},{"id":"openai-codex","authenticated":false},"#,
+            r#"{"id":"my-extension","name":"My Extension","available":true,"authenticated":false},"#,
+            r#"{"id":"openrouter","authenticated":true},{"id":"from-env","authenticated":true},"#,
+            r#"{"id":"paused","available":false}]}}"#,
+        );
+        let providers = omp_providers(rpc_registry(output).unwrap(), &usage);
+        assert_eq!(providers[2].name.as_deref(), Some("My Extension"));
         let summary: Vec<_> = providers
             .iter()
             .map(|provider| {
@@ -608,7 +732,9 @@ mod tests {
                     ]
                 ),
                 ("openai-codex", vec![(None, None, Some("revoked".into()))]),
-                ("moonshot", vec![]),
+                ("my-extension", vec![]),
+                ("openrouter", vec![(None, Some("API key".into()), None)]),
+                ("from-env", vec![(None, None, None)]),
             ]
         );
         assert!(
@@ -619,33 +745,70 @@ mod tests {
     }
 
     #[test]
-    fn claude_code_and_codex_say_how_they_are_signed_in() {
-        let claude = providers(
-            ChatHarness::Claude,
-            r#"{"loggedIn": true, "authMethod": "claude.ai", "email": "me@example.com", "subscriptionType": "max"}"#,
-            &[],
-        )
-        .unwrap();
-        assert_eq!(
-            claude[0].accounts[0].label.as_deref(),
-            Some("me@example.com")
+    fn omp_finds_stored_keys_without_usage_and_preserves_known_accounts() {
+        let mut listed = omp_providers(
+            ["openrouter", "missing", "moonshot", "anthropic"]
+                .map(|id| OmpLoginProvider {
+                    id: id.into(),
+                    name: None,
+                    available: None,
+                    authenticated: None,
+                })
+                .into(),
+            &serde_json::json!({
+                "reports": [{"provider": "anthropic", "metadata": {"email": "work"}}],
+                "disabledCredentials": [{"provider": "openrouter", "cause": "revoked"}],
+                "accountsWithoutUsage": [{"provider": "moonshot", "type": "api_key"}]
+            }),
         );
-        assert_eq!(claude[0].accounts[0].plan.as_deref(), Some("Claude Max"));
-        let signed_out = providers(ChatHarness::Claude, r#"{"loggedIn": false}"#, &[]).unwrap();
-        assert!(signed_out[0].accounts.is_empty());
+        check_unreported_accounts(&mut listed, |id| match id {
+            "openrouter" => Some(
+                serde_json::json!({
+                    "accountsWithoutUsage": [
+                        {"provider": "openrouter", "type": "api_key"},
+                        {"provider": "openrouter", "type": "oauth", "email": "personal"}
+                    ],
+                    "disabledCredentials": [{"provider": "openrouter", "cause": "revoked"}]
+                })
+                .to_string(),
+            ),
+            "missing" => Some(r#"{"accountsWithoutUsage":[]}"#.into()),
+            _ => panic!("already has an active account: {id}"),
+        });
+        let accounts = &listed
+            .iter()
+            .find(|p| p.id == "openrouter")
+            .unwrap()
+            .accounts;
+        assert_eq!(accounts.len(), 3);
+        assert_eq!(accounts[0].expired.as_deref(), Some("revoked"));
+        assert_eq!(accounts[1].plan.as_deref(), Some("API key"));
+        assert_eq!(accounts[2].label.as_deref(), Some("personal"));
+        assert!(
+            listed
+                .iter()
+                .find(|p| p.id == "missing")
+                .unwrap()
+                .accounts
+                .is_empty()
+        );
+    }
 
-        let codex = providers(ChatHarness::Codex, "Logged in using ChatGPT\n", &[]).unwrap();
-        assert_eq!(codex[0].accounts[0].plan.as_deref(), Some("ChatGPT"));
-        let key = providers(
-            ChatHarness::Codex,
-            "Logged in using an API key - sk-proj-***ABCD\n",
-            &[],
-        )
-        .unwrap();
-        assert_eq!(key[0].accounts[0].plan.as_deref(), Some("API key"));
-        let none = providers(ChatHarness::Codex, "Not logged in\n", &[]).unwrap();
-        assert!(none[0].accounts.is_empty());
-        assert_eq!(providers(ChatHarness::Codex, "", &[]), None);
+    #[test]
+    fn claude_code_and_codex_say_how_they_are_signed_in() {
+        let claude = claude_provider(&json(r#"{"loggedIn": true, "authMethod": "claude.ai", "email": "me@example.com", "subscriptionType": "max"}"#).unwrap());
+        assert_eq!(claude.accounts[0].label.as_deref(), Some("me@example.com"));
+        assert_eq!(claude.accounts[0].plan.as_deref(), Some("Claude Max"));
+        let signed_out = claude_provider(&json(r#"{"loggedIn": false}"#).unwrap());
+        assert!(signed_out.accounts.is_empty());
+
+        let codex = codex_provider("Logged in using ChatGPT\n").unwrap();
+        assert_eq!(codex.accounts[0].plan.as_deref(), Some("ChatGPT"));
+        let key = codex_provider("Logged in using an API key - sk-proj-***ABCD\n").unwrap();
+        assert_eq!(key.accounts[0].plan.as_deref(), Some("API key"));
+        let none = codex_provider("Not logged in\n").unwrap();
+        assert!(none.accounts.is_empty());
+        assert_eq!(codex_provider(""), None);
     }
 
     #[test]

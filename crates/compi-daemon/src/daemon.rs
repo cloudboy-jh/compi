@@ -511,6 +511,7 @@ pub fn run(instance: Option<&str>) -> Result<()> {
     compi_protocol::perf::log_startup_metric("daemon_singleton_ready_ms", started_at.elapsed());
     let manager = Arc::new(SurfaceManager::persistent(instance)?);
     crate::chat::hub().set_instance(instance);
+    crate::review::store().open(instance);
     #[cfg(windows)]
     warm_launches(&manager);
     compi_protocol::perf::log_startup_metric("daemon_store_ready_ms", started_at.elapsed());
@@ -1525,6 +1526,30 @@ fn handle_connection(
                         Ok(result) => sink.send_control(&ServerControl {
                             request_id: Some(request_id),
                             message: ServerMessage::GitWritten { result },
+                        })?,
+                        Err((code, message)) => send_error(&sink, Some(request_id), code, &message),
+                    }
+                }
+                ClientMessage::ReadReview { projects } => {
+                    match without_target(target.as_ref())
+                        .and_then(|()| crate::review::read(&projects))
+                    {
+                        Ok(projects) => sink.send_control(&ServerControl {
+                            request_id: Some(request_id),
+                            message: ServerMessage::ReviewRead { projects },
+                        })?,
+                        Err((code, message)) => send_error(&sink, Some(request_id), code, &message),
+                    }
+                }
+                ClientMessage::MarkReviewed { project, commit } => {
+                    match without_target(target.as_ref())
+                        .and_then(|()| crate::review::mark_reviewed(&project, commit))
+                    {
+                        Ok(review) => sink.send_control(&ServerControl {
+                            request_id: Some(request_id),
+                            message: ServerMessage::ReviewRead {
+                                projects: vec![review],
+                            },
                         })?,
                         Err((code, message)) => send_error(&sink, Some(request_id), code, &message),
                     }

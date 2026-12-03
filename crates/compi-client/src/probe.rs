@@ -270,11 +270,14 @@ fn pane_command(target: &ConnectionTarget, args: &[String]) -> Result<()> {
                     content: PaneContent::Chat(chat),
                     ..
                 } => chat.environment,
-                // Settings, Monitor and Browser have no folder; files beside them are
-                // the daemon host's.
+                // Settings, Monitor, Browser and Review have no folder; files beside them
+                // are the daemon host's.
                 LayoutNode::Content {
                     content:
-                        PaneContent::Settings(_) | PaneContent::Monitor(_) | PaneContent::Browser(_),
+                        PaneContent::Settings(_)
+                        | PaneContent::Monitor(_)
+                        | PaneContent::Browser(_)
+                        | PaneContent::Review(_),
                     ..
                 } => ContentEnvironment::Host,
                 LayoutNode::Split { .. } => unreachable!("leaves holds only leaf nodes"),

@@ -81,9 +81,15 @@ impl ChatHub {
             && let Some(base) = base
         {
             let running = lock(&self.chats).get(id).cloned();
-            let draft = running
-                .as_ref()
-                .map_or_else(|| !self.threads.contains(id), |chat| unused(&chat.lock()));
+            let draft = if let Some(chat) = running {
+                let inner = chat.lock();
+                if let Some(message) = inner.model_refusal() {
+                    return Err(message.to_owned());
+                }
+                unused(&inner)
+            } else {
+                !self.threads.contains(id)
+            };
             if draft {
                 match git::repository(&content.environment, &content.folder).map_err(|(_, e)| e)? {
                     Some(top) => {
@@ -168,6 +174,9 @@ impl ChatHub {
         let mut chats = lock(&self.chats);
         let old = chats.get(&before.id).cloned();
         let mut inner = old.as_ref().map(|old| old.lock());
+        if let Some(message) = inner.as_ref().and_then(|inner| inner.model_refusal()) {
+            return Err(message.to_owned());
+        }
         if inner.as_ref().is_some_and(|inner| !unused(inner)) {
             return Err("The draft was already sent.".into());
         }
@@ -188,8 +197,10 @@ impl ChatHub {
             })
             .map_err(|error| error.to_string())?;
         let mut watchers = Vec::new();
+        let mut required_model = None;
         if let Some(inner) = &mut inner {
             approval = inner.approval;
+            required_model = inner.required_model().map(str::to_owned);
             for (category, value) in [
                 ("model", &mut picks.model),
                 ("thought_level", &mut picks.thought_level),
@@ -213,6 +224,7 @@ impl ChatHub {
             self.instance.get().cloned().flatten(),
             approval,
             picks,
+            required_model,
             surface.cloned(),
             None,
         );

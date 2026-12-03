@@ -15,6 +15,8 @@ use super::tree::{Entry, FileTree, filter_rows};
 use super::tree_ui::tree_row_icon;
 use super::unsaved::{self, Backup, Backups, SaveTicket};
 use super::*;
+use crate::client_state::{MAX_FILES_TREE_WIDTH, MIN_FILES_TREE_WIDTH};
+use crate::config::UiTextArea;
 use crate::gui::controls::{self, ChipTone, IconName, icon_button, text_button};
 use crate::gui::language_icons::LanguageIcon;
 use crate::gui::open_with;
@@ -38,8 +40,12 @@ pub(in crate::gui) use image_file::{LoadedImage, is_svg};
 pub(in crate::gui) use large_text::Part as LargeTextPart;
 use large_text::{LargeText, Step};
 
-/// Width of the folder sidebar beside an open tab.
+/// Default width of the folder sidebar beside an open tab; dragging its edge sets the
+/// window's (`ClientState::files_tree_width`).
 pub(super) const SIDEBAR_WIDTH: f32 = 220.0;
+/// The most of a pane's width the folder sidebar takes; the file keeps the rest.
+const SIDEBAR_MAX_SHARE: f32 = 0.6;
+/// Height of the tab strip at the default interface size.
 pub(super) const FILE_TAB_HEIGHT: f32 = 30.0;
 /// Folder rows: the left inset and the indent per level.
 pub(super) const TREE_INSET: f32 = 8.0;
@@ -97,6 +103,19 @@ pub(in crate::gui) struct ContentUi {
     /// File panes' typography at the file text size, and the terminal typography it was
     /// resolved beside; see `file_typography`.
     file_typography: Option<(Arc<TerminalTypography>, Arc<TerminalTypography>)>,
+    /// The folder sidebar's edge held by the pointer.
+    sidebar_drag: Option<SidebarDrag>,
+}
+
+/// A folder sidebar's edge held by the pointer, in pane `pane_id`.
+struct SidebarDrag {
+    pane_id: PaneId,
+    /// The pointer's x in the window when it went down.
+    origin: f32,
+    /// The width the sidebar had then.
+    width: f32,
+    /// The widest it may get in this pane.
+    max: f32,
 }
 
 impl ContentUi {
@@ -1184,10 +1203,61 @@ impl CompiApp {
         }
     }
 
-    /// `size` logical pixels of interface text in a file pane, scaled as its monospace
-    /// text is from the terminal font size: unchanged while the file text size follows it.
+    /// `size` logical pixels of text beside a file pane's monospace text (its folder tree
+    /// and Changes list), scaled as that text is from the terminal font size: unchanged
+    /// while the file text size follows it.
     pub(super) fn file_ui_size(&self, size: f32) -> Pixels {
         px(size * self.file_typography().font_size / self.typography.font_size)
+    }
+
+    /// The folder sidebar's width beside an open tab in a pane `pane_width` wide: the
+    /// window's, leaving the file most of the pane.
+    fn files_sidebar_width(&self, pane_width: f32) -> f32 {
+        self.state
+            .files_tree_width
+            .unwrap_or(SIDEBAR_WIDTH)
+            .min(pane_width * SIDEBAR_MAX_SHARE)
+    }
+
+    /// The pointer went down on the folder sidebar's edge of pane `pane_id`, `pane_width`
+    /// wide: it holds the edge, or with a double click restores the default width.
+    fn take_sidebar_edge(&mut self, pane_id: &PaneId, pane_width: f32, event: &MouseDownEvent) {
+        if event.click_count == 2 {
+            self.state.files_tree_width = None;
+            self.save_state();
+            return;
+        }
+        self.content.sidebar_drag = Some(SidebarDrag {
+            pane_id: pane_id.clone(),
+            origin: f32::from(event.position.x),
+            width: self.files_sidebar_width(pane_width),
+            max: (pane_width * SIDEBAR_MAX_SHARE).clamp(MIN_FILES_TREE_WIDTH, MAX_FILES_TREE_WIDTH),
+        });
+    }
+
+    /// The pointer, holding a folder sidebar's edge, is at window x `x`: every Files pane
+    /// of the window takes the width as it goes. Whether an edge is held.
+    pub(super) fn drag_files_sidebar(&mut self, x: Pixels) -> bool {
+        let Some(drag) = &self.content.sidebar_drag else {
+            return false;
+        };
+        let delta = f32::from(x) - drag.origin;
+        // A press that does not move keeps the width set, even one a narrow pane limits.
+        if delta != 0.0 {
+            self.state.files_tree_width =
+                Some((drag.width + delta).clamp(MIN_FILES_TREE_WIDTH, drag.max));
+        }
+        true
+    }
+
+    /// The pointer let go of a folder sidebar's edge: the width is saved. Whether an edge
+    /// was held.
+    pub(super) fn finish_files_sidebar_drag(&mut self) -> bool {
+        if self.content.sidebar_drag.take().is_none() {
+            return false;
+        }
+        self.save_state();
+        true
     }
 
     /// Resolves the file text size's typography when it or the terminal font changed.
@@ -1735,8 +1805,9 @@ impl CompiApp {
     /// Keyboard focus follows the focused pane: a content pane keeps it on its editor
     /// (or on the pane while it has no editor, or the user left it), a Settings pane on
     /// its search field or highlighted control, a Monitor pane on its table or
-    /// search field, while terminals, overlays and the file tree use `focus_handle`,
-    /// which carries their text input. Focus held by anything else is left alone.
+    /// search field, a Review pane on itself, while terminals, overlays and the file tree
+    /// use `focus_handle`, which carries their text input. Focus held by anything else is
+    /// left alone.
     pub(super) fn reconcile_keyboard_focus(&mut self, window: &mut Window, cx: &mut App) {
         let ours = window.focused(cx).is_none_or(|focused| {
             focused == self.focus_handle
@@ -1747,6 +1818,7 @@ impl CompiApp {
                     .any(|ui| ui.owns(&focused, window, cx))
                 || self.settings_owns(&focused, window, cx)
                 || self.monitor_owns(&focused, window, cx)
+                || self.review_owns(&focused, window, cx)
                 || self.browser_owns(&focused, cx)
                 || self.chat_owns(&focused, window, cx)
         });
@@ -1778,6 +1850,13 @@ impl CompiApp {
             Some(pane_id) if self.monitor_pane_focus(pane_id).is_some() => {
                 let Some(wanted) = self.monitor_keyboard(pane_id, window, cx) else {
                     // Its search field or the pane already has the keyboard.
+                    return;
+                };
+                wanted
+            }
+            Some(pane_id) if self.review_pane_focus(pane_id).is_some() => {
+                let Some(wanted) = self.review_keyboard(pane_id, window, cx) else {
+                    // The pane already has the keyboard.
                     return;
                 };
                 wanted
@@ -3526,6 +3605,7 @@ impl CompiApp {
         let settings =
             visiting_settings || pane_content.is_some_and(|content| content.settings().is_some());
         let monitor = pane_content.is_some_and(PaneContent::is_monitor);
+        let review = pane_content.is_some_and(|content| content.review().is_some());
         let menu_id = pane_id.clone();
         let focus_id = pane_id.clone();
         let click_id = pane_id.clone();
@@ -3566,10 +3646,16 @@ impl CompiApp {
                 |pane| pane.child(self.render_file_tree(cx)),
             )
             .when(settings, |pane| {
-                pane.child(self.render_settings_pane(&pane_id, rect.width, cx))
+                pane.child(self.scaled(
+                    crate::config::UiTextArea::Interface,
+                    self.render_settings_pane(&pane_id, rect.width, cx),
+                ))
             })
             .when(monitor, |pane| {
                 pane.child(self.render_monitor_pane(&pane_id, rect.width, cx))
+            })
+            .when(review, |pane| {
+                pane.child(self.render_review_pane(&pane_id, cx))
             })
             .when_some(
                 pane_content.and_then(|content| content.browser()),
@@ -3612,7 +3698,11 @@ impl CompiApp {
                             .flex_col()
                             .map(|body| match &content.active {
                                 Some(tab) => body
-                                    .child(self.render_content_tabs(&pane_id, content, ui, cx))
+                                    .child(
+                                        self.render_content_tabs(
+                                            &pane_id, content, ui, rect.width, cx,
+                                        ),
+                                    )
                                     .when_some(ui.notice.as_ref(), |body, (_, notice)| {
                                         body.child(self.render_content_notice(&pane_id, notice, cx))
                                     })
@@ -3628,18 +3718,16 @@ impl CompiApp {
                                             )
                                         },
                                     )
-                                    .child(
+                                    .child({
+                                        let width = self.files_sidebar_width(rect.width);
                                         div()
                                             .flex_1()
                                             .min_h_0()
+                                            .relative()
                                             .flex()
                                             .when(ui.sidebar, |row| {
                                                 row.child(self.render_content_sidebar(
-                                                    &pane_id,
-                                                    content,
-                                                    ui,
-                                                    SIDEBAR_WIDTH.min(rect.width / 2.0),
-                                                    cx,
+                                                    &pane_id, content, ui, width, cx,
                                                 ))
                                             })
                                             .child(match tab.diff_scope() {
@@ -3649,14 +3737,68 @@ impl CompiApp {
                                                 Some(_) => {
                                                     self.render_diff_tab(&pane_id, ui, tab, cx)
                                                 }
-                                            }),
-                                    ),
+                                            })
+                                            // Over the file, so its grab zone reaches past
+                                            // the sidebar's border.
+                                            .when(ui.sidebar, |row| {
+                                                row.child(self.render_sidebar_edge(
+                                                    &pane_id, width, rect.width, cx,
+                                                ))
+                                            })
+                                    }),
                                 None => body.child(
                                     self.render_folder_view(&pane_id, content, ui, rect.width, cx),
                                 ),
                             }),
                     )
                 },
+            )
+    }
+
+    /// The folder sidebar's edge, `width` from the left of a pane `pane_width` wide: it
+    /// drags the width of every Files pane's sidebar, and a double click restores the
+    /// default. A thin line shows on hover or drag, like the workspace's seams.
+    fn render_sidebar_edge(
+        &self,
+        pane_id: &PaneId,
+        width: f32,
+        pane_width: f32,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let accent = color(self.colors().accent);
+        let line = 2.0 * self.seam_width();
+        let held = self
+            .content
+            .sidebar_drag
+            .as_ref()
+            .is_some_and(|drag| drag.pane_id == *pane_id);
+        let pane = pane_id.clone();
+        div()
+            .id("content-sidebar-edge")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(width - SEAM_GRAB / 2.0))
+            .w(px(SEAM_GRAB))
+            .group("content-sidebar-edge")
+            .cursor(gpui::CursorStyle::ResizeLeftRight)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px((SEAM_GRAB - line) / 2.0))
+                    .w(px(line))
+                    .when(held, |line| line.bg(accent))
+                    .group_hover("content-sidebar-edge", move |style| style.bg(accent)),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.take_sidebar_edge(&pane, pane_width, event);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
             )
     }
 
@@ -3675,23 +3817,30 @@ impl CompiApp {
             .w(px(width))
             .flex_none()
             .h_full()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .border_r_1()
             .border_color(color(colors.border))
             .child(
-                div()
-                    .flex_none()
-                    .px_3()
-                    .pt_2()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_size(self.file_ui_size(UI_MICRO_TEXT_SIZE))
-                    .text_color(color(colors.muted))
-                    .child(content.folder_name().to_owned()),
+                self.scaled(
+                    UiTextArea::Interface,
+                    div()
+                        .flex_none()
+                        .px_3()
+                        .pt_2()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                        .text_color(color(colors.muted))
+                        .child(content.folder_name().to_owned()),
+                ),
             )
-            .children(self.render_sidebar_switch(pane_id, ui, cx))
+            .children(
+                self.render_sidebar_switch(pane_id, ui, cx)
+                    .map(|switch| self.scaled(UiTextArea::Interface, switch)),
+            )
             .child(match ui.mode {
                 SidebarMode::Files => div()
                     .flex_1()
@@ -3719,55 +3868,61 @@ impl CompiApp {
             _ => unix_home(&content.root),
         };
         // Roughly how many caption characters fit; the middle goes before the pane clips.
-        let caption_size = self.file_ui_size(UI_MICRO_TEXT_SIZE);
-        let fits = ((width - 24.0) / (f32::from(caption_size) * 0.6)).max(12.0) as usize;
+        let scale = self.ui_scale(UiTextArea::Interface);
+        let fits = ((width - 24.0 * scale) / (UI_MICRO_TEXT_SIZE * scale * 0.6)).max(12.0) as usize;
         let root = content.root.clone();
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(
-                div()
-                    .flex_none()
-                    .px_3()
-                    .pt_2()
-                    .pb_1()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .text_size(self.file_ui_size(UI_BODY_TEXT_SIZE))
-                                    .child(content.folder_name().to_owned()),
-                            )
-                            .child(controls::chip(
-                                self.environment_label(&content.environment),
-                                ChipTone::Neutral,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("content-folder-path")
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .text_size(caption_size)
-                            .text_color(color(colors.muted))
-                            .child(caption_path(&content.root, home, fits))
-                            .tooltip(controls::tooltip(root, None, None)),
-                    ),
+                self.scaled(
+                    UiTextArea::Interface,
+                    div()
+                        .flex_none()
+                        .px_3()
+                        .pt_2()
+                        .pb_1()
+                        .flex()
+                        .flex_col()
+                        .gap(ui_rems(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .text_size(ui_rems(UI_BODY_TEXT_SIZE))
+                                        .child(content.folder_name().to_owned()),
+                                )
+                                .child(controls::chip(
+                                    self.environment_label(&content.environment),
+                                    ChipTone::Neutral,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("content-folder-path")
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                                .text_color(color(colors.muted))
+                                .child(caption_path(&content.root, home, fits))
+                                .tooltip(controls::tooltip(root, None, None)),
+                        ),
+                ),
             )
-            .children(self.render_sidebar_switch(pane_id, ui, cx))
+            .children(
+                self.render_sidebar_switch(pane_id, ui, cx)
+                    .map(|switch| self.scaled(UiTextArea::Interface, switch)),
+            )
             .child(match ui.mode {
                 SidebarMode::Files => self
                     .render_content_tree(pane_id, ui, None, cx)
@@ -4006,17 +4161,20 @@ impl CompiApp {
         let enter = self.views.awaits_folder(pane_id).then(|| {
             let folder = ui.selected_folder();
             let (pane, path) = (pane_id.clone(), folder.clone());
-            div().flex_none().mx_2().mb_1().flex().child(
-                text_button("content-enter-folder", "Enter folder")
-                    .detail("The shell that ran compi tree changes to the selected folder")
-                    .key("secondary-enter")
-                    .disabled_because(folder.is_none().then_some("Select a folder to enter"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(path) = &path {
-                            this.enter_view_folder(&pane, path.clone());
-                        }
-                        cx.notify();
-                    })),
+            self.scaled(
+                UiTextArea::Interface,
+                div().flex_none().mx_2().mb_1().flex().child(
+                    text_button("content-enter-folder", "Enter folder")
+                        .detail("The shell that ran compi tree changes to the selected folder")
+                        .key("secondary-enter")
+                        .disabled_because(folder.is_none().then_some("Select a folder to enter"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(path) = &path {
+                                this.enter_view_folder(&pane, path.clone());
+                            }
+                            cx.notify();
+                        })),
+                ),
             )
         });
         div()
@@ -4058,15 +4216,22 @@ impl CompiApp {
             )
     }
 
-    /// The tab strip: the sidebar toggle, the file tabs in order, the Edit / Diff switch of
-    /// a file in Edit mode, and where the files live.
+    /// The tab strip of a pane `width` wide: the sidebar toggle, the file tabs in order, the
+    /// Edit / Diff switch of a file in Edit mode, and where the files live. A narrow pane
+    /// drops the caption, then the Git baseline, so its tabs keep room.
     fn render_content_tabs(
         &self,
         pane_id: &PaneId,
         content: &FolderContent,
         ui: &PaneUi,
+        width: f32,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
+        // Narrowest widths, at the default interface size, that still show the caption and
+        // the baseline beside the tabs.
+        const CAPTION_FROM: f32 = 520.0;
+        const BASELINE_FROM: f32 = 400.0;
+        let scale = self.ui_scale(UiTextArea::Interface);
         let colors = *self.colors();
         let dark = self.theme.is_dark();
         let toggle_pane = pane_id.clone();
@@ -4091,7 +4256,7 @@ impl CompiApp {
                 .id(("content-file-tab", index))
                 .flex_none()
                 .h_full()
-                .max_w(px(220.0))
+                .max_w(ui_rems(220.0))
                 .pl_3()
                 .pr_1()
                 .flex()
@@ -4154,17 +4319,17 @@ impl CompiApp {
                     ),
                 )
         });
-        div()
+        let strip = div()
             .flex_none()
-            .h(px(FILE_TAB_HEIGHT))
+            .h(ui_rems(FILE_TAB_HEIGHT))
             .flex()
             .border_b_1()
             .border_color(color(colors.border))
-            .text_size(px(UI_SMALL_TEXT_SIZE))
+            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
             .child(
                 div()
                     .flex_none()
-                    .w(px(FILE_TAB_HEIGHT))
+                    .w(ui_rems(FILE_TAB_HEIGHT))
                     .h_full()
                     .flex()
                     .items_center()
@@ -4196,7 +4361,8 @@ impl CompiApp {
                 div()
                     .id("content-file-tabs")
                     .flex_1()
-                    .min_w_0()
+                    // Room for about one tab, which the switch beside never takes.
+                    .min_w(ui_rems(96.0))
                     .h_full()
                     .flex()
                     .overflow_x_scroll()
@@ -4213,22 +4379,26 @@ impl CompiApp {
             .children(
                 content
                     .active_file()
+                    .filter(|_| width >= BASELINE_FROM * scale)
                     .and_then(|path| self.render_baseline(pane_id, path, cx)),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .max_w(px(160.0))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_size(px(UI_MICRO_TEXT_SIZE))
-                    .text_color(color(colors.muted))
-                    .child(environment),
-            )
+            .when(width >= CAPTION_FROM * scale, |strip| {
+                strip.child(
+                    div()
+                        .min_w_0()
+                        .max_w(ui_rems(160.0))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                        .text_color(color(colors.muted))
+                        .child(environment),
+                )
+            });
+        self.scaled(UiTextArea::Interface, strip)
     }
 
     /// Where content of `environment` lives, as captions name it.
@@ -4243,7 +4413,7 @@ impl CompiApp {
         path: &str,
         editor: &FileEditor,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let colors = *self.colors();
         let name = file_name(path);
         // Banner and Save as actions run on this file of this pane.
@@ -4365,14 +4535,16 @@ impl CompiApp {
                 .px_3()
                 .py_1()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_1()
                 .border_b_1()
                 .border_color(color(tone))
+                // In a narrow pane the actions go below the message.
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(ui_rems(160.0))
                         .text_color(color(ui_text_color(tone, colors.background)))
                         .child(message),
                 )
@@ -4422,14 +4594,17 @@ impl CompiApp {
                     row.child(div().text_color(color(colors.error)).child(error))
                 })
         });
-        div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .text_size(px(UI_SMALL_TEXT_SIZE))
-            .children(restored)
-            .children(banner)
-            .children(field)
+        self.scaled(
+            UiTextArea::Interface,
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                .children(restored)
+                .children(banner)
+                .children(field),
+        )
     }
 
     fn render_content_notice(
@@ -4437,31 +4612,34 @@ impl CompiApp {
         pane_id: &PaneId,
         notice: &str,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let colors = *self.colors();
         let dismiss_pane = pane_id.clone();
-        div()
-            .flex_none()
-            .px_3()
-            .py_1()
-            .flex()
-            .items_center()
-            .gap_2()
-            .border_b_1()
-            .border_color(color(colors.error))
-            .text_size(px(UI_SMALL_TEXT_SIZE))
-            .text_color(color(ui_text_color(colors.error, colors.background)))
-            .child(div().flex_1().min_w_0().child(notice.to_owned()))
-            .child(
-                icon_button("content-notice-dismiss", IconName::X, "Dismiss")
-                    .header()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(ui) = this.content.panes.get_mut(&dismiss_pane) {
-                            ui.notice = None;
-                        }
-                        cx.notify();
-                    })),
-            )
+        self.scaled(
+            UiTextArea::Interface,
+            div()
+                .flex_none()
+                .px_3()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(color(colors.error))
+                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                .text_color(color(ui_text_color(colors.error, colors.background)))
+                .child(div().flex_1().min_w_0().child(notice.to_owned()))
+                .child(
+                    icon_button("content-notice-dismiss", IconName::X, "Dismiss")
+                        .header()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(ui) = this.content.panes.get_mut(&dismiss_pane) {
+                                ui.notice = None;
+                            }
+                            cx.notify();
+                        })),
+                ),
+        )
     }
 
     fn render_file_body(
@@ -4505,89 +4683,94 @@ impl CompiApp {
             Some(FileBody::Media(_)) => self.render_media_page(pane_id, path),
             Some(FileBody::Unopenable { reason, len, kind }) => {
                 let copied = path.to_owned();
-                area.p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .text_size(self.file_ui_size(UI_SMALL_TEXT_SIZE))
-                    .child(
-                        div()
-                            .text_size(self.file_ui_size(UI_BODY_TEXT_SIZE))
-                            .child(file_name(path).to_owned()),
-                    )
-                    .child(div().text_color(color(colors.muted)).child(format!(
-                        "{} · {}",
-                        human_size(*len),
-                        describe_unopenable(*reason, *kind)
-                    )))
-                    .child(
-                        div()
-                            .text_size(self.file_ui_size(UI_MICRO_TEXT_SIZE))
-                            .text_color(color(colors.muted))
-                            .child(path.to_owned()),
-                    )
-                    .child(
-                        div().mt_1().flex().child(
-                            text_button("content-file-copy-path", "Copy path")
-                                .icon(IconName::Copy)
-                                .header()
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copied.clone(),
-                                    ));
-                                }),
+                self.scaled(
+                    UiTextArea::Interface,
+                    area.p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                        .child(
+                            div()
+                                .text_size(ui_rems(UI_BODY_TEXT_SIZE))
+                                .child(file_name(path).to_owned()),
+                        )
+                        .child(div().text_color(color(colors.muted)).child(format!(
+                            "{} · {}",
+                            human_size(*len),
+                            describe_unopenable(*reason, *kind)
+                        )))
+                        .child(
+                            div()
+                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                                .text_color(color(colors.muted))
+                                .child(path.to_owned()),
+                        )
+                        .child(
+                            div().mt_1().flex().child(
+                                text_button("content-file-copy-path", "Copy path")
+                                    .icon(IconName::Copy)
+                                    .header()
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copied.clone(),
+                                        ));
+                                    }),
+                            ),
                         ),
-                    )
-                    .into_any_element()
+                )
             }
             Some(FileBody::Failed(error)) => {
                 let (retry_pane, retry_path) = (pane_id.clone(), path.to_owned());
-                area.p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .text_size(self.file_ui_size(UI_SMALL_TEXT_SIZE))
-                    .child(format!("Cannot open {}", file_name(path)))
-                    .child(
-                        div()
-                            .text_color(color(ui_text_color(colors.error, colors.background)))
-                            .child(error.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(self.file_ui_size(UI_MICRO_TEXT_SIZE))
-                            .text_color(color(colors.muted))
-                            .child(path.to_owned()),
-                    )
-                    .child(
-                        div().mt_1().flex().child(
-                            text_button("content-file-retry", "Try again")
-                                .header()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.retry_content_file(&retry_pane, &retry_path);
-                                    cx.notify();
-                                })),
+                self.scaled(
+                    UiTextArea::Interface,
+                    area.p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                        .child(format!("Cannot open {}", file_name(path)))
+                        .child(
+                            div()
+                                .text_color(color(ui_text_color(colors.error, colors.background)))
+                                .child(error.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                                .text_color(color(colors.muted))
+                                .child(path.to_owned()),
+                        )
+                        .child(
+                            div().mt_1().flex().child(
+                                text_button("content-file-retry", "Try again")
+                                    .header()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.retry_content_file(&retry_pane, &retry_path);
+                                        cx.notify();
+                                    })),
+                            ),
                         ),
-                    )
-                    .into_any_element()
-            }
-            Some(FileBody::Loading | FileBody::Read(..)) | None => area
-                .p_3()
-                .text_size(self.file_ui_size(UI_SMALL_TEXT_SIZE))
-                .text_color(color(colors.muted))
-                .child(
-                    if ui
-                        .tree
-                        .rows
-                        .iter()
-                        .any(|row| row.path == path && row.online_only)
-                    {
-                        format!("Downloading {} from OneDrive…", file_name(path))
-                    } else {
-                        format!("Opening {}…", file_name(path))
-                    },
                 )
-                .into_any_element(),
+            }
+            Some(FileBody::Loading | FileBody::Read(..)) | None => self.scaled(
+                UiTextArea::Interface,
+                area.p_3()
+                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                    .text_color(color(colors.muted))
+                    .child(
+                        if ui
+                            .tree
+                            .rows
+                            .iter()
+                            .any(|row| row.path == path && row.online_only)
+                        {
+                            format!("Downloading {} from OneDrive…", file_name(path))
+                        } else {
+                            format!("Opening {}…", file_name(path))
+                        },
+                    ),
+            ),
         };
         if crate::notes::is_markdown(path) && ui.editor(path).is_some() {
             self.render_note_body(pane_id, path, ui, body, cx)

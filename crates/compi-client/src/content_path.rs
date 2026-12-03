@@ -144,6 +144,48 @@ pub fn file_url(path: &str, windows: bool) -> String {
     url
 }
 
+/// The `file:` URL of a path typed into a browser address on this computer (`windows`
+/// when it runs Windows); `None` when `typed` is an address rather than an absolute
+/// path. Quotes around it (Explorer's Copy as path) are dropped. On Windows a drive or
+/// UNC path is used as it is, one rooted without a drive is on the system drive, and a
+/// `/` path is a WSL path: `/mnt/c/…` is `C:\…`, any other is in `distribution`, and
+/// without one it is refused.
+pub fn typed_file_url(
+    typed: &str,
+    windows: bool,
+    distribution: Option<&str>,
+) -> Option<Result<String, String>> {
+    let path = typed.trim().trim_matches(['"', '\'']);
+    if windows {
+        if root(path, true).is_some_and(|(root, _)| !root.starts_with(r"\\"))
+            || path.starts_with(r"\\")
+        {
+            return Some(Ok(file_url(path, true)));
+        }
+        if path.starts_with('\\') {
+            let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+            return Some(Ok(file_url(&format!("{drive}{path}"), true)));
+        }
+    }
+    // `//host/…` is a web address without its scheme.
+    if !path.starts_with('/') || path.starts_with("//") {
+        return None;
+    }
+    if !windows {
+        return Some(Ok(file_url(path, false)));
+    }
+    let drive_mount = path.strip_prefix("/mnt/").is_some_and(|rest| {
+        matches!(rest.as_bytes(), [letter] | [letter, b'/', ..] if letter.is_ascii_alphabetic())
+    });
+    Some(match distribution.or(drive_mount.then_some("")) {
+        Some(distribution) => Ok(file_url(&wsl_windows_path(distribution, path), true)),
+        None => Err(format!(
+            r"{path} is a WSL path, but this tab has no WSL terminal to say which distribution; type it as \\wsl.localhost\<distribution>{}",
+            path.replace('/', r"\")
+        )),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,5 +232,48 @@ mod tests {
         );
         // A backslash is part of a Unix name.
         assert_eq!(file_url(r"/tmp/a\b", false), "file:///tmp/a%5Cb");
+    }
+
+    #[test]
+    fn typed_paths_open_as_file_urls_and_addresses_do_not() {
+        let windows = |typed| typed_file_url(typed, true, Some("Ubuntu"));
+        assert_eq!(
+            windows(r#""C:\Users\me\my app\index.html""#),
+            Some(Ok("file:///C:/Users/me/my%20app/index.html".into()))
+        );
+        assert_eq!(
+            windows(r"\\wsl.localhost\Ubuntu\home\me\a.html"),
+            Some(Ok("file://wsl.localhost/Ubuntu/home/me/a.html".into()))
+        );
+        assert_eq!(
+            windows("/home/me/a.html"),
+            Some(Ok("file://wsl.localhost/Ubuntu/home/me/a.html".into()))
+        );
+        assert_eq!(
+            typed_file_url("/mnt/c/Users/me/a.html", true, None),
+            Some(Ok("file:///C:/Users/me/a.html".into()))
+        );
+        assert!(matches!(
+            typed_file_url("/home/me/a.html", true, None),
+            Some(Err(error)) if error.contains(r"\\wsl.localhost\<distribution>\home\me\a.html")
+        ));
+        assert!(matches!(
+            windows(r"\Users\me\a.html"),
+            Some(Ok(url)) if url.starts_with("file:///") && url.ends_with(":/Users/me/a.html")
+        ));
+        assert_eq!(
+            typed_file_url("/Users/me/a.html", false, None),
+            Some(Ok("file:///Users/me/a.html".into()))
+        );
+        for address in [
+            "localhost:3000",
+            "//example.com",
+            "https://a.dev/x",
+            "3000",
+            "C:",
+        ] {
+            assert_eq!(windows(address), None, "{address}");
+        }
+        assert_eq!(typed_file_url(r"C:\a.html", false, None), None);
     }
 }

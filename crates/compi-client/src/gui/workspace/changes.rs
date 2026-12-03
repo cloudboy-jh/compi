@@ -1267,7 +1267,11 @@ pub(super) fn truncate_middle(text: &str, max: usize) -> Cow<'_, str> {
 }
 
 /// `+a −r` as two runs in the diff colors; nothing when both are zero.
-fn line_counts(added: u64, removed: u64, colors: &ThemeColors) -> Option<impl IntoElement> {
+pub(super) fn line_counts(
+    added: u64,
+    removed: u64,
+    colors: &ThemeColors,
+) -> Option<impl IntoElement> {
     (added > 0 || removed > 0).then(|| {
         div()
             .flex_none()
@@ -4475,7 +4479,7 @@ impl CompiApp {
 
     /// Path, kind, scope (`staged`, or the commit), line counts and what the diff compares;
     /// the Edit / Diff switch, how diffs show; Stage or Unstage, and Discard, but for a
-    /// commit's diff.
+    /// commit's diff. At the interface size, as a file tab's strip is.
     #[allow(clippy::too_many_arguments)]
     fn render_diff_header(
         &self,
@@ -4487,7 +4491,7 @@ impl CompiApp {
         change: Option<&GitChange>,
         state: Option<&DiffTab>,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let colors = *self.colors();
         let settings = self.content.changes;
         let (folder, name) = split_path(path);
@@ -4629,10 +4633,10 @@ impl CompiApp {
                         cx.notify();
                     }))
             });
-        div()
+        let header = div()
             .flex_none()
-            .min_h(px(FILE_TAB_HEIGHT))
-            .py(px(3.0))
+            .min_h(ui_rems(FILE_TAB_HEIGHT))
+            .py(ui_rems(3.0))
             .pl_3()
             .pr_1()
             .flex()
@@ -4642,13 +4646,13 @@ impl CompiApp {
             .gap_y_1()
             .border_b_1()
             .border_color(color(colors.border))
-            .text_size(px(UI_SMALL_TEXT_SIZE))
+            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
             .whitespace_nowrap()
             .child(
                 div()
                     .id("diff-header")
                     .flex_1()
-                    .min_w(px(160.0))
+                    .min_w(ui_rems(160.0))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -4690,7 +4694,7 @@ impl CompiApp {
                             div()
                                 .flex_none()
                                 .font_family(self.typography.font.family.clone())
-                                .text_size(px(UI_MICRO_TEXT_SIZE))
+                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                                 .child(counts)
                         })
                     }))
@@ -4699,7 +4703,7 @@ impl CompiApp {
                             .min_w_0()
                             .overflow_hidden()
                             .text_ellipsis()
-                            .text_size(px(UI_MICRO_TEXT_SIZE))
+                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                             .text_color(color(colors.muted))
                             .child(compared),
                     )
@@ -4709,7 +4713,7 @@ impl CompiApp {
                 // Shrinks to the pane and wraps there, so a narrow pane clips no control.
                 div()
                     .min_w_0()
-                    .min_h(px(controls::ControlSize::Header.height()))
+                    .min_h(ui_rems(controls::ControlSize::Header.height()))
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -4720,12 +4724,13 @@ impl CompiApp {
                     .child(context_button)
                     .children(move_button)
                     .children(discard_button),
-            )
+            );
+        self.scaled(crate::config::UiTextArea::Interface, header)
     }
 }
 
 /// A section's or folder's fold mark: pointing right while folded, down while open.
-fn fold_chevron(collapsed: bool, tint: Hsla) -> gpui::Div {
+pub(super) fn fold_chevron(collapsed: bool, tint: Hsla) -> gpui::Div {
     div()
         .w(px(14.0))
         .flex_none()

@@ -3,10 +3,10 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-/// The only instance `cargo dev` uses. Never the default instance: on Windows that
-/// would activate the installed daemon's scheduled task.
-pub const INSTANCE: &str = "compi-dev";
+/// How long a new runner waits for the one it replaced to let go of the checkout.
+const TAKEOVER_TIMEOUT: Duration = Duration::from_secs(10);
 
 const CONFIG_TEMPLATE: &str = "\
 # Compi development preview (`cargo dev`). Appearance edits here apply live.
@@ -24,6 +24,10 @@ pub struct Layout {
     pub target: PathBuf,
     /// `<target>/compi-dev`
     pub root: PathBuf,
+    /// This checkout's dev instance, `compi-dev-<6 hex digits>` from its folder, so each
+    /// checkout and worktree runs its own. Never the default instance: on Windows that
+    /// would activate the installed daemon's scheduled task.
+    pub instance: String,
     /// `COMPI_DATA_DIR` for every dev process.
     pub data: PathBuf,
     pub config: PathBuf,
@@ -33,6 +37,13 @@ pub struct Layout {
     pub pending: PathBuf,
     /// Identity of the daemon installed in `bin`.
     pub stamp: PathBuf,
+}
+
+/// The runner lock, held for as long as this runner runs.
+pub struct RunnerLock {
+    _file: File,
+    /// The earlier runner of this checkout that was ended to take over, by pid.
+    pub replaced: Option<u32>,
 }
 
 impl Layout {
@@ -57,6 +68,7 @@ impl Layout {
         #[cfg(not(target_os = "macos"))]
         let bin = root.join("bin");
         Self {
+            instance: dev_instance(&workspace),
             workspace,
             target: target.to_owned(),
             data: root.join("data"),
@@ -77,7 +89,12 @@ impl Layout {
     }
 
     pub fn daemon_log(&self) -> PathBuf {
-        self.data.join(format!("daemon-{INSTANCE}.log"))
+        self.data.join(format!("daemon-{}.log", self.instance))
+    }
+
+    /// Names the instance for tools and agents (`compi --instance …`, agent-smoke).
+    pub fn instance_file(&self) -> PathBuf {
+        self.root.join("instance")
     }
 
     /// Create the runtime directories and seed the dev config once.
@@ -93,6 +110,10 @@ impl Layout {
         if !self.config.exists() {
             std::fs::write(&self.config, CONFIG_TEMPLATE).map_err(context(&self.config))?;
         }
+        let instance_file = self.instance_file();
+        if std::fs::read_to_string(&instance_file).ok().as_deref() != Some(&self.instance) {
+            std::fs::write(&instance_file, &self.instance).map_err(context(&instance_file))?;
+        }
         #[cfg(target_os = "macos")]
         {
             let plist = self.root.join("Compi Dev.app/Contents/Info.plist");
@@ -103,18 +124,67 @@ impl Layout {
         Ok(())
     }
 
-    /// One runner per checkout: a second one would fight over the same preview.
-    pub fn lock_runner(&self) -> Result<File, String> {
+    /// One runner per checkout: a second one would fight over the same preview. The
+    /// newest wins: a runner still holding the lock (in another terminal, or orphaned by
+    /// a closed one) is ended first. Its preview and daemon stay for this runner to close
+    /// or reattach.
+    pub fn lock_runner(&self) -> Result<RunnerLock, String> {
         let path = self.root.join("runner.lock");
+        // The holder's pid sits beside the lock: Windows refuses reads of a locked file.
+        let pid_path = self.root.join("runner.pid");
         let file = File::create(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-        match file.try_lock() {
-            Ok(()) => Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                Err("another `cargo dev` is already running for this checkout".into())
+        let deadline = Instant::now() + TAKEOVER_TIMEOUT;
+        let mut replaced = None;
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    std::fs::write(&pid_path, std::process::id().to_string())
+                        .map_err(|error| format!("{}: {error}", pid_path.display()))?;
+                    return Ok(RunnerLock {
+                        _file: file,
+                        replaced,
+                    });
+                }
+                Err(std::fs::TryLockError::WouldBlock) if replaced.is_none() => {
+                    let pid = std::fs::read_to_string(&pid_path)
+                        .ok()
+                        .and_then(|text| text.trim().parse::<u32>().ok())
+                        .filter(|pid| *pid != std::process::id())
+                        .ok_or(
+                            "another `cargo dev` is running for this checkout and did not record \
+                             its pid; close it, then run `cargo dev` again",
+                        )?;
+                    crate::process::terminate(pid);
+                    crate::process::wait_pid(pid, TAKEOVER_TIMEOUT);
+                    replaced = Some(pid);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "the previous `cargo dev` (pid {}) still holds this checkout",
+                            replaced.unwrap_or_default()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.to_string()),
             }
-            Err(std::fs::TryLockError::Error(error)) => Err(error.to_string()),
         }
     }
+}
+
+/// `compi-dev-` and six hex digits of the checkout's folder, case-folded on Windows:
+/// stable for a checkout, distinct between checkouts and worktrees.
+fn dev_instance(workspace: &Path) -> String {
+    // FNV-1a: stable across Rust versions, unlike `DefaultHasher`.
+    let hash = normalized(workspace)
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!("compi-dev-{:06x}", hash & 0xff_ffff)
 }
 
 /// The `executable` name with the platform suffix.
@@ -221,6 +291,7 @@ mod tests {
             &layout.client_exe(),
             &layout.daemon_exe(),
             &layout.daemon_log(),
+            &layout.instance_file(),
         ] {
             assert!(path.starts_with(&root), "{}", path.display());
         }
@@ -229,8 +300,15 @@ mod tests {
     }
 
     #[test]
-    fn dev_instance_is_a_valid_non_default_instance() {
-        let names = compi_protocol::identity::instance_names(Some(INSTANCE)).unwrap();
+    fn dev_instance_is_valid_stable_and_differs_between_checkouts() {
+        let target = std::env::temp_dir().join("compi-dev-layout-target");
+        let here = Layout::at(std::env::temp_dir(), &target);
+        let again = Layout::at(std::env::temp_dir(), &target);
+        let worktree = Layout::at(std::env::temp_dir().join("compi-worktree-827e1e"), &target);
+        assert_eq!(here.instance, again.instance);
+        assert_ne!(here.instance, worktree.instance);
+        assert!(here.instance.starts_with("compi-dev-"));
+        let names = compi_protocol::identity::instance_names(Some(&here.instance)).unwrap();
         let default = compi_protocol::identity::instance_names(None).unwrap();
         assert_ne!(names.pipe, default.pipe);
         assert_ne!(names.mutex, default.mutex);

@@ -15,7 +15,7 @@
 //! a MSYS/MinGW/Cygwin `uname` on the host) and that `edit.txt` holds `compi smoke`.
 //! Then it closes the tab, deletes the chat's thread and the folder (kept with `--keep`).
 //!
-//! It talks to a RUNNING Compi daemon (`--instance`, `compi-dev` by default) and never
+//! It talks to a RUNNING Compi daemon (`--instance`, this checkout's `cargo dev` instance by default) and never
 //! starts one, and it spends a little of the agent's usage: one short turn of its
 //! default model. Run it from Windows cargo, for each agent and side:
 //!
@@ -67,7 +67,13 @@ mod smoke {
         let mut harness = None;
         let mut wsl = None;
         let mut distribution = None;
-        let mut instance = "compi-dev".to_owned();
+        // This checkout's `cargo dev` instance, which its runner names in this file.
+        let mut instance = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/compi-dev/instance"
+        ))
+        .map(|name| name.trim().to_owned())
+        .unwrap_or_default();
         let mut timeout = Duration::from_secs(300);
         let mut keep = false;
         let mut args = std::env::args().skip(1);
@@ -117,6 +123,9 @@ mod smoke {
         let wsl = wsl.ok_or("--env is required")?;
         if !wsl && distribution.is_some() {
             return Err("--distribution applies to --env wsl only".into());
+        }
+        if instance.is_empty() {
+            return Err("no `cargo dev` instance for this checkout yet; run `cargo dev`, or pass --instance".into());
         }
         Ok(Args {
             harness,

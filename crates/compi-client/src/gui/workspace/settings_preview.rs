@@ -171,7 +171,7 @@ fn stage_color(colors: &ThemeColors) -> Hsla {
 
 /// An agent's mark, `size` pixels square.
 fn agent_mark(agent: ChatHarness, size: f32) -> impl IntoElement {
-    img(harness_mark(agent)).flex_none().size(px(size))
+    img(harness_mark(agent)).flex_none().size(ui_rems(size))
 }
 
 impl CompiApp {
@@ -197,7 +197,7 @@ impl CompiApp {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .rounded(px(PREVIEW_RADIUS))
+                .rounded(ui_rems(PREVIEW_RADIUS))
                 .border_1()
                 .border_color(color(colors.border))
                 .bg(stage_color(&colors))
@@ -206,14 +206,14 @@ impl CompiApp {
                     div()
                         .w_full()
                         .min_w_0()
-                        .px(px(STAGE_PADDING))
-                        .py(px(9.0))
-                        .rounded_b(px(PREVIEW_RADIUS - 1.0))
+                        .px(ui_rems(STAGE_PADDING))
+                        .py(ui_rems(9.0))
+                        .rounded_b(ui_rems(PREVIEW_RADIUS - 1.0))
                         .border_t_1()
                         .border_color(color(colors.border))
                         .bg(color(colors.surface))
-                        .text_size(px(UI_SMALL_TEXT_SIZE))
-                        .line_height(px(UI_SMALL_LINE_HEIGHT))
+                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                        .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
                         .text_color(color(modal_text_color(colors.muted, &colors)))
                         .child(caption.runs.into_text()),
                 )
@@ -258,18 +258,18 @@ impl CompiApp {
         };
         let plus = div()
             .flex_none()
-            .size(px(24.0))
+            .size(ui_rems(24.0))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(6.0))
+            .rounded(ui_rems(6.0))
             .bg(accent.opacity(0.15))
             .child(controls::glyph(IconName::Plus, accent));
         let strip = div()
             .min_w_0()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(ui_rems(6.0))
             .overflow_hidden()
             .child(current)
             .when(!compact, |strip| {
@@ -283,16 +283,16 @@ impl CompiApp {
         };
         let panes = div()
             .flex()
-            .gap(px(PREVIEW_GAP))
-            .h(px(PANE_HEIGHT))
+            .gap(ui_rems(PREVIEW_GAP))
+            .h(ui_rems(PANE_HEIGHT))
             .when(!compact, |panes| panes.child(self.drawn_terminal(shell)))
             .child(new_pane);
         let stage = div()
-            .px(px(STAGE_PADDING))
-            .pt(px(STAGE_PADDING))
+            .px(ui_rems(STAGE_PADDING))
+            .pt(ui_rems(STAGE_PADDING))
             .flex()
             .flex_col()
-            .gap(px(PREVIEW_GAP))
+            .gap(ui_rems(PREVIEW_GAP))
             .child(strip)
             .child(panes);
 
@@ -333,20 +333,20 @@ impl CompiApp {
             div()
                 .flex()
                 .items_start()
-                .gap(px(10.0))
+                .gap(ui_rems(10.0))
                 .child(avatar)
                 .child(body)
         };
         let user = div()
             .flex_none()
-            .size(px(AVATAR_SIZE))
+            .size(ui_rems(AVATAR_SIZE))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(5.0))
+            .rounded(ui_rems(5.0))
             .bg(color(colors.surface_hover))
             .text_color(foreground)
-            .text_size(px(10.0))
+            .text_size(ui_rems(10.0))
             .font_weight(FontWeight::BOLD)
             .child(USER_INITIAL.as_str())
             .into_any_element();
@@ -358,10 +358,10 @@ impl CompiApp {
         let work = div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(ui_rems(6.0))
             .child(
                 div()
-                    .h(px(AVATAR_SIZE))
+                    .h(ui_rems(AVATAR_SIZE))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -373,14 +373,14 @@ impl CompiApp {
                 div().flex().child(
                     div()
                         .flex_none()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
+                        .px(ui_rems(8.0))
+                        .py(ui_rems(3.0))
+                        .rounded(ui_rems(6.0))
                         .border_1()
                         .border_color(border)
                         .whitespace_nowrap()
                         .font(self.typography.font.clone())
-                        .text_size(px(UI_MICRO_TEXT_SIZE))
+                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                         .text_color(muted)
                         .child(tool.into_text()),
                 ),
@@ -393,12 +393,12 @@ impl CompiApp {
         let key = |key: &'static str| {
             div()
                 .flex_none()
-                .px(px(5.0))
-                .rounded(px(4.0))
+                .px(ui_rems(5.0))
+                .rounded(ui_rems(4.0))
                 .border_1()
                 .border_color(border)
-                .text_size(px(11.0))
-                .line_height(px(16.0))
+                .text_size(ui_rems(11.0))
+                .line_height(ui_rems(16.0))
                 .text_color(foreground)
                 .child(key)
         };
@@ -406,7 +406,7 @@ impl CompiApp {
             div()
                 .flex()
                 .items_center()
-                .gap(px(4.0))
+                .gap(ui_rems(4.0))
                 .whitespace_nowrap()
                 .child(cap)
                 .child(text)
@@ -418,13 +418,13 @@ impl CompiApp {
         other.plain(other_verb);
         other.plain(other_rest);
         let composer = div()
-            .mt(px(2.0))
+            .mt(ui_rems(2.0))
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .px(px(12.0))
-            .py(px(10.0))
-            .rounded(px(10.0))
+            .gap(ui_rems(8.0))
+            .px(ui_rems(12.0))
+            .py(ui_rems(10.0))
+            .rounded(ui_rems(10.0))
             .border_1()
             .border_color(accent)
             .bg(accent.opacity(0.06))
@@ -437,9 +437,9 @@ impl CompiApp {
                     .child(
                         div()
                             .flex_none()
-                            .ml(px(1.0))
-                            .w(px(1.0))
-                            .h(px(14.0))
+                            .ml(ui_rems(1.0))
+                            .w(ui_rems(1.0))
+                            .h(ui_rems(14.0))
                             .bg(accent),
                     ),
             )
@@ -447,27 +447,27 @@ impl CompiApp {
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap(px(14.0))
-                    .text_size(px(UI_MICRO_TEXT_SIZE))
+                    .gap(ui_rems(14.0))
+                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                     .text_color(muted)
                     .child(hint(key("Enter"), enter.into_text()))
                     .child(hint(key(SECONDARY_KEY), other.into_text())),
             );
         let stage = div()
-            .px(px(18.0))
-            .pt(px(16.0))
-            .pb(px(STAGE_PADDING))
+            .px(ui_rems(18.0))
+            .pt(ui_rems(16.0))
+            .pb(ui_rems(STAGE_PADDING))
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .text_size(px(UI_SMALL_TEXT_SIZE))
-            .line_height(px(UI_SMALL_LINE_HEIGHT))
+            .gap(ui_rems(10.0))
+            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+            .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
             .text_color(foreground)
             .child(message(
                 user,
                 div()
                     .min_w_0()
-                    .line_height(px(AVATAR_SIZE))
+                    .line_height(ui_rems(AVATAR_SIZE))
                     .child("Fix the settings row spacing"),
             ))
             .child(message(
@@ -525,7 +525,7 @@ impl CompiApp {
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(ui_rems(6.0))
             .child(
                 self.drawn_tab(TabLook::Current)
                     .child(controls::glyph(IconName::SquareTerminal, muted))
@@ -544,7 +544,7 @@ impl CompiApp {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(PREVIEW_GAP))
+            .gap(ui_rems(PREVIEW_GAP))
             .when(!compact, |alerts| alerts.items_end())
             .when(event.is_some() && in_app, |alerts| {
                 alerts.child(self.drawn_toast(icon, tint, title, message))
@@ -553,9 +553,9 @@ impl CompiApp {
                 alerts.child(self.drawn_system_notification(title, message))
             });
         let stage = div()
-            .p(px(STAGE_PADDING))
+            .p(ui_rems(STAGE_PADDING))
             .flex()
-            .gap(px(2.0 * PREVIEW_GAP))
+            .gap(ui_rems(2.0 * PREVIEW_GAP))
             .map(|stage| {
                 if compact {
                     stage.flex_col()
@@ -594,6 +594,7 @@ impl CompiApp {
         let caption = caption.separator();
         let caption = match settings.sound {
             NotificationSound::Off => caption.value("silent"),
+            NotificationSound::Compi => caption.text("with ").value("Compi's own sounds"),
             sound => caption
                 .text("with the ")
                 .value(sound.on_this_system().label())
@@ -608,15 +609,15 @@ impl CompiApp {
         let accent = color(colors.accent);
         let tab = div()
             .flex_none()
-            .h(px(TAB_HEIGHT))
-            .px(px(10.0))
+            .h(ui_rems(TAB_HEIGHT))
+            .px(ui_rems(10.0))
             .flex()
             .items_center()
-            .gap(px(6.0))
-            .rounded(px(6.0))
+            .gap(ui_rems(6.0))
+            .rounded(ui_rems(6.0))
             .border_1()
             .whitespace_nowrap()
-            .text_size(px(UI_MICRO_TEXT_SIZE));
+            .text_size(ui_rems(UI_MICRO_TEXT_SIZE));
         match look {
             TabLook::Current => tab
                 .border_color(color(colors.border))
@@ -643,10 +644,10 @@ impl CompiApp {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .px(px(12.0))
-            .py(px(10.0))
-            .rounded_t(px(PREVIEW_RADIUS))
+            .gap(ui_rems(6.0))
+            .px(ui_rems(12.0))
+            .py(ui_rems(10.0))
+            .rounded_t(ui_rems(PREVIEW_RADIUS))
             .border_t_1()
             .border_l_1()
             .border_r_1()
@@ -661,8 +662,8 @@ impl CompiApp {
             .overflow_hidden()
             .text_ellipsis()
             .whitespace_nowrap()
-            .text_size(px(11.0))
-            .line_height(px(14.0))
+            .text_size(ui_rems(11.0))
+            .line_height(ui_rems(14.0))
             .text_color(tint)
             .child(text.into())
     }
@@ -700,17 +701,17 @@ impl CompiApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
+                    .gap(ui_rems(7.0))
                     .whitespace_nowrap()
                     .font(self.typography.font.clone())
-                    .text_size(px(12.0))
-                    .line_height(px(18.0))
+                    .text_size(ui_rems(12.0))
+                    .line_height(ui_rems(18.0))
                     .child(prompt.into_text())
                     .child(
                         div()
                             .flex_none()
-                            .w(px(7.0))
-                            .h(px(14.0))
+                            .w(ui_rems(7.0))
+                            .h(ui_rems(14.0))
                             .bg(color(palette.cursor)),
                     ),
             )
@@ -722,7 +723,7 @@ impl CompiApp {
         let muted = color(modal_text_color(colors.muted, &colors));
         let border = color(colors.border);
         self.drawn_pane(material_color(colors.background, 1.0))
-            .text_size(px(UI_MICRO_TEXT_SIZE))
+            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
             .child(Self::drawn_pane_heading(
                 format!("New thread · {UNIX_FOLDER}"),
                 muted,
@@ -733,10 +734,10 @@ impl CompiApp {
                         .flex_none()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
-                        .px(px(9.0))
-                        .py(px(4.0))
-                        .rounded(px(PREVIEW_RADIUS))
+                        .gap(ui_rems(6.0))
+                        .px(ui_rems(9.0))
+                        .py(ui_rems(4.0))
+                        .rounded(ui_rems(PREVIEW_RADIUS))
                         .border_1()
                         .border_color(border)
                         .bg(color(colors.surface))
@@ -752,9 +753,9 @@ impl CompiApp {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .px(px(9.0))
-                    .py(px(5.0))
-                    .rounded(px(PREVIEW_RADIUS))
+                    .px(ui_rems(9.0))
+                    .py(ui_rems(5.0))
+                    .rounded(ui_rems(PREVIEW_RADIUS))
                     .border_1()
                     .border_color(border)
                     .text_color(muted)
@@ -781,7 +782,7 @@ impl CompiApp {
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
         div()
-            .w(px(ALERT_WIDTH))
+            .w(ui_rems(ALERT_WIDTH))
             .max_w_full()
             .p_3()
             .flex()
@@ -795,7 +796,7 @@ impl CompiApp {
             .text_color(color(colors.foreground))
             .child(
                 gpui_component::Icon::new(icon)
-                    .size(px(16.0))
+                    .size(ui_rems(16.0))
                     .text_color(tint),
             )
             .child(
@@ -804,7 +805,7 @@ impl CompiApp {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(ui_rems(2.0))
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
@@ -814,14 +815,14 @@ impl CompiApp {
                     )
                     .child(
                         div()
-                            .text_size(px(UI_SMALL_TEXT_SIZE))
-                            .line_height(px(UI_SMALL_LINE_HEIGHT))
+                            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                            .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
                             .text_color(muted)
                             .child(message),
                     )
                     .child(
                         div()
-                            .text_size(px(UI_MICRO_TEXT_SIZE))
+                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                             .text_color(muted)
                             .child("npm test"),
                     ),
@@ -840,13 +841,13 @@ impl CompiApp {
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
         div()
-            .w(px(ALERT_WIDTH))
+            .w(ui_rems(ALERT_WIDTH))
             .max_w_full()
             .p_3()
             .flex()
             .flex_col()
-            .gap(px(2.0))
-            .rounded(px(PREVIEW_RADIUS))
+            .gap(ui_rems(2.0))
+            .rounded(ui_rems(PREVIEW_RADIUS))
             .border_1()
             .border_color(color(colors.border))
             .bg(color(colors.surface_hover))
@@ -854,11 +855,11 @@ impl CompiApp {
             .text_color(color(colors.foreground))
             .child(
                 div()
-                    .mb(px(4.0))
+                    .mb(ui_rems(4.0))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .text_size(px(UI_MICRO_TEXT_SIZE))
+                    .gap(ui_rems(6.0))
+                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                     .text_color(muted)
                     .child(controls::glyph(IconName::Bell, muted))
                     .child("Compi"),
@@ -866,8 +867,8 @@ impl CompiApp {
             .child(div().font_weight(FontWeight::MEDIUM).child(title))
             .children([message, "npm test"].map(|line| {
                 div()
-                    .text_size(px(UI_SMALL_TEXT_SIZE))
-                    .line_height(px(UI_SMALL_LINE_HEIGHT))
+                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                    .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
                     .text_color(muted)
                     .child(line)
             }))

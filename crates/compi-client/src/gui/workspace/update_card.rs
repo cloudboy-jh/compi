@@ -37,7 +37,7 @@ impl CompiApp {
             div()
                 .id("update-button")
                 .flex_none()
-                .size(px(24.0))
+                .size(ui_rems(24.0))
                 .rounded_full()
                 .flex()
                 .items_center()

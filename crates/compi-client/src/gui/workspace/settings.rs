@@ -16,6 +16,7 @@
 //! one button to the Monitor pane.
 use super::catalog::CatalogTarget;
 use super::chat::SECONDARY_KEY;
+use super::notifications::{COMPI_PREVIEWS, SoundPreview};
 use super::project_settings::{PROJECTS_ROW, ProjectControl, ProjectFields};
 use super::*;
 use crate::config::{ChatEnter, ChatOpen, ChatWorktreeMode, DevServer, NewTab, TabBarVisibility};
@@ -29,13 +30,20 @@ use gpui::Entity;
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
 
-/// A page's widest: rows stay short enough that each control sits near its label.
+/// A page's widest, at the default size: rows stay short enough that each control sits
+/// near its label.
 const PAGE_MAX_WIDTH: f32 = 720.0;
 /// The right-hand column every row's control sits in, so dropdowns line up down a page.
 const CONTROL_WIDTH: f32 = 200.0;
+/// The least height of a setting's row, so rows with and without a description line
+/// up into one rhythm.
+const ROW_MIN_HEIGHT: f32 = 56.0;
+/// The narrowest a row's name and description get beside its control.
+const ROW_LABEL_MIN_WIDTH: f32 = 72.0;
 /// The Appearance row of the theme grid.
 pub(super) const THEME_ROW: &str = "theme";
-/// Narrower than this, a pane stacks its rows: a row's control goes below its title.
+/// Narrower than this at the default size, a pane stacks its rows: a row's control goes
+/// below its title.
 const STACKED_PANE_WIDTH: f32 = 520.0;
 /// Narrower than this, the header drops its title so the section icons fit.
 const HEADER_TITLE_MIN_WIDTH: f32 = 510.0;
@@ -130,6 +138,10 @@ pub(super) enum SettingsAction {
     FileTextSize(Command),
     /// Zoom in, out or reset of the chat text size.
     ChatTextSize(Command),
+    /// Zoom in, out or reset of the sidebar's text size.
+    SidebarTextSize(Command),
+    /// Zoom in, out or reset of the interface's text size.
+    InterfaceTextSize(Command),
     ToggleChatAgentsBar,
     /// Copies how to install an agent installed nowhere.
     CopyInstallCommand(ChatHarness),
@@ -162,7 +174,7 @@ pub(super) enum SettingsAction {
     NotificationAttention,
     OtherShellCommands,
     NotificationFinished,
-    PlayNotificationSound,
+    PlayNotificationSound(SoundPreview),
     OpenNotificationSystemSettings,
     TestNotification,
     /// A control of a project's row, or of its detail, on the Projects page.
@@ -996,6 +1008,56 @@ static ROWS: &[Row] = &[
     grouped(
         "Fonts",
         row(
+            "interface-text-size",
+            SettingsSection::Appearance,
+            "Interface size",
+            "Settings, the Files header and tabs, and dialogs, in every window.",
+            "zoom scale bigger smaller larger font icons settings dialogs cards files",
+            |_| {
+                vec![
+                    SettingsAction::InterfaceTextSize(Command::ZoomOut),
+                    SettingsAction::InterfaceTextSize(Command::ZoomIn),
+                    SettingsAction::InterfaceTextSize(Command::ZoomReset),
+                ]
+            },
+            |app, row, cx| {
+                app.render_size_row(
+                    row,
+                    app.config.ui_text_sizes.interface,
+                    SettingsAction::InterfaceTextSize,
+                    cx,
+                )
+            },
+        ),
+    ),
+    grouped(
+        "Fonts",
+        row(
+            "sidebar-text-size",
+            SettingsSection::Appearance,
+            "Sidebar size",
+            "Text and icons in the sidebar, in every window.",
+            "zoom scale bigger smaller larger font icons projects threads",
+            |_| {
+                vec![
+                    SettingsAction::SidebarTextSize(Command::ZoomOut),
+                    SettingsAction::SidebarTextSize(Command::ZoomIn),
+                    SettingsAction::SidebarTextSize(Command::ZoomReset),
+                ]
+            },
+            |app, row, cx| {
+                app.render_size_row(
+                    row,
+                    app.config.ui_text_sizes.sidebar,
+                    SettingsAction::SidebarTextSize,
+                    cx,
+                )
+            },
+        ),
+    ),
+    grouped(
+        "Fonts",
+        row(
             "terminal-font",
             SettingsSection::Appearance,
             "Terminal font",
@@ -1345,15 +1407,33 @@ static ROWS: &[Row] = &[
             SettingsSection::Notifications,
             "Notification sound",
             "The sound a notification plays, when the system's sound and quiet settings allow it.",
-            "notify audio chime bell play preview",
+            "notify audio chime bell play preview compi system",
             |app| {
                 let mut stops = vec![SettingsAction::Select(Popup::NotificationSound)];
-                if app.config.notifications.sound != crate::config::NotificationSound::Off {
-                    stops.push(SettingsAction::PlayNotificationSound);
+                if SoundPreview::offers_selected(app.config.notifications.sound) {
+                    stops.push(SettingsAction::PlayNotificationSound(
+                        SoundPreview::Selected,
+                    ));
                 }
                 stops
             },
             |app, row, cx| app.render_notification_sound_row(row, cx),
+        ),
+    ),
+    grouped(
+        "Sound",
+        row(
+            "compi-sound-previews",
+            SettingsSection::Notifications,
+            "Preview Compi sounds",
+            "Listen without changing your notification settings.",
+            "notify audio chime bell play needs you attention finished",
+            |_| {
+                COMPI_PREVIEWS
+                    .map(|(_, preview)| SettingsAction::PlayNotificationSound(preview))
+                    .into()
+            },
+            |app, row, cx| app.render_compi_sound_previews(row, cx),
         ),
     ),
     status_row(
@@ -3290,7 +3370,9 @@ impl CompiApp {
                 settings.finished = !settings.finished;
                 self.set_notification_settings(settings, cx);
             }
-            SettingsAction::PlayNotificationSound => self.play_notification_sound(cx),
+            SettingsAction::PlayNotificationSound(preview) => {
+                self.play_notification_sound(preview, cx)
+            }
             SettingsAction::OpenNotificationSystemSettings => {
                 if let Some(url) = crate::gui::os_notifications::SETTINGS_URL {
                     cx.open_url(url);
@@ -3392,6 +3474,12 @@ impl CompiApp {
             SettingsAction::ResetLayout => self.execute(Command::ResetClientLayout, window, cx),
             SettingsAction::FontSize(command) => self.execute(command, window, cx),
             SettingsAction::ChatTextSize(command) => self.step_chat_text_size(command, window, cx),
+            SettingsAction::SidebarTextSize(command) => {
+                self.step_ui_text_size(crate::config::UiTextArea::Sidebar, command, window, cx)
+            }
+            SettingsAction::InterfaceTextSize(command) => {
+                self.step_ui_text_size(crate::config::UiTextArea::Interface, command, window, cx)
+            }
             SettingsAction::FileTextSize(command) => self.step_file_text_size(command, window, cx),
             SettingsAction::OpenConfiguration => {
                 self.execute(Command::OpenConfiguration, window, cx)
@@ -3946,9 +4034,9 @@ impl CompiApp {
         .into_any_element()
     }
 
-    /// One setting inside its card: title and description on the left, the control on
-    /// the right, every row's control ending on the card's one right edge; below them
-    /// when `compact` (a narrow pane, picture tiles).
+    /// One setting inside its card: name and description on the left, the control on
+    /// the right, every row's control ending on the card's one right edge; below them,
+    /// from the card's left edge, when `compact` (a narrow pane, picture tiles).
     pub(super) fn settings_row(
         &self,
         label: &'static str,
@@ -3969,33 +4057,28 @@ impl CompiApp {
         control: AnyElement,
         compact: bool,
     ) -> AnyElement {
-        let colors = *self.colors();
+        self.settings_row_of(self.settings_label(label, detail, tint), control, compact)
+    }
+
+    /// A settings row of its left side (`label`, see `settings_label`) and its control.
+    fn settings_row_of(&self, label: Div, control: AnyElement, compact: bool) -> AnyElement {
         div()
             .min_w_0()
-            .min_h(px(56.0))
-            .py(px(10.0))
+            .min_h(ui_rems(ROW_MIN_HEIGHT))
+            .py(ui_rems(10.0))
             .flex()
-            .when(compact, |row| row.flex_col().items_start().gap(px(10.0)))
+            .when(compact, |row| {
+                row.flex_col().items_start().gap(ui_rems(10.0))
+            })
             .when(!compact, |row| row.items_center().justify_between().gap_6())
             .child(
-                div()
-                    .min_w_0()
-                    // Basis auto, not `flex_1`'s zero basis: with a zero basis Taffy sizes
-                    // the row as if every character wrapped, which leaves blank scroll space
-                    // below rows nested deeper in a column (the shell prompt group).
-                    .when(!compact, |label| label.flex_auto().min_w(px(72.0)))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(label))
-                    .when(!detail.is_empty(), |label| {
-                        label.child(
-                            div()
-                                .text_size(px(UI_SMALL_TEXT_SIZE))
-                                .line_height(px(UI_SMALL_LINE_HEIGHT))
-                                .text_color(color(modal_text_color(tint, &colors)))
-                                .child(detail),
-                        )
+                // Basis auto, not `flex_1`'s zero basis: with a zero basis Taffy sizes the
+                // row as if every character wrapped, which leaves blank scroll space below
+                // rows nested deeper in a column (the shell prompt group).
+                label
+                    .when(compact, |label| label.w_full())
+                    .when(!compact, |label| {
+                        label.flex_auto().min_w(ui_rems(ROW_LABEL_MIN_WIDTH))
                     }),
             )
             .child(
@@ -4003,7 +4086,10 @@ impl CompiApp {
                     .min_w_0()
                     .when(compact, |control| control.w_full())
                     .when(!compact, |control| {
-                        control.flex_none().min_w(px(CONTROL_WIDTH)).justify_end()
+                        control
+                            .flex_none()
+                            .min_w(ui_rems(CONTROL_WIDTH))
+                            .justify_end()
                     })
                     .flex()
                     .items_center()
@@ -4012,21 +4098,68 @@ impl CompiApp {
             .into_any_element()
     }
 
+    /// The left of a setting's row: its name over a one-line description in `tint` (a
+    /// theme color, made legible), which wraps when the row is narrow.
+    pub(super) fn settings_label(
+        &self,
+        label: impl Into<SharedString>,
+        detail: impl Into<SharedString>,
+        tint: u32,
+    ) -> Div {
+        let colors = *self.colors();
+        let detail = detail.into();
+        div()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                div()
+                    .line_height(ui_rems(20.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(label.into()),
+            )
+            .when(!detail.is_empty(), |label| {
+                label.child(
+                    div()
+                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                        .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
+                        .text_color(color(modal_text_color(tint, &colors)))
+                        .child(detail),
+                )
+            })
+    }
+
     /// A setting's current value beside its control, muted: "237 px", "80%".
     pub(super) fn settings_value(&self, value: impl Into<SharedString>) -> Div {
         let colors = *self.colors();
         div()
             .flex_none()
-            .text_size(px(UI_SMALL_TEXT_SIZE))
-            .line_height(px(UI_SMALL_LINE_HEIGHT))
+            .whitespace_nowrap()
+            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+            .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
             .text_color(color(modal_text_color(colors.muted, &colors)))
+            .child(value.into())
+    }
+
+    /// What a setting is now, under its description where it may be long (a folder, a
+    /// theme's name): one line, cut to the row.
+    fn settings_current(&self, value: impl Into<SharedString>) -> Div {
+        let colors = *self.colors();
+        div()
+            .min_w_0()
+            .truncate()
+            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+            .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
+            .text_color(color(modal_text_color(colors.foreground, &colors)))
             .child(value.into())
     }
 
     /// The head of an item card (an agent, a project, Compi itself): its `mark` in a
     /// square, its `title` line (the name, then any chips), what it says of itself
-    /// (`details`) and its `action`, which goes under the text when `stacked`. Each
-    /// item is a card of its own, unlike the setting rows a group's card holds.
+    /// (`details`) and its `action` on the card's right edge, or under the head, from
+    /// the mark's left edge, when `stacked`. Each item is a card of its own, unlike the
+    /// setting rows a group's card holds.
     pub(super) fn item_card_head(
         &self,
         mark: impl IntoElement,
@@ -4038,7 +4171,7 @@ impl CompiApp {
         let colors = *self.colors();
         let mark = div()
             .flex_none()
-            .size(px(ITEM_MARK_TILE))
+            .size(ui_rems(ITEM_MARK_TILE))
             .flex()
             .items_center()
             .justify_center()
@@ -4052,7 +4185,7 @@ impl CompiApp {
             .flex_1()
             .flex()
             .flex_col()
-            .gap(px(2.0))
+            .gap_0p5()
             .child(
                 div()
                     .min_w_0()
@@ -4081,16 +4214,10 @@ impl CompiApp {
                 .flex()
                 .flex_col()
                 .child(head)
-                .child(
-                    div()
-                        .min_w_0()
-                        .pl(px(16.0 + ITEM_MARK_TILE + 12.0))
-                        .pr_4()
-                        .pb_3()
-                        .flex()
-                        .child(action),
-                ),
-            Some(action) => head.child(div().flex_none().flex().items_center().child(action)),
+                .child(div().min_w_0().px_4().pb_3().flex().child(action)),
+            Some(action) => {
+                head.child(div().flex_none().ml_3().flex().items_center().child(action))
+            }
             None => head,
         }
     }
@@ -4100,8 +4227,8 @@ impl CompiApp {
         let colors = *self.colors();
         div()
             .min_w_0()
-            .text_size(px(UI_SMALL_TEXT_SIZE))
-            .line_height(px(UI_SMALL_LINE_HEIGHT))
+            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+            .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
             .text_color(color(modal_text_color(tint, &colors)))
             .child(text.into())
             .into_any_element()
@@ -4226,12 +4353,12 @@ impl CompiApp {
         let change = div()
             .id((row.row, 1_usize))
             .flex_none()
-            .h(px(24.0))
+            .h(ui_rems(24.0))
             .px_1p5()
             .flex()
             .items_center()
             .gap_0p5()
-            .rounded(px(4.0))
+            .rounded(ui_rems(4.0))
             .cursor_pointer()
             .text_color(muted)
             .hover(move |style| style.text_color(foreground))
@@ -4240,11 +4367,11 @@ impl CompiApp {
             .child(controls::glyph(IconName::ChevronRight, muted));
         div()
             .min_w_0()
-            .h(px(38.0))
+            .h(ui_rems(38.0))
             .px_3()
             .flex()
             .items_center()
-            .gap(px(10.0))
+            .gap(ui_rems(10.0))
             .rounded_lg()
             .border_1()
             .border_color(color(own.border))
@@ -4325,8 +4452,8 @@ impl CompiApp {
             .id((row.row, 0_usize))
             .relative()
             .when(row.compact, |slider| slider.w_full())
-            .when(!row.compact, |slider| slider.w(px(180.0)))
-            .h(px(24.0))
+            .when(!row.compact, |slider| slider.w(ui_rems(180.0)))
+            .h(ui_rems(24.0))
             .when(enabled, |slider| {
                 slider.cursor(gpui::CursorStyle::ResizeLeftRight)
             })
@@ -4335,8 +4462,8 @@ impl CompiApp {
                     .absolute()
                     .left_0()
                     .right_0()
-                    .top(px(10.0))
-                    .h(px(4.0))
+                    .top(ui_rems(10.0))
+                    .h(ui_rems(4.0))
                     .rounded_full()
                     .bg(color(colors.border)),
             )
@@ -4344,9 +4471,9 @@ impl CompiApp {
                 div()
                     .absolute()
                     .left_0()
-                    .top(px(10.0))
+                    .top(ui_rems(10.0))
                     .w(gpui::relative(opacity_progress))
-                    .h(px(4.0))
+                    .h(ui_rems(4.0))
                     .rounded_full()
                     .bg(color(colors.accent)),
             )
@@ -4354,9 +4481,9 @@ impl CompiApp {
                 div()
                     .absolute()
                     .left(gpui::relative(opacity_progress))
-                    .top(px(5.0))
-                    .ml(px(-7.0))
-                    .size(px(14.0))
+                    .top(ui_rems(5.0))
+                    .ml(ui_rems(-7.0))
+                    .size(ui_rems(14.0))
                     .rounded_full()
                     .border_1()
                     .border_color(color(colors.foreground))
@@ -4376,7 +4503,7 @@ impl CompiApp {
             )
             .child(
                 self.settings_value(format!("{:.0}%", appearance.terminal_opacity * 100.0))
-                    .w(px(40.0))
+                    .w(ui_rems(40.0))
                     .text_right(),
             )
             .into_any_element();
@@ -4477,7 +4604,9 @@ impl CompiApp {
         div()
             .relative()
             .when(row.compact, |slot| slot.w_full())
-            .when(!row.compact, |slot| slot.flex_none().w(px(CONTROL_WIDTH)))
+            .when(!row.compact, |slot| {
+                slot.flex_none().w(ui_rems(CONTROL_WIDTH))
+            })
             .child(select)
             .child(self.settings_focus_anchor(focused, cx))
             .into_any_element()
@@ -4654,7 +4783,7 @@ impl CompiApp {
             |agent| {
                 let option = controls::select_option(agent.name()).preview(move |_, _| {
                     gpui::img(super::chat::harness_mark(agent))
-                        .size(px(14.0))
+                        .size(ui_rems(14.0))
                         .into_any_element()
                 });
                 if self.chat_agent_installed(agent) {
@@ -4880,7 +5009,7 @@ impl CompiApp {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .children(
                 ChatHarness::ALL
                     .into_iter()
@@ -5034,7 +5163,7 @@ impl CompiApp {
             .child(
                 self.item_card_head(
                     gpui::img(super::chat::harness_mark(agent))
-                        .size(px(AGENT_MARK_SIZE))
+                        .size(ui_rems(AGENT_MARK_SIZE))
                         .when(missing, |mark| mark.opacity(0.5)),
                     std::iter::once(div().child(agent.name()).into_any_element()).chain(default),
                     std::iter::once(self.item_detail(status, colors.muted))
@@ -5080,7 +5209,7 @@ impl CompiApp {
                 let tint = color(self.colors().foreground);
                 let option =
                     controls::select_option(name.to_owned()).preview(move |_, _| match mark {
-                        Some(path) => gpui::img(path).size(px(14.0)).into_any_element(),
+                        Some(path) => gpui::img(path).size(ui_rems(14.0)).into_any_element(),
                         None => controls::glyph(IconName::Terminal, tint).into_any_element(),
                     });
                 if let Some(version) = program.as_ref().and_then(|program| program.version.clone())
@@ -5260,7 +5389,8 @@ impl CompiApp {
             .as_deref()
     }
 
-    /// Starting folder: the folder, muted, with Choose… and, once one is set, Home.
+    /// Starting folder: the folder under the description, with Choose… and, once one is
+    /// set, Home.
     fn render_starting_folder_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
         let folder = self.starting_folder();
         let value = match folder {
@@ -5268,21 +5398,13 @@ impl CompiApp {
             None if self.config.launch.is_err() => "Fix the configuration file",
             None => "Home folder",
         };
+        let label = self
+            .settings_label(row.title, row_description(row.row), self.colors().muted)
+            .child(self.settings_current(value.to_owned()));
         let control = div()
-            .min_w_0()
             .flex()
             .items_center()
-            .gap_1()
-            .child(
-                self.settings_value(value.to_owned())
-                    .flex_initial()
-                    .min_w_0()
-                    .max_w(px(240.0))
-                    .mr_2()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis(),
-            )
+            .gap_2()
             .child(self.settings_button(
                 row,
                 0,
@@ -5294,12 +5416,7 @@ impl CompiApp {
                 buttons.child(self.settings_button(row, 1, "Home", SettingsAction::StartAtHome, cx))
             })
             .into_any_element();
-        self.settings_row(
-            row.title,
-            row_description(row.row).into(),
-            control,
-            row.compact,
-        )
+        self.settings_row_of(label, control, row.compact)
     }
 
     /// Asks for a folder on this computer. A WSL shell starts in a Windows folder's WSL path.
@@ -5460,7 +5577,7 @@ impl CompiApp {
                 controls::icon_button((row.row, 0_usize), IconName::Minus, "Smaller").header(),
                 cx,
             ))
-            .child(div().min_w(px(32.0)).text_center().child(shown))
+            .child(div().min_w(ui_rems(32.0)).text_center().child(shown))
             .child(self.settings_control(
                 row,
                 action(Command::ZoomIn),
@@ -5493,7 +5610,6 @@ impl CompiApp {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(self.settings_value(current).mr_1())
             .when(appearance.terminal_theme_override, |buttons| {
                 buttons.child(self.settings_button(
                     row,
@@ -5511,16 +5627,15 @@ impl CompiApp {
                 cx,
             ))
             .into_any_element();
-        self.settings_row(
-            row.title,
-            if theme_locked {
-                "Colors are fixed by --theme.".into()
-            } else {
-                row_description(row.row).into()
-            },
-            buttons,
-            row.compact,
-        )
+        let detail = if theme_locked {
+            "Colors are fixed by --theme."
+        } else {
+            row_description(row.row)
+        };
+        let label = self
+            .settings_label(row.title, detail, self.colors().muted)
+            .child(self.settings_current(current));
+        self.settings_row_of(label, buttons, row.compact)
     }
 
     fn render_restart_daemon_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
@@ -5791,7 +5906,7 @@ impl CompiApp {
             |_, _, _| (),
             move |bounds, _, window, _| brand::paint(bounds, accent, window),
         )
-        .size(px(AGENT_MARK_SIZE));
+        .size(ui_rems(AGENT_MARK_SIZE));
         let status_tint = if view.failed {
             colors.error
         } else {
@@ -5819,12 +5934,12 @@ impl CompiApp {
                 card.child(
                     div().px_4().pb_3().child(
                         div()
-                            .h(px(4.0))
+                            .h(ui_rems(4.0))
                             .rounded_full()
                             .bg(color(colors.border))
                             .child(
                                 div()
-                                    .h(px(4.0))
+                                    .h(ui_rems(4.0))
                                     .rounded_full()
                                     .bg(accent)
                                     .w(gpui::relative(fraction)),
@@ -6255,7 +6370,7 @@ impl CompiApp {
         let colors = *self.colors();
         let mark = div()
             .flex_none()
-            .size(px(36.0))
+            .size(ui_rems(36.0))
             .flex()
             .items_center()
             .justify_center()
@@ -6289,18 +6404,18 @@ impl CompiApp {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(ui_rems(2.0))
                             .child(
                                 div()
-                                    .text_size(px(20.0))
-                                    .line_height(px(24.0))
+                                    .text_size(ui_rems(20.0))
+                                    .line_height(ui_rems(24.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(section.label()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(UI_SMALL_TEXT_SIZE))
-                                    .line_height(px(UI_SMALL_LINE_HEIGHT))
+                                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                                    .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
                                     .text_color(color(modal_text_color(colors.muted, &colors)))
                                     .child(section_summary(section)),
                             ),
@@ -6393,9 +6508,13 @@ impl CompiApp {
         };
         let colors = *self.colors();
         let host = SettingsHost::Pane(pane_id.clone());
-        let stacked = width < STACKED_PANE_WIDTH;
+        // The breakpoints and widths are the default size's: the pane's width is compared
+        // as it would be at that size.
+        let scale = self.ui_scale(crate::config::UiTextArea::Interface);
+        let logical_width = width / scale;
+        let stacked = logical_width < STACKED_PANE_WIDTH;
         let margin = if stacked { 16.0 } else { 24.0 };
-        let page_width = (width - 2.0 * margin).clamp(1.0, PAGE_MAX_WIDTH);
+        let page_width = (logical_width - 2.0 * margin).clamp(1.0, PAGE_MAX_WIDTH) * scale;
         let searching = !pane.query.trim().is_empty();
         let rows = self.pane_rows(pane);
         let terminal_page = self.theme_list_shown(pane_id);
@@ -6468,9 +6587,14 @@ impl CompiApp {
                         .when(!terminal_page, |scroll| {
                             scroll.track_scroll(&pane.scroll.handle)
                         })
-                        .px(px(margin))
-                        .py_5()
-                        .child(page.w_full().max_w(px(page_width)).mx_auto()),
+                        .px(ui_rems(margin))
+                        .py_6()
+                        .child(
+                            page.w_full()
+                                .max_w(px(page_width))
+                                .mx_auto()
+                                .text_size(ui_rems(UI_BODY_TEXT_SIZE)),
+                        ),
                 )
                 .when(!terminal_page, |page| {
                     page.child(self.settings_scroll_viewport(host.clone(), false, cx))
@@ -6518,8 +6642,8 @@ impl CompiApp {
                         .min_h_0()
                         .overflow_y_scroll()
                         .track_scroll(&pane.scroll.handle)
-                        .px(px(margin))
-                        .py_5()
+                        .px(ui_rems(margin))
+                        .py_6()
                         .child(
                             div()
                                 .w_full()
@@ -6529,6 +6653,7 @@ impl CompiApp {
                                 .flex()
                                 .flex_col()
                                 .gap_8()
+                                .text_size(ui_rems(UI_BODY_TEXT_SIZE))
                                 .children(body),
                         ),
                 )
@@ -6545,6 +6670,7 @@ impl CompiApp {
             .flex()
             .flex_col()
             .track_focus(&pane.focus)
+            .text_size(ui_rems(UI_BODY_TEXT_SIZE))
             .text_color(color(modal_text_color(colors.foreground, &colors)))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 this.settings_pane_key_down(&key_pane, event, window, cx);
@@ -6616,7 +6742,12 @@ impl CompiApp {
         if !open {
             return popover.into_any_element();
         }
-        let (_, viewport_height) = overlay_viewport_size(window);
+        let interface = crate::config::UiTextArea::Interface;
+        let (viewport_width, viewport_height) = overlay_viewport_size(window);
+        // It follows the interface's size wherever its button is, and stacks its rows
+        // when the window is too narrow for it.
+        let room = (viewport_width - 32.0).max(1.0);
+        let compact = room < QUICK_APPEARANCE_WIDTH * self.ui_scale(interface);
         let host = SettingsHost::Quick;
         let all = RowCx {
             host: host.clone(),
@@ -6635,7 +6766,7 @@ impl CompiApp {
                 host: host.clone(),
                 row: row.id,
                 title: row.title,
-                compact: false,
+                compact,
                 header: false,
             };
             div()
@@ -6661,86 +6792,89 @@ impl CompiApp {
         let flip = self
             .configured_shortcut(Command::ToggleThemeAppearance)
             .map(|key| format!("{} flips light and dark", controls::key_label(key)));
-        popover
-            .content(
+        let content = div()
+            .w(ui_rems(QUICK_APPEARANCE_WIDTH))
+            .max_w(px(room))
+            .text_size(ui_rems(UI_BODY_TEXT_SIZE))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
                 div()
-                    .w(px(QUICK_APPEARANCE_WIDTH))
+                    .min_w_0()
                     .flex()
-                    .flex_col()
-                    .gap_3()
+                    .items_center()
+                    .gap_2()
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Quick Appearance"),
-                            )
-                            .children(header.iter().map(|row| {
-                                self.draw_settings_row(&host, row, true, false, 0.0, cx)
-                            })),
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Quick Appearance"),
                     )
-                    .child(
-                        div()
-                            .relative()
-                            .min_h_0()
-                            .child(
-                                div()
-                                    .id("quick-appearance-scroll")
-                                    .max_h(px((viewport_height - 160.0).max(160.0)))
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.settings.quick.handle)
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_3()
-                                            .children(theme)
-                                            .children(self.render_settings_cards(
-                                                &host,
-                                                &rows,
-                                                false,
-                                                false,
-                                                QUICK_APPEARANCE_WIDTH,
-                                                cx,
-                                            )),
-                                    ),
-                            )
-                            .child(self.settings_scroll_viewport(host, false, cx)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(UI_SMALL_TEXT_SIZE))
-                                    .text_color(muted)
-                                    .children(flip),
-                            )
-                            .child(
-                                self.settings_control(
-                                    &all,
-                                    SettingsAction::OpenSettings,
-                                    controls::text_button("open-full-settings", all.title)
-                                        .header()
-                                        .primary(),
-                                    cx,
-                                ),
-                            ),
+                    .children(
+                        header
+                            .iter()
+                            .map(|row| self.draw_settings_row(&host, row, true, false, 0.0, cx)),
                     ),
             )
+            .child(
+                div()
+                    .relative()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("quick-appearance-scroll")
+                            .max_h(px((viewport_height - 160.0).max(160.0)))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.settings.quick.handle)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    .children(theme)
+                                    .children(self.render_settings_cards(
+                                        &host,
+                                        &rows,
+                                        false,
+                                        compact,
+                                        QUICK_APPEARANCE_WIDTH,
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    .child(self.settings_scroll_viewport(host, false, cx)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                            .text_color(muted)
+                            .children(flip),
+                    )
+                    .child(
+                        self.settings_control(
+                            &all,
+                            SettingsAction::OpenSettings,
+                            controls::text_button("open-full-settings", all.title)
+                                .header()
+                                .primary(),
+                            cx,
+                        ),
+                    ),
+            );
+        popover
+            .content(self.scaled(interface, content))
             .into_any_element()
     }
 }
@@ -6813,9 +6947,9 @@ pub(super) fn settings_group_label(label: impl Into<SharedString>, colors: &Them
     let label: SharedString = label.into();
     div()
         .min_w_0()
-        .px(px(2.0))
-        .text_size(px(11.0))
-        .line_height(px(14.0))
+        .px(ui_rems(2.0))
+        .text_size(ui_rems(11.0))
+        .line_height(ui_rems(14.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(color(modal_text_color(colors.muted, colors)))
         .child(SharedString::from(label.to_uppercase()))
@@ -7020,6 +7154,8 @@ mod tests {
                 "blur",
                 "window-overrides",
                 "ui-font",
+                "interface-text-size",
+                "sidebar-text-size",
                 "terminal-font",
                 "font-size",
                 "file-text-size",
@@ -7084,6 +7220,8 @@ mod tests {
             ids("font"),
             [
                 "ui-font",
+                "interface-text-size",
+                "sidebar-text-size",
                 "terminal-font",
                 "font-size",
                 "file-text-size",

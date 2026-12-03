@@ -225,6 +225,7 @@ registry! {
     FindProjectFile, "find_project_file", "Find file in project", Some("cmd-p"), Some("ctrl-p");
     NewEditor, "new_editor", "New editor", None, None;
     ShowChanges, "show_changes", "Changes", None, None;
+    OpenReview, "open_review", "Review", Some("cmd-alt-r"), Some("ctrl-shift-alt-r");
     DiffThisFile, "diff_this_file", "Diff this file", Some("ctrl-shift-d"), Some("ctrl-shift-d");
     ToggleMarkdownRead, "toggle_markdown_read", "Read Markdown", Some("cmd-e"), Some("ctrl-e");
     NextChange, "next_change", "Next change", Some("alt-f5"), Some("alt-f5");
@@ -446,9 +447,9 @@ impl Command {
             | BrowserBack | BrowserForward | BrowserReload | FocusAddressBar => {
                 CommandCategory::Panes
             }
-            ShowFiles | ShowChanges | DiffThisFile | ToggleMarkdownRead | NextChange
-            | PreviousChange | GitFetch | GitPull | GitPush | SwitchBranch | CreateBranch
-            | OpenFile | FindProjectFile | NewEditor | RecoverUnsavedEdits => {
+            ShowFiles | ShowChanges | OpenReview | DiffThisFile | ToggleMarkdownRead
+            | NextChange | PreviousChange | GitFetch | GitPull | GitPush | SwitchBranch
+            | CreateBranch | OpenFile | FindProjectFile | NewEditor | RecoverUnsavedEdits => {
                 CommandCategory::Files
             }
             CreateWorkspace | SwitchWorkspace | RenameWorkspace | RemoveWorkspace
@@ -572,6 +573,7 @@ impl Command {
             ShowChanges => Some(
                 "Shows this repository's uncommitted Git changes beside the folder; nothing is staged or changed.",
             ),
+            OpenReview => Some("Commits since you last reviewed, and the agent that made each."),
             DiffThisFile => Some(
                 "Switches the open file's tab between Edit and Diff (its uncommitted changes) at the same line; nothing is staged or changed.",
             ),
@@ -683,7 +685,8 @@ impl Command {
             FindProjectFile => "quick open find search fuzzy goto project repository files recent",
             JumpProject => "recent folders directories cd z new tab",
             NewEditor => "file folder pane content split",
-            ShowChanges => "git diff review status staged unstaged uncommitted",
+            ShowChanges => "git diff status staged unstaged uncommitted",
+            OpenReview => "review commits agents history log since",
             DiffThisFile => "git diff compare changes review index head",
             ToggleMarkdownRead => "markdown notes render preview formatted view edit source",
             NextChange | PreviousChange => "git diff hunk gutter jump navigate",
@@ -753,6 +756,7 @@ impl Command {
                 | Reconnect
                 | OpenDiagnostics
                 | OpenMonitor
+                | OpenReview
                 | OpenBrowser
                 | RestartCompi
                 | Quit

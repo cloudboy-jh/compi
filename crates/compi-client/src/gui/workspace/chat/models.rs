@@ -16,12 +16,13 @@ use crate::config::ChatModels;
 use crate::gui::model_icons;
 use crate::listed_models::AgentModels;
 use compi_protocol::Project;
-use compi_protocol::chat::{ChatChoice, ChatOption, ChatPlan};
+use compi_protocol::chat::{ChatChoice, ChatOption, ChatPlan, ChatProvider};
 use gpui::{Div, Hsla, linear_color_stop, linear_gradient, svg};
 use gpui_component::{ActiveTheme as _, Icon};
 use std::cell::Cell;
 
 const STRIP_WIDTH: f32 = 44.0;
+const NAMED_STRIP_WIDTH: f32 = 148.0;
 const LIST_WIDTH: f32 = 340.0;
 const THINKING_WIDTH: f32 = 176.0;
 /// The strip, list and thinking levels keep this height, so switching tabs or models
@@ -254,10 +255,8 @@ fn choice_id(choice: &ChatChoice) -> &str {
         .map_or(choice.value.as_str(), |(_, id)| id)
 }
 
-/// What the model button calls the current model: its name, with its provider when
-/// another provider lists a model of that name (Claude Opus 5 from Anthropic and from
-/// OpenRouter).
-fn current_model_label(option: &ChatOption) -> String {
+/// OMP selects a provider as well as a model; keep both visible after the picker closes.
+fn current_model_label(option: &ChatOption, harness: ChatHarness) -> String {
     let name = option.current_name();
     let Some(current) = option
         .choices
@@ -267,6 +266,12 @@ fn current_model_label(option: &ChatOption) -> String {
         return name.to_owned();
     };
     let provider = choice_provider(current);
+    if harness == ChatHarness::Omp {
+        return match provider {
+            Some(provider) => format!("{} · {name}", provider_name(provider)),
+            None => name.to_owned(),
+        };
+    }
     let shared = option
         .choices
         .iter()
@@ -321,7 +326,11 @@ fn provider_title(provider: Option<&str>, harness: ChatHarness) -> String {
 
 /// The providers in the strip's order: those with a subscription plan first, then
 /// those paid per use; in each, the current model's provider first, then by name.
-fn providers<'a>(option: &'a ChatOption, plans: &[ChatPlan]) -> Vec<Option<&'a str>> {
+fn providers<'a>(
+    option: &'a ChatOption,
+    plans: &[ChatPlan],
+    known: &'a [ChatProvider],
+) -> Vec<Option<&'a str>> {
     let current = option
         .choices
         .iter()
@@ -341,6 +350,14 @@ fn providers<'a>(option: &'a ChatOption, plans: &[ChatPlan]) -> Vec<Option<&'a s
             provider.map(provider_name).unwrap_or_default(),
         )
     });
+    // Keep providers with models first. OMP also reports providers you can connect
+    // before any of their models are available.
+    for entry in known {
+        let provider = Some(entry.id.as_str());
+        if !providers.contains(&provider) {
+            providers.push(provider);
+        }
+    }
     providers
 }
 
@@ -350,20 +367,17 @@ fn plan<'a>(plans: &'a [ChatPlan], provider: Option<&str>) -> Option<&'a ChatPla
         .find(|plan| Some(plan.provider.as_str()) == provider)
 }
 
-/// How a provider is paid: its plan and what is left of its tightest limit, or per use.
+/// The plan the agent reports and what is left of its tightest limit.
 fn plan_detail(plans: &[ChatPlan], provider: Option<&str>) -> Option<String> {
-    match plan(plans, provider) {
-        Some(plan) => Some(
-            match plan.limits.iter().min_by_key(|limit| limit.left_percent) {
-                Some(limit) => format!(
-                    "Subscription · {}: {}% left",
-                    limit.label, limit.left_percent
-                ),
-                None => "Subscription".to_owned(),
-            },
-        ),
-        None => provider.map(|_| "Pay per use".to_owned()),
-    }
+    plan(plans, provider).map(|plan| {
+        match plan.limits.iter().min_by_key(|limit| limit.left_percent) {
+            Some(limit) => format!(
+                "Subscription · {}: {}% left",
+                limit.label, limit.left_percent
+            ),
+            None => "Subscription".to_owned(),
+        }
+    })
 }
 
 /// The models matching `query`, as indices into `option.choices`: every word of it in
@@ -425,7 +439,7 @@ fn picker_layout(
     let mut layout = PickerLayout::default();
     if !query.trim().is_empty() {
         let matches = matching_models(option, query);
-        for provider in providers(option, plans) {
+        for provider in providers(option, plans, &[]) {
             let models: Vec<usize> = matches
                 .iter()
                 .copied()
@@ -478,10 +492,10 @@ fn opening_tab(option: &ChatOption, remembered: &ChatModels) -> PickerTab {
 }
 
 /// The strip's tabs, in order.
-fn strip_tabs(option: &ChatOption, plans: &[ChatPlan]) -> Vec<PickerTab> {
+fn strip_tabs(option: &ChatOption, plans: &[ChatPlan], known: &[ChatProvider]) -> Vec<PickerTab> {
     std::iter::once(PickerTab::Saved)
         .chain(
-            providers(option, plans)
+            providers(option, plans, known)
                 .into_iter()
                 .map(|provider| PickerTab::Provider(provider.map(str::to_owned))),
         )
@@ -651,7 +665,11 @@ impl CompiApp {
 
     /// Changes what Compi remembers of `harness`'s models, and what its new sessions
     /// start on.
-    fn remember_models(&mut self, harness: ChatHarness, change: impl FnOnce(&mut ChatModels)) {
+    pub(super) fn remember_models(
+        &mut self,
+        harness: ChatHarness,
+        change: impl FnOnce(&mut ChatModels),
+    ) {
         let mut models = self.remembered_models(harness);
         change(&mut models);
         if let Err(error) = self.config.save_chat_models(harness, models) {
@@ -696,6 +714,19 @@ impl CompiApp {
         }
     }
 
+    fn picker_providers(&self, owner: &PickerOwner) -> &[ChatProvider] {
+        let PickerOwner::Chat(chat) = owner else {
+            return &[];
+        };
+        self.chat
+            .chats
+            .get(chat)
+            .and_then(|model| model.state.as_ref())
+            .filter(|state| state.harness == ChatHarness::Omp)
+            .and_then(|state| state.providers.as_deref())
+            .unwrap_or_default()
+    }
+
     /// The settings `owner`'s picker shows: model, thinking level and mode; a project's
     /// has only the model.
     fn owner_options(&self, owner: &PickerOwner) -> [Option<&ChatOption>; 3] {
@@ -734,7 +765,7 @@ impl CompiApp {
         }
         let open = model.menu == Some(ChatMenu::Models);
         let label = match (models, thinking) {
-            (Some(models), _) => current_model_label(models),
+            (Some(models), _) => current_model_label(models, chat.harness),
             (None, Some(thinking)) => thinking.current_name().to_owned(),
             (None, None) => String::new(),
         };
@@ -875,6 +906,7 @@ impl CompiApp {
         Some(
             text_button("chat-approval", label)
                 .ghost()
+                .shrink()
                 .icon(icon)
                 .tooltip("Permissions for this chat")
                 .detail(format!(
@@ -1115,7 +1147,7 @@ impl CompiApp {
         let searching = !picker.search.read(cx).value().trim().is_empty();
         let tabs = self
             .owner_models(owner)
-            .map(|(_, option, plans)| strip_tabs(option, plans))
+            .map(|(_, option, plans)| strip_tabs(option, plans, self.picker_providers(owner)))
             .unwrap_or_default();
         // A chat's permissions, when its agent can ask before it runs tools.
         let approvals = match owner {
@@ -1290,6 +1322,10 @@ impl CompiApp {
             return;
         };
         let harness = model.harness();
+        if harness == ChatHarness::Omp && model.requests > 0 {
+            model.error = Some("Wait for the last chat request before choosing a model.".into());
+            return;
+        }
         let thinking = model.picker_options()[1].map(|option| current_index(Some(option)));
         match (model.picker.as_mut(), thinking) {
             (Some(picker), Some(thinking)) => {
@@ -1298,8 +1334,10 @@ impl CompiApp {
             }
             _ => model.menu = None,
         }
-        self.send_chat_option(chat, option, value.clone(), window, cx);
-        self.remember_models(harness, |models| models.picked_model(&value));
+        if harness != ChatHarness::Omp {
+            self.remember_models(harness, |models| models.picked_model(&value));
+        }
+        self.send_chat_option(chat, option, value, window, cx);
     }
 
     /// New threads in the picker's project start on `model` (`None`: its agent's own),
@@ -1470,6 +1508,9 @@ impl CompiApp {
             div()
                 .flex_none()
                 .w(ui_rems(THINKING_WIDTH))
+                .when(chat.harness == ChatHarness::Omp, |col| {
+                    col.max_w(gpui::relative(0.26))
+                })
                 .flex()
                 .flex_col()
                 .border_l_1()
@@ -1511,7 +1552,7 @@ impl CompiApp {
                         .pb_1p5()
                         .flex()
                         .flex_col()
-                        .gap(px(ROW_PITCH - ROW_HEIGHT))
+                        .gap(ui_rems(ROW_PITCH - ROW_HEIGHT))
                         .children(rows),
                 )
         });
@@ -1567,7 +1608,7 @@ impl CompiApp {
                     div()
                         .flex()
                         .rounded_lg()
-                        .p(px(2.0))
+                        .p(ui_rems(2.0))
                         .bg(shade)
                         .children(segments),
                 )
@@ -1702,7 +1743,7 @@ impl CompiApp {
                 div()
                     .flex()
                     .rounded_lg()
-                    .p(px(2.0))
+                    .p(ui_rems(2.0))
                     .bg(shade)
                     .when(refusal.is_some(), |group| group.opacity(0.55))
                     .children(segments),
@@ -1728,10 +1769,12 @@ impl CompiApp {
         let muted = color(modal_text_color(colors.muted, &colors));
         let query = picker.search.read(cx).value();
         let layout = picker_layout(option, &query, plans, remembered, &picker.tab, harness);
-        let empty = if query.trim().is_empty() {
-            empty
-        } else {
+        let empty = if !query.trim().is_empty() {
             "No models match"
+        } else if matches!(picker.tab, PickerTab::Provider(_)) && harness == ChatHarness::Omp {
+            "OMP lists no models for this provider."
+        } else {
+            empty
         };
         div()
             .flex_1()
@@ -1755,7 +1798,9 @@ impl CompiApp {
             .child(self.render_model_list(
                 owner, harness, option, layout, picker, remembered, empty, cx,
             ))
-            .children(self.render_picker_sign_in(owner, harness, picker, cx))
+            .when(query.trim().is_empty(), |column| {
+                column.children(self.render_picker_sign_in(owner, harness, picker, cx))
+            })
             .into_any_element()
     }
 
@@ -1779,12 +1824,12 @@ impl CompiApp {
         let state = self.chat.chats.get(chat)?.state.as_ref()?;
         let colors = *self.colors();
         let muted = modal_text_color(colors.muted, &colors);
-        let accounts = state
+        let known = state
             .providers
-            .iter()
-            .flatten()
-            .find(|known| known.id == *provider)
-            .map(|known| known.accounts.as_slice())
+            .as_deref()
+            .and_then(|entries| entries.iter().find(|known| known.id == *provider));
+        let accounts = known
+            .map(|entry| entry.accounts.as_slice())
             .unwrap_or_default();
         let working = accounts.iter().find(|account| account.expired.is_none());
         let expired = accounts.iter().find_map(|account| account.expired.as_ref());
@@ -1809,6 +1854,21 @@ impl CompiApp {
                 format!("Sign-in expired: {reason}"),
                 colors.error,
                 Some("Sign in again"),
+            ),
+            (None, None) if harness == ChatHarness::Omp && known.is_none() => (
+                if state.providers.is_some() {
+                    "Configure this provider in OMP"
+                } else {
+                    "Checking OMP sign-in…"
+                }
+                .to_owned(),
+                muted,
+                None,
+            ),
+            (None, None) if harness == ChatHarness::Omp => (
+                "No account reported by OMP".to_owned(),
+                muted,
+                Some("Sign in"),
             ),
             (None, None) => (
                 "Sign in with a subscription, or use an API key".to_owned(),
@@ -1872,6 +1932,15 @@ impl CompiApp {
         let accent = color(colors.accent);
         let lit = cx.theme().muted;
         let keyboard = picker.column == PickerColumn::Strip;
+        let named = harness == ChatHarness::Omp && matches!(owner, PickerOwner::Chat(_));
+        let caption = |text: &'static str| {
+            div()
+                .px_2()
+                .pt_1()
+                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                .text_color(muted)
+                .child(text)
+        };
         let tab = |index: usize,
                    tab: PickerTab,
                    icon: AnyElement,
@@ -1883,10 +1952,12 @@ impl CompiApp {
                 .id(("chat-model-tab", index))
                 .relative()
                 .w_full()
+                .flex_none()
                 .h(ui_rems(STRIP_WIDTH - 8.0))
                 .flex()
                 .items_center()
                 .justify_center()
+                .when(named, |button| button.justify_start().gap_2().px_2())
                 .rounded_md()
                 .cursor_pointer()
                 .text_color(if selected { foreground } else { muted })
@@ -1896,7 +1967,10 @@ impl CompiApp {
                     button.border_1().border_color(accent)
                 })
                 .child(icon)
-                .when(selected, |button| {
+                .when(named, |button| {
+                    button.child(div().min_w_0().truncate().child(name.clone()))
+                })
+                .when(selected && !named, |button| {
                     button.child(
                         div()
                             .absolute()
@@ -1948,14 +2022,19 @@ impl CompiApp {
                         div()
                             .id(("chat-agent-tab", index))
                             .w_full()
+                            .flex_none()
                             .h(ui_rems(STRIP_WIDTH - 8.0))
                             .flex()
                             .items_center()
                             .justify_center()
                             .rounded_md()
                             .cursor_pointer()
-                            .gap(px(2.0))
+                            .gap(ui_rems(2.0))
+                            .when(named, |button| button.justify_start().gap_2().px_2())
                             .child(img(harness_mark(agent)).flex_none().size(ui_rems(18.0)))
+                            .when(named, |button| {
+                                button.child(div().min_w_0().truncate().child(agent.name()))
+                            })
                             .when(current && others, |button| {
                                 button.child(controls::glyph(
                                     if picker.agents_open {
@@ -2001,32 +2080,36 @@ impl CompiApp {
             None => Vec::new(),
         };
         let own_models = harness.entry().own_models;
-        let providers =
-            providers(option, plans)
-                .into_iter()
-                .enumerate()
-                .map(|(index, provider)| {
-                    let name = provider_title(provider, harness);
-                    let icon = if provider.is_none() && own_models {
-                        img(harness_mark(harness))
-                            .flex_none()
-                            .size(ui_rems(18.0))
-                            .into_any_element()
-                    } else {
-                        provider_icon(provider, &name, &colors)
-                    };
-                    tab(
-                        index + 1,
-                        PickerTab::Provider(provider.map(str::to_owned)),
-                        icon,
-                        name,
-                        plan_detail(plans, provider),
-                    )
-                });
+        let providers = providers(option, plans, self.picker_providers(owner))
+            .into_iter()
+            .enumerate()
+            .map(|(index, provider)| {
+                let name = provider_title(provider, harness);
+                let icon = if provider.is_none() && own_models {
+                    img(harness_mark(harness))
+                        .flex_none()
+                        .size(ui_rems(18.0))
+                        .into_any_element()
+                } else {
+                    provider_icon(provider, &name, &colors)
+                };
+                tab(
+                    index + 1,
+                    PickerTab::Provider(provider.map(str::to_owned)),
+                    icon,
+                    name,
+                    plan_detail(plans, provider),
+                )
+            });
         div()
             .id("chat-model-strip")
             .flex_none()
-            .w(ui_rems(STRIP_WIDTH))
+            .w(ui_rems(if named {
+                NAMED_STRIP_WIDTH
+            } else {
+                STRIP_WIDTH
+            }))
+            .when(named, |strip| strip.max_w(gpui::relative(0.33)))
             .h_full()
             .overflow_y_scroll()
             .bg(cx.theme().muted.opacity(0.3))
@@ -2036,6 +2119,18 @@ impl CompiApp {
             .flex()
             .flex_col()
             .gap_1()
+            .when(named, |strip| strip.child(caption("Agent")))
+            .when(named && agents.is_empty(), |strip| {
+                strip.child(
+                    div()
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(img(harness_mark(harness)).size(ui_rems(18.0)))
+                        .child(harness.name()),
+                )
+            })
             .when(!agents.is_empty(), |strip| {
                 strip
                     .children(agents)
@@ -2043,6 +2138,7 @@ impl CompiApp {
             })
             .child(saved)
             .child(div().mx_1().border_b_1().border_color(color(colors.border)))
+            .when(named, |strip| strip.child(caption("Providers")))
             .children(providers)
             .into_any_element()
     }
@@ -2208,7 +2304,7 @@ impl CompiApp {
                         };
                         div()
                             .h(ui_rems(ROW_PITCH))
-                            .pb(px(ROW_PITCH - ROW_HEIGHT))
+                            .pb(ui_rems(ROW_PITCH - ROW_HEIGHT))
                             .child(body)
                             .into_any_element()
                     })
@@ -2674,9 +2770,49 @@ mod tests {
     }
 
     #[test]
+    fn an_omp_provider_can_be_connected_before_it_lists_models() {
+        let known = |id: &str| ChatProvider {
+            id: id.into(),
+            name: None,
+            accounts: Vec::new(),
+            methods: Vec::new(),
+            adds_accounts: false,
+            sign_out: false,
+        };
+        let mut models = option();
+        let registry = [known("openrouter"), known("my-gateway")];
+        let tabs = strip_tabs(&models, &[], &registry);
+        let gateway = PickerTab::Provider(Some("my-gateway".into()));
+        assert_eq!(tabs.last(), Some(&gateway));
+        assert_eq!(
+            tabs.iter()
+                .filter(|tab| **tab == PickerTab::Provider(Some("openrouter".into())))
+                .count(),
+            1
+        );
+        models.choices.push(choice("my-gateway/google/gemini"));
+        let layout = picker_layout(
+            &models,
+            "",
+            &[],
+            &ChatModels::default(),
+            &gateway,
+            ChatHarness::Omp,
+        );
+        let first = layout.choice(0).unwrap();
+        assert_eq!(models.choices[first].value, "my-gateway/google/gemini");
+        assert_eq!(layout.choice(1), None);
+        models.current = models.choices[first].value.clone();
+        assert_eq!(
+            current_model_label(&models, ChatHarness::Omp),
+            "My Gateway · gemini"
+        );
+    }
+
+    #[test]
     fn the_strip_lists_subscriptions_first_then_the_current_provider_then_by_name() {
         let option = option();
-        let tabs = strip_tabs(&option, &plans());
+        let tabs = strip_tabs(&option, &plans(), &[]);
         let names: Vec<String> = tabs
             .iter()
             .map(|tab| match tab {
@@ -2791,7 +2927,7 @@ mod tests {
         assert_eq!(
             shown(&option, &layout),
             [
-                "# Anthropic (Pay per use)",
+                "# Anthropic ()",
                 "anthropic/opus [id]",
                 "anthropic/sonnet",
                 "anthropic/opus-20250929 [id]",
@@ -2822,18 +2958,30 @@ mod tests {
         assert_eq!(
             shown(&option, &layout),
             [
-                "# OpenRouter (Pay per use)",
+                "# OpenRouter ()",
                 "openrouter/glm",
                 "openrouter/anthropic/opus [id]",
                 "openrouter/~anthropic/opus [id]",
             ]
         );
-        // The button names the provider when Anthropic lists a model of the same name.
-        assert_eq!(current_model_label(&option), "glm");
+        assert_eq!(
+            current_model_label(&option, ChatHarness::Omp),
+            "OpenRouter · glm"
+        );
         option.current = "openrouter/anthropic/opus".into();
-        assert_eq!(current_model_label(&option), "opus · OpenRouter");
+        assert_eq!(
+            current_model_label(&option, ChatHarness::Omp),
+            "OpenRouter · opus"
+        );
+        assert_eq!(
+            current_model_label(&option, ChatHarness::OpenCode),
+            "opus · OpenRouter"
+        );
         option.current = "anthropic/sonnet".into();
-        assert_eq!(current_model_label(&option), "sonnet");
+        assert_eq!(
+            current_model_label(&option, ChatHarness::Omp),
+            "Anthropic · sonnet"
+        );
     }
 
     #[test]
@@ -2868,7 +3016,7 @@ mod tests {
         let claude = ChatHarness::Claude;
         // One provider, the harness's own, with no plan to hover.
         assert_eq!(
-            strip_tabs(&option, &[]),
+            strip_tabs(&option, &[], &[]),
             [PickerTab::Saved, PickerTab::Provider(None)]
         );
         assert_eq!(

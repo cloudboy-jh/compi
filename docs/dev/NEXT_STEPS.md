@@ -7,6 +7,7 @@ Latest public release: [0.9.7](https://github.com/cloudboy-jh/compi/releases/tag
 ## Next
 
 - **Pi agent-smoke in WSL** (`--agent pi --env wsl`). Pi in WSL needs a sign-in first (`pi`, then `/login`); until then the chat shows Pi's "No API key found" and the smoke fails. npm's newest Pi is 1.7.0; the driver was recorded against 0.84.1.
+- **Review, step 1 on screen** (built 2026-12-02, protocol 47; see [Completed work](COMPLETED.md)): click Mark reviewed, a commit row, the uncommitted row and an agent mark; see chat credit on a real thread's commit, a WSL-only repository, and the "Pushed to" divider on a branch with an upstream. Then step 2 per [Review view](REVIEW_PANE.md): terminal credit and **you**, task cards, the project line's one diff.
 
 ## Release follow-through
 
@@ -44,8 +45,8 @@ Latest public release: [0.9.7](https://github.com/cloudboy-jh/compi/releases/tag
 
 - Chat text overlap after resizing a window (reported 2026-11-09). One cause fixed for 0.7.3: tool rows whose title has line breaks drew over the rows below. Not confirmed to be the reported case; needs a screenshot or steps if it comes back.
 - A PowerShell tab in a `\\wsl.localhost` folder does not report it, so splits start in the last Windows folder.
-- `cargo dev` restart often says "did not exit after acknowledged shutdown" and keeps the old daemon (also seen with `cargo dev --stop` when the daemon had exited).
-- Developer/probe daemon launches from a supervised Compi shell inherit `COMPI_SUPERVISOR_PID`.
+- `cargo dev` restart often said "did not exit after acknowledged shutdown" and kept the old daemon. The runner now ends its own daemon when that happens; why the daemon outlives its acknowledged shutdown is still unknown.
+- Probe daemon launches from a supervised Compi shell inherit `COMPI_SUPERVISOR_PID` (`cargo dev` now drops it).
 - `%LOCALAPPDATA%\Compi\update-gui-hosts-v1` keeps a `.lock` per GUI process ever run (hundreds since October).
 
 ## CI and release

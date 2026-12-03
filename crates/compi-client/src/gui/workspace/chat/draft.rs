@@ -1,7 +1,7 @@
 //! New thread drafts. Every new chat starts as one, in the middle of its pane: its
 //! project as the header (icon, name, and a line of the branch, changed files and
 //! folder), the message box, the project's recent threads to continue instead, and a
-//! row of what else the pane can be (a terminal, Files, Changes, a browser or Monitor),
+//! row of what else the pane can be (a terminal, Files, Changes, Review, a browser or Monitor),
 //! each on Alt and its letter (Option on macOS). The chat's permissions sit in its model
 //! picker. The daemon keeps no thread of a draft until its first prompt
 //! (`ChatState::thread`), so closing an untouched one leaves nothing; closing one with
@@ -9,6 +9,7 @@
 use super::*;
 use crate::gui::controls::menu_item;
 use compi_protocol::chat::{DraftLocation, draft_worktree_base};
+use compi_protocol::review::ReviewContent;
 use compi_protocol::{
     BrowserContent, MonitorContent, MutationId, MutationReceipt, PaneReplacement, Project,
     SessionId, SplitAxis,
@@ -59,6 +60,8 @@ pub(super) enum OpenInstead {
     Files,
     /// Files at the folder's repository, listing its changes.
     Changes,
+    /// Review of the folder's project.
+    Review,
     /// A blank page.
     Browser,
     Monitor,
@@ -66,10 +69,11 @@ pub(super) enum OpenInstead {
 }
 
 impl OpenInstead {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Terminal,
         Self::Files,
         Self::Changes,
+        Self::Review,
         Self::Browser,
         Self::Monitor,
         Self::Settings,
@@ -80,6 +84,7 @@ impl OpenInstead {
             Self::Terminal => "Terminal",
             Self::Files => "Files",
             Self::Changes => "Changes",
+            Self::Review => "Review",
             Self::Browser => "Browser",
             Self::Monitor => "Monitor",
             Self::Settings => "Settings",
@@ -91,6 +96,7 @@ impl OpenInstead {
             Self::Terminal => IconName::SquareTerminal,
             Self::Files => IconName::Folder,
             Self::Changes => IconName::FileDiff,
+            Self::Review => IconName::GitCommitHorizontal,
             Self::Browser => IconName::Globe,
             Self::Monitor => IconName::Gauge,
             Self::Settings => IconName::Settings,
@@ -383,8 +389,8 @@ impl CompiApp {
     }
 
     /// What else the pane can be, as a list under the message box and as wide: a muted
-    /// heading, then one row each with its icon and name. Changes is dimmed outside a
-    /// Git repository.
+    /// heading, then one row each with its icon and name. Changes and Review are dimmed
+    /// outside a Git repository.
     fn render_open_instead(
         &self,
         chat: &ChatContent,
@@ -399,8 +405,8 @@ impl CompiApp {
             .into_iter()
             .enumerate()
             .map(|(index, choice)| {
-                let unavailable =
-                    choice == OpenInstead::Changes && matches!(model.repo, Repo::None);
+                let unavailable = matches!(choice, OpenInstead::Changes | OpenInstead::Review)
+                    && matches!(model.repo, Repo::None);
                 let id = chat.id.clone();
                 div()
                     .id(("chat-open-instead", index))
@@ -414,7 +420,7 @@ impl CompiApp {
                     .text_color(muted)
                     .when(unavailable, |row| {
                         row.opacity(0.5).tooltip(controls::tooltip(
-                            "Changes",
+                            choice.label(),
                             Some("This folder is not in a Git repository".into()),
                             None,
                         ))
@@ -768,6 +774,20 @@ impl CompiApp {
                 tabs: Vec::new(),
                 active: None,
             }),
+            // The repository's top once the draft read it, else its folder, which the
+            // daemon reads the repository of.
+            OpenInstead::Review => {
+                let root = match self.chat.chats.get(chat).map(|model| &model.repo) {
+                    Some(Repo::At { top, .. }) => top.clone(),
+                    _ => draft.folder.clone(),
+                };
+                PaneContent::Review(ReviewContent {
+                    project: Some(Project {
+                        environment: draft.environment.clone(),
+                        root,
+                    }),
+                })
+            }
             OpenInstead::Browser => PaneContent::Browser(BrowserContent {
                 url: BrowserContent::BLANK.into(),
             }),
@@ -1401,7 +1421,7 @@ impl CompiApp {
                 .border_color(color(colors.border))
                 .bg(color(colors.surface))
                 .shadow_lg()
-                .text_size(px(UI_SMALL_TEXT_SIZE))
+                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
@@ -1561,6 +1581,7 @@ mod tests {
                 url: BrowserContent::BLANK.into(),
             }),
             PaneContent::Monitor(MonitorContent::default()),
+            PaneContent::Review(ReviewContent::default()),
             PaneContent::Files(FolderContent {
                 environment: ContentEnvironment::Host,
                 root: "/work".into(),

@@ -198,24 +198,50 @@ fn collect(
     relative: &str,
     seen: &mut BTreeMap<String, (Stamp, &'static [Component])>,
 ) {
-    let path = root.join(relative);
-    let Ok(metadata) = std::fs::metadata(&path) else {
+    let Ok(metadata) = std::fs::metadata(root.join(relative)) else {
         return;
     };
     if metadata.is_dir() {
-        let Ok(entries) = std::fs::read_dir(&path) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-            if is_dir && classify::skip_directory(&name) {
-                continue;
-            }
-            collect(root, &format!("{relative}/{name}"), seen);
-        }
-        return;
+        collect_directory(root, relative, seen);
+    } else {
+        add_file(relative, &metadata, seen);
     }
+}
+
+/// Every watched file under `relative`. Stamps come from the directory listing: on
+/// Windows a per-file `metadata` call opens each file, which polling thousands of files
+/// several times a second turns into a busy core.
+fn collect_directory(
+    root: &Path,
+    relative: &str,
+    seen: &mut BTreeMap<String, (Stamp, &'static [Component])>,
+) {
+    let Ok(entries) = std::fs::read_dir(root.join(relative)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = format!("{relative}/{name}");
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            if !classify::skip_directory(&name) {
+                collect_directory(root, &path, seen);
+            }
+        } else if kind.is_symlink() {
+            collect(root, &path, seen);
+        } else if let Ok(metadata) = entry.metadata() {
+            add_file(&path, &metadata, seen);
+        }
+    }
+}
+
+fn add_file(
+    relative: &str,
+    metadata: &std::fs::Metadata,
+    seen: &mut BTreeMap<String, (Stamp, &'static [Component])>,
+) {
     let components = classify::classify(relative);
     if components.is_empty() {
         return;

@@ -298,6 +298,7 @@ fn content_type_name(pane_type: &str) -> &'static str {
         "settings" => "settings",
         "monitor" => "monitor",
         "browser" => "browser",
+        "review" => "review",
         _ => "pane",
     }
 }
@@ -320,7 +321,8 @@ fn pane_state(row: &Value) -> String {
 }
 
 /// Where a pane is: a terminal's directory, a Files pane's open file or folder,
-/// Settings' section, Monitor's page and source, a Browser pane's address.
+/// Settings' section, Monitor's page and source, a Browser pane's address, Review's
+/// project folder.
 fn pane_where(row: &Value) -> String {
     if row["type"] == "terminal" {
         let directory = &row["metadata"]["directory"]["value"];
@@ -343,6 +345,10 @@ fn pane_where(row: &Value) -> String {
             None => text(&content["page"]),
         },
         Some("browser") => text(&content["url"]),
+        Some("review") => content["project"]["root"]
+            .as_str()
+            .unwrap_or("all projects")
+            .to_owned(),
         _ => String::new(),
     }
 }
@@ -388,5 +394,9 @@ mod tests {
         assert_eq!(pane_where(&browser), "http://localhost:5173/");
         let monitor = json!({"pane_id": "p", "type": "monitor", "content": {"kind": "monitor", "page": "processes", "source": {"type": "wsl", "distribution": "Ubuntu"}}});
         assert_eq!(pane_where(&monitor), "processes · wsl:Ubuntu");
+        let review = json!({"pane_id": "p", "type": "review", "content": {"kind": "review", "project": {"environment": {"type": "host"}, "root": "/r"}}});
+        assert_eq!(pane_cells("#1".into(), &review)[1..4], ["review", "", "/r"]);
+        let review = json!({"pane_id": "p", "type": "review", "content": {"kind": "review"}});
+        assert_eq!(pane_where(&review), "all projects");
     }
 }

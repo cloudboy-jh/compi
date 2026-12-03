@@ -31,6 +31,10 @@ const MAX_ID_BYTES: usize = 256;
 const MAX_SAVED_HISTORY_ROWS: usize = 1_048_576;
 /// Bounds a window's floating panes; each still holds one live attachment.
 pub const MAX_FLOATING: usize = 16;
+/// Bounds of the folder tree's width beside a file, in logical pixels. A pane also
+/// keeps the file most of its width, whatever the width set.
+pub const MIN_FILES_TREE_WIDTH: f32 = 140.0;
+pub const MAX_FILES_TREE_WIDTH: f32 = 1600.0;
 const MIN_FLOAT_FRACTION: f32 = 0.05;
 
 /// A conservative anchor, not terminal contents. The GUI must compare the exact
@@ -222,6 +226,10 @@ pub struct ClientState {
     /// loading keeps only known columns and widths in range.
     #[serde(default, skip_serializing_if = "ColumnLayout::is_default")]
     pub monitor_columns: ColumnLayout,
+    /// The folder tree's width beside a file in every Files pane of this window, as
+    /// last dragged; `None` is the default. Additive; loading drops one out of range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_tree_width: Option<f32>,
     /// Markdown files whose last mode was Read, and SVGs whose last was View, oldest
     /// first; others open in Edit. Additive; at most `MAX_READ_FILES`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -265,6 +273,7 @@ impl Default for ClientState {
             floating: Vec::new(),
             floating_focused: false,
             monitor_columns: ColumnLayout::default(),
+            files_tree_width: None,
             read_files: Vec::new(),
             recent_addresses: Vec::new(),
             project_files: Vec::new(),
@@ -783,6 +792,7 @@ impl ClientState {
         self.sidebar_width = source.sidebar_width;
         self.show_fps = source.show_fps;
         self.monitor_columns = source.monitor_columns.clone();
+        self.files_tree_width = source.files_tree_width;
         self.read_files = source.read_files.clone();
         self.recent_addresses = source.recent_addresses.clone();
         self.project_files = source.project_files.clone();
@@ -876,6 +886,10 @@ impl ClientState {
             DEFAULT_SIDEBAR_WIDTH,
         );
         changed |= sanitize_number(&mut self.font_zoom, defaults.font_zoom, 0.5, 3.0, 1.0);
+        if !self.files_tree_width.is_none_or(valid_files_tree_width) {
+            self.files_tree_width = None;
+            changed = true;
+        }
         if let Some(geometry) = &mut self.geometry {
             if [geometry.x, geometry.y, geometry.width, geometry.height]
                 .iter()
@@ -952,6 +966,10 @@ impl ClientState {
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_ID_BYTES && !id.chars().any(char::is_control)
+}
+
+fn valid_files_tree_width(width: f32) -> bool {
+    (MIN_FILES_TREE_WIDTH..=MAX_FILES_TREE_WIDTH).contains(&width)
 }
 
 fn sanitize_number(value: &mut f32, configured: f32, min: f32, max: f32, fallback: f32) -> bool {
@@ -1367,6 +1385,7 @@ impl StateSlot {
         if state.version != CLIENT_STATE_VERSION
             || !geometry_valid
             || !(MIN_SIDEBAR_WIDTH..=MAX_SIDEBAR_WIDTH).contains(&state.sidebar_width)
+            || !state.files_tree_width.is_none_or(valid_files_tree_width)
             || !(0.5..=3.0).contains(&state.font_zoom)
             || !state.appearance.valid()
             || state.focused_panes.len() > MAX_REFERENCES
@@ -2218,6 +2237,33 @@ mod tests {
         let mut torn = ClientState::default();
         assert!(torn.initialize_transfer(&workspace, std::slice::from_ref(&tab), &slot.state));
         assert_eq!(torn.monitor_columns, expected.monitor_columns);
+    }
+
+    #[test]
+    fn files_tree_width_is_additive_bounded_and_follows_a_torn_off_tab() {
+        let directory = Directory::new();
+        let mut slot = StateSlot::claim_in(&directory.0, &ClientState::default()).unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&slot.path).unwrap()).unwrap();
+        assert!(stored.get("files_tree_width").is_none());
+        slot.state.files_tree_width = Some(320.0);
+        slot.save().unwrap();
+        drop(slot);
+        let slot = StateSlot::claim_in(&directory.0, &ClientState::default()).unwrap();
+        assert_eq!(slot.state.files_tree_width, Some(320.0));
+        let workspace = workspace();
+        let tab = workspace.sessions[0].tabs[0].id.clone();
+        let mut torn = ClientState::default();
+        assert!(torn.initialize_transfer(&workspace, std::slice::from_ref(&tab), &slot.state));
+        assert_eq!(torn.files_tree_width, Some(320.0));
+        for width in [MIN_FILES_TREE_WIDTH - 1.0, f32::NAN, f32::INFINITY] {
+            let mut state = ClientState {
+                files_tree_width: Some(width),
+                ..ClientState::default()
+            };
+            assert!(state.sanitize(&ClientState::default()).unwrap());
+            assert_eq!(state.files_tree_width, None);
+        }
     }
 
     #[test]

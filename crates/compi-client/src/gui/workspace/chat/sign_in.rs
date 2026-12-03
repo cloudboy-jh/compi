@@ -44,15 +44,22 @@ pub(super) fn chat_provider(state: &ChatState) -> Option<&str> {
 /// last turn failed for want of one.
 pub(super) fn sign_in_offer(state: &ChatState) -> Option<Offer<'_>> {
     let provider = chat_provider(state)?;
-    let expired = state
+    let known = state
         .providers
         .iter()
         .flatten()
-        .filter(|known| known.id == provider)
-        .flat_map(|known| &known.accounts)
-        .find(|account| account.expired.is_some());
-    if expired.is_some() {
-        return Some(Offer { provider, expired });
+        .find(|known| known.id == provider);
+    if state.harness == ChatHarness::Omp && known.is_none() {
+        return None;
+    }
+    let accounts = known.map_or(&[][..], |known| known.accounts.as_slice());
+    if let Some(expired) = accounts.first()
+        && accounts.iter().all(|account| account.expired.is_some())
+    {
+        return Some(Offer {
+            provider,
+            expired: Some(expired),
+        });
     }
     let failed = matches!(
         state.entries.last(),
@@ -141,8 +148,9 @@ fn account_line(account: &ChatAccount) -> String {
     }
 }
 
-fn account_status(accounts: &[ChatAccount]) -> String {
+fn account_status(harness: ChatHarness, accounts: &[ChatAccount]) -> String {
     match accounts {
+        [] if harness == ChatHarness::Omp => "No account reported".into(),
         [] => "Not signed in".into(),
         [only] => account_line(only),
         many => {
@@ -174,8 +182,8 @@ pub(super) struct ProviderPick<'a> {
 
 /// The provider list's rows for `query` (part of a provider's ID or name, any case): the
 /// chat's provider first, then the others in the agent's order. Signing out lists only
-/// the accounts the agent can sign out from the chat. Before the agent says its
-/// providers, signing in lists the ones its models come from.
+/// the accounts the agent can sign out from the chat. For OMP a model provider alone
+/// is not evidence of login support; wait for the installed agent's registry.
 pub(super) fn provider_picks<'a>(
     state: &'a ChatState,
     query: &str,
@@ -201,7 +209,7 @@ pub(super) fn provider_picks<'a>(
                 push_picks(provider, sign_out, &mut picks);
             }
         }
-        None if sign_out => {}
+        None if sign_out || state.harness == ChatHarness::Omp => {}
         None => {
             let mut ids: Vec<&str> = current.into_iter().collect();
             let listed = state
@@ -277,7 +285,7 @@ fn push_picks<'a>(provider: &'a ChatProvider, sign_out: bool, picks: &mut Vec<Pr
 pub(super) fn pick_text(state: &ChatState, pick: &ProviderPick) -> (String, String) {
     (
         provider_label(state, pick.provider),
-        account_status(pick.accounts),
+        account_status(state.harness, pick.accounts),
     )
 }
 
@@ -583,13 +591,17 @@ impl CompiApp {
                 cx.notify();
             },
         ));
+        // The title keeps its width; Refresh and Close wrap under it on a narrow pane.
         let header = div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap_2()
+            .gap_x_2()
+            .gap_y_1()
             .child(
                 div()
                     .flex_1()
+                    .flex_basis(ui_rems(140.0))
                     .min_w_0()
                     .flex()
                     .flex_col()
@@ -607,8 +619,15 @@ impl CompiApp {
                             .child(agent.clone()),
                     ),
             )
-            .child(refresh)
-            .child(close);
+            .child(
+                div()
+                    .ml_auto()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(refresh)
+                    .child(close),
+            );
         let body =
             match &state.providers {
                 None => div()
@@ -637,6 +656,8 @@ impl CompiApp {
         Some(
             div()
                 .flex_none()
+                .w_full()
+                .max_w(ui_rems(rows::CARD_MAX_WIDTH))
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -670,6 +691,7 @@ impl CompiApp {
         let sign_in = |label: String, method: Option<String>, button: usize| {
             let (id, provider) = (chat.id.clone(), provider.id.clone());
             text_button(("chat-provider-sign-in", index * 8 + button), label)
+                .shrink()
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.sign_in_chat(&id, provider.clone(), method.clone(), window, cx);
                     cx.notify();
@@ -703,7 +725,7 @@ impl CompiApp {
             };
             buttons.push(self.sign_out_button(chat, provider, account, index * 8 + 7, cx));
         }
-        let status = div().child(account_status(accounts));
+        let status = div().child(account_status(chat.harness, accounts));
         let status = match accounts.as_slice() {
             [only] => account_hint(status, ("chat-provider-status", index), only, &colors),
             _ => status.into_any_element(),
@@ -783,6 +805,8 @@ impl CompiApp {
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
         div()
+            .w_full()
+            .max_w(ui_rems(rows::CARD_MAX_WIDTH))
             .flex()
             .flex_col()
             .px_3()
@@ -953,11 +977,13 @@ mod tests {
             expired: Some("Refresh token revoked".into()),
             ..ChatAccount::default()
         };
-        assert_eq!(account_status(&[]), "Not signed in");
-        assert_eq!(account_status(&[ChatAccount::default()]), "Signed in");
-        assert_eq!(account_status(std::slice::from_ref(&active)), "work · Pro");
-        assert_eq!(account_status(std::slice::from_ref(&expired)), "Expired");
-        assert_eq!(account_status(&[active, expired]), "2 accounts · 1 expired");
+        let status = |accounts: &[ChatAccount]| account_status(ChatHarness::Omp, accounts);
+        assert_eq!(status(&[]), "No account reported");
+        assert_eq!(account_status(ChatHarness::Codex, &[]), "Not signed in");
+        assert_eq!(status(&[ChatAccount::default()]), "Signed in");
+        assert_eq!(status(std::slice::from_ref(&active)), "work · Pro");
+        assert_eq!(status(std::slice::from_ref(&expired)), "Expired");
+        assert_eq!(status(&[active, expired]), "2 accounts · 1 expired");
     }
 
     fn state(model: &str) -> ChatState {
@@ -999,6 +1025,11 @@ mod tests {
         chat.entries.push(ChatEntry::Error {
             message: "anthropic: 401 Unauthorized".into(),
         });
+        assert_eq!(sign_in_offer(&chat), None);
+        chat.providers
+            .as_mut()
+            .unwrap()
+            .push(provider("anthropic", vec![]));
         assert_eq!(
             sign_in_offer(&chat),
             Some(Offer {
@@ -1011,10 +1042,9 @@ mod tests {
             expired: Some("Refresh token expired".into()),
             ..ChatAccount::default()
         };
-        chat.providers
-            .as_mut()
-            .unwrap()
-            .push(provider("anthropic", vec![lost.clone()]));
+        chat.providers.as_mut().unwrap()[1]
+            .accounts
+            .push(lost.clone());
         assert_eq!(
             sign_in_offer(&chat),
             Some(Offer {
@@ -1159,6 +1189,8 @@ mod tests {
                 group: None,
             })
             .collect();
+        assert!(provider_picks(&chat, "", false).is_empty());
+        chat.harness = ChatHarness::OpenCode;
         assert_eq!(
             rows(&provider_picks(&chat, "", false)),
             [

@@ -136,7 +136,7 @@ impl Request {
 }
 
 /// What a pane holds; reported as
-/// `"type": "terminal" | "content" | "settings" | "monitor" | "browser" | "chat"`.
+/// `"type": "terminal" | "content" | "settings" | "monitor" | "browser" | "chat" | "review"`.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PaneType {
@@ -151,6 +151,8 @@ pub enum PaneType {
     Browser,
     /// A content pane showing a chat with an agent harness.
     Chat,
+    /// A content pane showing Review.
+    Review,
 }
 
 impl PaneType {
@@ -162,6 +164,7 @@ impl PaneType {
             PaneContent::Monitor(_) => Self::Monitor,
             PaneContent::Browser(_) => Self::Browser,
             PaneContent::Chat(_) => Self::Chat,
+            PaneContent::Review(_) => Self::Review,
         }
     }
 }

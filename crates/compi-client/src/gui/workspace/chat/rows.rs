@@ -33,6 +33,9 @@ const COPIED_FOR: std::time::Duration = std::time::Duration::from_secs(2);
 /// Where a message's code starts in its block: under the language and Copy button in
 /// the block's corner, which sit 8 px down and are 20 px tall.
 const CODE_CORNER_HEIGHT: f32 = 30.0;
+/// Widest a card that waits on the reader (a permission, a question, a sign-in) gets in
+/// a wide pane: its question, subject and answers stay together in one reading span.
+pub(super) const CARD_MAX_WIDTH: f32 = 720.0;
 /// Steps an open sub-agent lists until the reader asks for the earlier ones: its latest.
 const LATEST_AGENT_STEPS: usize = 10;
 /// How high a step's line is, and the muted lines around the steps.
@@ -1317,7 +1320,7 @@ fn message_style(frame: &RowFrame) -> TextViewStyle {
     .code_block(
         StyleRefinement::default()
             .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-            .pt(px(CODE_CORNER_HEIGHT)),
+            .pt(ui_rems(CODE_CORNER_HEIGHT)),
     )
 }
 
@@ -1709,24 +1712,53 @@ fn render_tool(index: usize, row: &ToolRow, open: bool, frame: &RowFrame) -> Any
 }
 
 /// A permission the harness waits on: its title, what the call would run or touch, in
-/// full, and the harness's answers: allowing ones as buttons, refusing ones quiet.
+/// full, and the harness's answers, allowing ones first: the first allowing one filled,
+/// the refusing ones quiet. The answers wrap onto more lines and a long one ends in "…"
+/// where the pane is narrow.
 pub(super) fn render_permission_block(
     subject: Option<SharedString>,
     permission: &ChatPermission,
     frame: &RowFrame,
 ) -> AnyElement {
+    let refuses = |kind: &str| kind.starts_with("reject");
+    // The ones Enter and Esc answer (`chat_key_down`): the first of each in the harness's order.
+    let enter = permission
+        .options
+        .iter()
+        .position(|option| matches!(option.kind.as_str(), "allow_once" | "allow_always"));
+    let escape = permission
+        .options
+        .iter()
+        .position(|option| matches!(option.kind.as_str(), "reject_once" | "reject_always"));
     let mut allowing = true;
     let options: Vec<_> = permission
         .options
         .iter()
         .enumerate()
+        .filter(|(_, option)| !refuses(&option.kind))
+        .chain(
+            permission
+                .options
+                .iter()
+                .enumerate()
+                .filter(|(_, option)| refuses(&option.kind)),
+        )
         .map(|(index, option)| {
             let id = option.id.clone();
-            let button = text_button(("chat-permission", index), option.name.clone()).header();
-            let button = if option.kind.starts_with("reject") {
+            let button = text_button(("chat-permission", index), option.name.clone())
+                .header()
+                .shrink();
+            let button = if refuses(&option.kind) {
                 button.ghost()
             } else if std::mem::take(&mut allowing) {
                 button.primary()
+            } else {
+                button
+            };
+            let button = if enter == Some(index) {
+                button.key("enter")
+            } else if escape == Some(index) {
+                button.key("escape")
             } else {
                 button
             };
@@ -1736,15 +1768,20 @@ pub(super) fn render_permission_block(
         })
         .collect();
     div()
-        .p_2()
+        .w_full()
+        .max_w(ui_rems(CARD_MAX_WIDTH))
+        .min_w_0()
+        .px_3()
+        .py_2p5()
         .flex()
         .flex_col()
         .gap_2()
-        .rounded(ui_rems(6.0))
+        .rounded(ui_rems(8.0))
         .bg(color(frame.colors.surface))
         .child(
             div()
                 .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                .font_weight(FontWeight::MEDIUM)
                 .child(permission.title.clone()),
         )
         // The subject is the command or path in full; one the title already shows is dropped.
@@ -1759,7 +1796,15 @@ pub(super) fn render_permission_block(
                 )
             },
         )
-        .child(div().flex().flex_wrap().gap_2().children(options))
+        .child(
+            div()
+                .pt_0p5()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .children(options),
+        )
         .into_any_element()
 }
 

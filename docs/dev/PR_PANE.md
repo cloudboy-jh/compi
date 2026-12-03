@@ -42,7 +42,10 @@ Review's grouping becomes head thread → children, not project → tasks. Same 
 
 ## Look
 
-Mock-up beside this note (Compi's own icons; colours approximate): `pr-view-mock.png` — PR header with state, checks, marks and **Open**; the head row; child worktree rows indented under it with branch, title, status and +/−, one blocked row showing the escalation.
+Mock-ups beside this note (Compi's own icons, Dark Glass colours), rendered from `mocks/pr-view.html` by `mocks/render.sh`:
+
+- `pr-view-mock-dispatch.png`, before work starts: the PR line waiting for you; the head's plan; its proposed children, numbered in landing order, each with areas, agent picker and dependencies, one **added by you**; **Hand the head an item…**; **Ask head to revise** and **Start 4 worktrees**.
+- `pr-view-mock-running.png`, while it runs: the PR line with worktree count, +/− and GitHub checks; the head with its last GitHub write, a merge-back bar and its next step; child rows giving the compact report (status, one-line result, last check, +/−, age); one child that needs you after 3 failed tries, with **Open thread**, **Diff** and **Drop from PR**.
 
 ## References
 

@@ -852,6 +852,7 @@ impl CompiApp {
         let muted = color(modal_text_color(colors.muted, &colors));
         let (width, height) = overlay_viewport_size(window);
         let top = CHROME_HEIGHT + 6.0;
+        let scale = self.ui_scale(crate::config::UiTextArea::Interface);
         let busy = picker.work.is_some() || self.overlay_closing_since.is_some();
         let blocked = busy.then_some("Please wait");
         let clone = picker.source == Source::Clone;
@@ -886,13 +887,13 @@ impl CompiApp {
         };
         let caption = |label: &'static str| {
             div()
-                .text_size(px(UI_SMALL_TEXT_SIZE))
+                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                 .text_color(muted)
                 .child(label)
         };
         let environment = if busy || picker.environments.len() < 2 {
             div()
-                .text_size(px(UI_SMALL_TEXT_SIZE))
+                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                 .child(self.add_project_environment_label(picker.environment()))
                 .into_any_element()
         } else {
@@ -1008,6 +1009,7 @@ impl CompiApp {
             .justify_center()
             .items_start()
             .occlude()
+            .text_size(ui_rems(UI_BODY_TEXT_SIZE))
             .text_color(color(modal_text_color(colors.foreground, &colors)))
             .on_any_mouse_down(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
@@ -1021,7 +1023,7 @@ impl CompiApp {
                     .aria_label("Add project")
                     .track_focus(&picker.focus)
                     .tab_group()
-                    .w(px((width - 32.0).clamp(1.0, 620.0)))
+                    .w(px((width - 32.0).clamp(1.0, 620.0 * scale)))
                     .max_h(px((height - top - 12.0).max(1.0)))
                     .flex()
                     .flex_col()
@@ -1068,7 +1070,7 @@ impl CompiApp {
                                 form.child(
                                     div()
                                         .text_color(muted)
-                                        .text_size(px(UI_SMALL_TEXT_SIZE))
+                                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                                         .child(format!("Could not list environments: {error}")),
                                 )
                             })
@@ -1136,11 +1138,12 @@ impl CompiApp {
         busy: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let scale = self.ui_scale(crate::config::UiTextArea::Interface);
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
         let Some(listing) = &picker.listing else {
             return div()
-                .text_size(px(UI_SMALL_TEXT_SIZE))
+                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                 .text_color(muted)
                 .child("Enter an absolute folder path to see suggestions.")
                 .into_any_element();
@@ -1166,7 +1169,7 @@ impl CompiApp {
             .child(
                 div()
                     .px_2()
-                    .h(px(ROW_HEIGHT))
+                    .h(ui_rems(ROW_HEIGHT))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -1175,7 +1178,7 @@ impl CompiApp {
                             .min_w_0()
                             .flex_1()
                             .truncate()
-                            .text_size(px(UI_SMALL_TEXT_SIZE))
+                            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                             .text_color(muted)
                             .child(listing.parent.clone()),
                     )
@@ -1192,14 +1195,17 @@ impl CompiApp {
                     div()
                         .px_2()
                         .pb_2()
-                        .text_size(px(UI_SMALL_TEXT_SIZE))
+                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                         .text_color(muted)
                         .child(status),
                 )
             })
             .when(rows != 0, |list| {
-                let list_height = ((height - 410.0).clamp(ROW_HEIGHT * 2.0, ROW_HEIGHT * 6.0))
-                    .min(rows as f32 * ROW_HEIGHT);
+                // Rows are in rems, so the room they take scales with the size.
+                let row_height = ROW_HEIGHT * scale;
+                let list_height = ((height - 410.0 * scale)
+                    .clamp(row_height * 2.0, row_height * 6.0))
+                .min(rows as f32 * row_height);
                 list.child(
                     uniform_list(
                         "add-project-folders",
@@ -1221,7 +1227,7 @@ impl CompiApp {
                                     Some(
                                         div()
                                             .id(("add-project-folder", index))
-                                            .h(px(ROW_HEIGHT))
+                                            .h(ui_rems(ROW_HEIGHT))
                                             .px_2()
                                             .flex()
                                             .items_center()

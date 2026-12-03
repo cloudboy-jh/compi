@@ -109,8 +109,8 @@ pub(super) fn run(
 }
 
 /// The selected pane (the calling shell by default), its environment and directory.
-/// Settings and Monitor panes have neither, so they cannot be the caller; a terminal
-/// showing one as its view can, and its view becomes files.
+/// Settings, Monitor and Review panes have neither, so they cannot be the caller; a
+/// terminal showing one as its view can, and its view becomes files.
 pub(super) fn caller<'a>(
     client: &mut DaemonClient,
     state: &'a WorkspaceSnapshot,
@@ -136,7 +136,8 @@ pub(super) fn caller<'a>(
                 PaneContent::Settings(_)
                 | PaneContent::Monitor(_)
                 | PaneContent::Browser(_)
-                | PaneContent::Chat(_) => None,
+                | PaneContent::Chat(_)
+                | PaneContent::Review(_) => None,
             });
             (environment, Some(surface), base, files, view_shown)
         }

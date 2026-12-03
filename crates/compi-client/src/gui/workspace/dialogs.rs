@@ -49,7 +49,7 @@ impl CompiApp {
                 move |element, progress| {
                     let element = element.opacity(progress);
                     if drop_down {
-                        element.top(px(DROP_DOWN_SLIDE * (progress - 1.0)))
+                        element.top(ui_rems(DROP_DOWN_SLIDE * (progress - 1.0)))
                     } else {
                         element
                     }
@@ -76,7 +76,7 @@ impl CompiApp {
                 .px_3()
                 .pt_2()
                 .pb_1()
-                .text_size(px(UI_MICRO_TEXT_SIZE))
+                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(muted)
                 .child(group)
@@ -130,7 +130,7 @@ impl CompiApp {
                     ChoiceAction::Thread(_) => match thread {
                         Some(thread) => gpui::img(super::chat::harness_mark(thread.chat.harness))
                             .flex_none()
-                            .size(px(14.0))
+                            .size(ui_rems(14.0))
                             .into_any_element(),
                         None => glyph(IconName::MessageSquare),
                     },
@@ -157,7 +157,7 @@ impl CompiApp {
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_size(px(size))
+                        .text_size(ui_rems(size))
                         .font_weight(FontWeight::NORMAL)
                         .text_color(muted)
                         .child(text)
@@ -166,7 +166,7 @@ impl CompiApp {
             let row = div()
                 .id(("command-choice", index))
                 .mx_1()
-                .min_h(px(36.0))
+                .min_h(ui_rems(36.0))
                 .px_2()
                 .py_1p5()
                 .flex()
@@ -207,7 +207,7 @@ impl CompiApp {
                     row.child(
                         div()
                             .flex_none()
-                            .h(px(UI_SMALL_LINE_HEIGHT))
+                            .h(ui_rems(UI_SMALL_LINE_HEIGHT))
                             .flex()
                             .items_center()
                             .child(leading),
@@ -239,7 +239,7 @@ impl CompiApp {
                                     row.child(
                                         div()
                                             .flex_none()
-                                            .text_size(px(UI_MICRO_TEXT_SIZE))
+                                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                                             .font_weight(FontWeight::NORMAL)
                                             .text_color(muted)
                                             .child(shortcut),
@@ -255,7 +255,7 @@ impl CompiApp {
                                             .when_some(dot, |trailing, dot| {
                                                 trailing.child(
                                                     div()
-                                                        .size(px(6.0))
+                                                        .size(ui_rems(6.0))
                                                         .rounded_full()
                                                         .bg(color(dot)),
                                                 )
@@ -313,7 +313,7 @@ impl CompiApp {
                             .mx_1()
                             .px_2()
                             .py_1p5()
-                            .text_size(px(UI_SMALL_TEXT_SIZE))
+                            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                             .text_color(muted)
                             .child(note),
                     )
@@ -386,7 +386,7 @@ impl CompiApp {
         self.render_centered_scrim(
             div()
                 .w_full()
-                .max_w(px(460.0))
+                .max_w(ui_rems(460.0))
                 .flex()
                 .flex_col()
                 .rounded_md()
@@ -399,16 +399,18 @@ impl CompiApp {
                 .child(
                     div()
                         .p_4()
-                        .text_size(px(UI_BODY_TEXT_SIZE))
+                        .text_size(ui_rems(UI_BODY_TEXT_SIZE))
                         .text_color(color(modal_text_color(colors.foreground, &colors)))
                         .child(message),
                 )
                 .child(
                     div()
-                        .min_h(px(48.0))
+                        .min_h(ui_rems(48.0))
                         .flex_none()
                         .px_4()
+                        .py_2()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_end()
                         .gap_2()
@@ -463,7 +465,7 @@ impl CompiApp {
                 div()
                     .id(("new-tab-choice", index))
                     .flex_1()
-                    .min_w_0()
+                    .min_w(ui_rems(180.0))
                     .p_3()
                     .flex()
                     .flex_col()
@@ -485,14 +487,14 @@ impl CompiApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .text_size(px(UI_BODY_TEXT_SIZE))
+                            .text_size(ui_rems(UI_BODY_TEXT_SIZE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(controls::glyph(icon, color(colors.foreground)))
                             .child(new_tab.label()),
                     )
                     .child(
                         div()
-                            .text_size(px(UI_SMALL_TEXT_SIZE))
+                            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                             .text_color(muted)
                             .child(detail),
                     )
@@ -500,7 +502,7 @@ impl CompiApp {
         self.render_centered_scrim(
             div()
                 .w_full()
-                .max_w(px(500.0))
+                .max_w(ui_rems(500.0))
                 .flex()
                 .flex_col()
                 .rounded_md()
@@ -516,10 +518,10 @@ impl CompiApp {
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .child(div().flex().gap_3().children(choices))
+                        .child(div().flex().flex_wrap().gap_3().children(choices))
                         .child(
                             div()
-                                .text_size(px(UI_SMALL_TEXT_SIZE))
+                                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                                 .text_color(muted)
                                 .child("Change it any time in Settings → General → New tabs."),
                         ),
@@ -551,7 +553,7 @@ impl CompiApp {
                 .flex_col()
                 .child(
                     div()
-                        .text_size(px(UI_BODY_TEXT_SIZE))
+                        .text_size(ui_rems(UI_BODY_TEXT_SIZE))
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
@@ -559,7 +561,7 @@ impl CompiApp {
                 )
                 .child(
                     div()
-                        .text_size(px(UI_MICRO_TEXT_SIZE))
+                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                         .text_color(color(colors.muted))
                         .overflow_hidden()
                         .text_ellipsis()
@@ -586,7 +588,7 @@ impl CompiApp {
         self.render_centered_scrim(
             div()
                 .w_full()
-                .max_w(px(460.0))
+                .max_w(ui_rems(460.0))
                 .flex()
                 .flex_col()
                 .rounded_md()
@@ -603,21 +605,23 @@ impl CompiApp {
                         .flex_col()
                         .gap_2()
                         .text_color(color(modal_text_color(colors.foreground, &colors)))
-                        .child(div().text_size(px(UI_BODY_TEXT_SIZE)).child(message))
+                        .child(div().text_size(ui_rems(UI_BODY_TEXT_SIZE)).child(message))
                         .child(
                             div()
                                 .id("unsaved-files")
-                                .max_h(px(220.0))
+                                .max_h(ui_rems(220.0))
                                 .overflow_y_scroll()
                                 .children(rows),
                         ),
                 )
                 .child(
                     div()
-                        .min_h(px(48.0))
+                        .min_h(ui_rems(48.0))
                         .flex_none()
                         .px_4()
+                        .py_2()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_end()
                         .gap_2()
@@ -672,7 +676,7 @@ impl CompiApp {
                         .flex_col()
                         .child(
                             div()
-                                .text_size(px(UI_BODY_TEXT_SIZE))
+                                .text_size(ui_rems(UI_BODY_TEXT_SIZE))
                                 .overflow_hidden()
                                 .text_ellipsis()
                                 .whitespace_nowrap()
@@ -681,7 +685,7 @@ impl CompiApp {
                         .when(!folder.is_empty(), |file| {
                             file.child(
                                 div()
-                                    .text_size(px(UI_MICRO_TEXT_SIZE))
+                                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                                     .text_color(color(colors.muted))
                                     .overflow_hidden()
                                     .text_ellipsis()
@@ -697,7 +701,7 @@ impl CompiApp {
                             .px_1()
                             .rounded_sm()
                             .bg(color(colors.surface_hover))
-                            .text_size(px(UI_MICRO_TEXT_SIZE))
+                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                             .text_color(color(colors.error))
                             .child("delete"),
                     )
@@ -706,7 +710,7 @@ impl CompiApp {
         self.render_centered_scrim(
             div()
                 .w_full()
-                .max_w(px(460.0))
+                .max_w(ui_rems(460.0))
                 .flex()
                 .flex_col()
                 .rounded_md()
@@ -723,21 +727,23 @@ impl CompiApp {
                         .flex_col()
                         .gap_2()
                         .text_color(color(modal_text_color(colors.foreground, &colors)))
-                        .child(div().text_size(px(UI_BODY_TEXT_SIZE)).child(message))
+                        .child(div().text_size(ui_rems(UI_BODY_TEXT_SIZE)).child(message))
                         .child(
                             div()
                                 .id("discard-files")
-                                .max_h(px(220.0))
+                                .max_h(ui_rems(220.0))
                                 .overflow_y_scroll()
                                 .children(rows),
                         ),
                 )
                 .child(
                     div()
-                        .min_h(px(48.0))
+                        .min_h(ui_rems(48.0))
                         .flex_none()
                         .px_4()
+                        .py_2()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_end()
                         .gap_2()
@@ -779,7 +785,7 @@ impl CompiApp {
         self.render_centered_scrim(
             div()
                 .w_full()
-                .max_w(px(460.0))
+                .max_w(ui_rems(460.0))
                 .flex()
                 .flex_col()
                 .rounded_md()
@@ -797,7 +803,7 @@ impl CompiApp {
                         .gap_2()
                         .child(
                             div()
-                                .text_size(px(UI_SMALL_TEXT_SIZE))
+                                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                                 .text_color(color(modal_text_color(colors.muted, &colors)))
                                 .child("Name"),
                         )
@@ -805,7 +811,7 @@ impl CompiApp {
                         .when(!valid, |body| {
                             body.child(
                                 div()
-                                    .text_size(px(UI_SMALL_TEXT_SIZE))
+                                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                                     .text_color(color(modal_text_color(colors.error, &colors)))
                                     .child("Enter a non-empty name."),
                             )
@@ -813,7 +819,7 @@ impl CompiApp {
                         .when(allows_empty && self.ime_text.trim().is_empty(), |body| {
                             body.child(
                                 div()
-                                    .text_size(px(UI_SMALL_TEXT_SIZE))
+                                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                                     .text_color(color(modal_text_color(colors.muted, &colors)))
                                     .child("Without a name, the group shows only its colour."),
                             )
@@ -821,9 +827,11 @@ impl CompiApp {
                 )
                 .child(
                     div()
-                        .min_h(px(48.0))
+                        .min_h(ui_rems(48.0))
                         .px_4()
+                        .py_2()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_end()
                         .gap_2()
@@ -861,11 +869,12 @@ impl CompiApp {
         let colors = *self.colors();
         let (viewport_width, viewport_height) = overlay_viewport_size(window);
         let overlay_height = (viewport_height - CHROME_HEIGHT).max(1.0);
-        let panel_width = (viewport_width - 64.0).clamp(1.0, 620.0);
-        let panel_height = (overlay_height - 48.0).clamp(1.0, 560.0);
+        let scale = self.ui_scale(crate::config::UiTextArea::Interface);
+        let panel_width = (viewport_width - 64.0).clamp(1.0, 620.0 * scale);
+        let panel_height = (overlay_height - 48.0).clamp(1.0, 560.0 * scale);
         let row = |label: &'static str, value: String| {
             div()
-                .min_h(px(40.0))
+                .min_h(ui_rems(40.0))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -874,6 +883,7 @@ impl CompiApp {
                 .border_color(color(colors.border))
                 .child(
                     div()
+                        .flex_none()
                         .text_color(color(modal_text_color(colors.muted, &colors)))
                         .child(label),
                 )
@@ -919,7 +929,7 @@ impl CompiApp {
                                     .child(settings_group_label("Configuration", &colors))
                                     .child(
                                         div()
-                                            .text_size(px(UI_SMALL_TEXT_SIZE))
+                                            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                                             .text_color(color(modal_text_color(
                                                 colors.muted,
                                                 &colors,
@@ -931,7 +941,7 @@ impl CompiApp {
                         .when_some(self.global_warning.clone(), |body, warning| {
                             body.child(
                                 div()
-                                    .text_size(px(UI_SMALL_TEXT_SIZE))
+                                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                                     .text_color(color(modal_text_color(colors.muted, &colors)))
                                     .child(warning),
                             )
@@ -939,7 +949,7 @@ impl CompiApp {
                         .when_some(self.global_error.clone(), |body, error| {
                             body.child(
                                 div()
-                                    .text_size(px(UI_SMALL_TEXT_SIZE))
+                                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                                     .text_color(color(modal_text_color(colors.error, &colors)))
                                     .child(error),
                             )
@@ -947,7 +957,7 @@ impl CompiApp {
                         .when_some(self.connection_error.clone(), |body, error| {
                             body.child(
                                 div()
-                                    .text_size(px(UI_SMALL_TEXT_SIZE))
+                                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                                     .text_color(color(modal_text_color(colors.error, &colors)))
                                     .child(error),
                             )
@@ -970,7 +980,7 @@ impl CompiApp {
                                     .when(!details.is_empty(), |pane| {
                                         pane.child(
                                             div()
-                                                .text_size(px(UI_SMALL_TEXT_SIZE))
+                                                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                                                 .text_color(color(modal_text_color(
                                                     colors.error,
                                                     &colors,
@@ -981,7 +991,7 @@ impl CompiApp {
                                     .when_some(metadata, |pane, metadata| {
                                         pane.child(
                                             div()
-                                                .text_size(px(UI_SMALL_TEXT_SIZE))
+                                                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                                                 .text_color(color(modal_text_color(
                                                     colors.muted,
                                                     &colors,
@@ -994,9 +1004,11 @@ impl CompiApp {
                 )
                 .child(
                     div()
-                        .min_h(px(48.0))
+                        .min_h(ui_rems(48.0))
                         .px_4()
+                        .py_2()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_end()
                         .border_t_1()
@@ -1023,16 +1035,19 @@ impl CompiApp {
     ) -> AnyElement {
         let colors = *self.colors();
         div()
-            .min_h(px(44.0))
+            .min_h(ui_rems(44.0))
             .px_4()
+            .py_2()
             .flex()
             .items_center()
             .justify_between()
+            .gap_2()
             .border_b_1()
             .border_color(color(colors.border))
             .child(
                 div()
-                    .text_size(px(18.0))
+                    .min_w_0()
+                    .text_size(ui_rems(18.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             )
@@ -1068,6 +1083,7 @@ impl CompiApp {
             .items_center()
             .justify_center()
             .bg(color(colors.background).opacity(MODAL_SCRIM_OPACITY))
+            .text_size(ui_rems(UI_BODY_TEXT_SIZE))
             .text_color(color(modal_text_color(colors.foreground, &colors)))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1088,9 +1104,11 @@ impl CompiApp {
         let (viewport_width, viewport_height) = overlay_viewport_size(window);
         let overlay_height = viewport_height.max(1.0);
         let top = CHROME_HEIGHT + 6.0;
-        let panel_width = (viewport_width - 32.0).clamp(1.0, DROP_DOWN_WIDTH);
+        let scale = self.ui_scale(crate::config::UiTextArea::Interface);
+        let panel_width = (viewport_width - 32.0).clamp(1.0, DROP_DOWN_WIDTH * scale);
         // Room under the query field, keeping a margin at the window's bottom.
-        let list_height = (overlay_height - top - 64.0).clamp(80.0, DROP_DOWN_LIST_HEIGHT);
+        let list_height = (overlay_height - top - 64.0 * scale)
+            .clamp(80.0 * scale, DROP_DOWN_LIST_HEIGHT * scale);
         let scope = self.palette_scope();
         let (placeholder, chip) = match &self.overlay {
             Some(Overlay::Palette) => (
@@ -1130,6 +1148,7 @@ impl CompiApp {
             .justify_center()
             .items_start()
             .occlude()
+            .text_size(ui_rems(UI_BODY_TEXT_SIZE))
             .text_color(color(modal_text_color(colors.foreground, &colors)))
             .on_any_mouse_down(cx.listener(|this, _, _, cx| {
                 this.dismiss_overlay();
@@ -1166,7 +1185,7 @@ impl CompiApp {
         let muted = color(modal_text_color(colors.muted, &colors));
         div()
             .flex_none()
-            .h(px(44.0))
+            .h(ui_rems(44.0))
             .px_3()
             .flex()
             .items_center()
@@ -1217,7 +1236,7 @@ impl CompiApp {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h(px(20.0))
+                    .h(ui_rems(20.0))
                     .child(self.render_query_text(placeholder, true, cx)),
             )
             .into_any_element()

@@ -624,6 +624,7 @@ enum UiEvent {
         terminal_font: FontSettings,
         chat_text_size: f32,
         file_text_size: Option<f32>,
+        ui_text_sizes: crate::config::UiTextSizes,
         diagnostics: Vec<String>,
     },
     ImagePrepared {
@@ -950,6 +951,7 @@ type AppearanceReload = (
     FontSettings,
     f32,
     Option<f32>,
+    crate::config::UiTextSizes,
 );
 
 struct CompiApp {
@@ -1063,6 +1065,8 @@ struct CompiApp {
     settings: workspace::settings::SettingsUi,
     /// Monitor panes and the window's process samples; see `monitor`.
     monitor: workspace::monitor::MonitorUi,
+    /// Review panes' lists; see `review`.
+    review: workspace::review::ReviewUi,
     /// Browser panes' pages; see `browser`.
     browser: workspace::browser::BrowserUi,
     /// Chat panes' transcripts, drafts and watchers; see `chat`.

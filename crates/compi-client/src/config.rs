@@ -221,6 +221,69 @@ fn default_chat_text_size() -> f32 {
     DEFAULT_CHAT_TEXT_SIZE
 }
 
+/// Sidebar size, `[sidebar] text_size`, and interface size, `[interface] text_size`, in
+/// logical pixels: the body text of the sidebar, and of Settings, Files' header and tabs
+/// and dialogs. Their icons, rows and spacing scale with it.
+pub const DEFAULT_UI_TEXT_SIZE: f32 = 14.0;
+pub const MIN_UI_TEXT_SIZE: f32 = 11.0;
+pub const MAX_UI_TEXT_SIZE: f32 = 20.0;
+
+/// The sidebar's and the interface's text sizes; see [`DEFAULT_UI_TEXT_SIZE`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct UiTextSizes {
+    pub sidebar: f32,
+    pub interface: f32,
+}
+
+impl Default for UiTextSizes {
+    fn default() -> Self {
+        Self {
+            sidebar: DEFAULT_UI_TEXT_SIZE,
+            interface: DEFAULT_UI_TEXT_SIZE,
+        }
+    }
+}
+
+impl UiTextSizes {
+    pub fn get(&self, area: UiTextArea) -> f32 {
+        match area {
+            UiTextArea::Sidebar => self.sidebar,
+            UiTextArea::Interface => self.interface,
+        }
+    }
+
+    fn get_mut(&mut self, area: UiTextArea) -> &mut f32 {
+        match area {
+            UiTextArea::Sidebar => &mut self.sidebar,
+            UiTextArea::Interface => &mut self.interface,
+        }
+    }
+}
+
+/// Which of [`UiTextSizes`] a setting changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiTextArea {
+    Sidebar,
+    Interface,
+}
+
+impl UiTextArea {
+    /// Its configuration table.
+    const fn table(self) -> &'static str {
+        match self {
+            Self::Sidebar => "sidebar",
+            Self::Interface => "interface",
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Sidebar => "Sidebar size",
+            Self::Interface => "Interface size",
+        }
+    }
+}
+
 /// File text size, `[files] text_size`, in logical pixels: the monospace text of editors,
 /// diffs, large text and folder trees. Unset, it follows the terminal font size.
 pub const MIN_FILE_TEXT_SIZE: f32 = 8.0;
@@ -776,16 +839,15 @@ impl NotificationDelivery {
     }
 }
 
-/// The sound a notification plays: one of the system's own sounds. Windows offers its
-/// sound scheme's notification events, macOS its alert sounds (`/System/Library/Sounds`);
-/// a sound of the other system plays the default sound. A custom sound file would be
-/// another variant here.
+/// The sound a notification plays: Compi's own cues or a system sound. Windows offers
+/// sound scheme events, macOS its alert sounds; a foreign system sound plays the default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationSound {
     #[default]
     Off,
     Default,
+    Compi,
     // Windows.
     Message,
     Mail,
@@ -809,6 +871,7 @@ pub enum NotificationSound {
 }
 
 impl NotificationSound {
+    const SHARED: [Self; 3] = [Self::Off, Self::Default, Self::Compi];
     const WINDOWS: [Self; 4] = [Self::Message, Self::Mail, Self::Reminder, Self::TextMessage];
     const MACOS: [Self; 14] = [
         Self::Basso,
@@ -829,28 +892,25 @@ impl NotificationSound {
 
     /// Every sound a configuration may name, on any system.
     pub fn all() -> impl Iterator<Item = Self> {
-        [Self::Off, Self::Default]
+        Self::SHARED
             .into_iter()
             .chain(Self::WINDOWS)
             .chain(Self::MACOS)
     }
 
-    /// What Settings offers on this system: Off, Default and the system's own sounds.
-    pub fn choices() -> Vec<Self> {
+    /// The cross-platform choices followed by this system's own sounds.
+    pub fn choices() -> impl Iterator<Item = Self> {
         let own: &[Self] = if cfg!(target_os = "macos") {
             &Self::MACOS
         } else {
             &Self::WINDOWS
         };
-        [Self::Off, Self::Default]
-            .into_iter()
-            .chain(own.iter().copied())
-            .collect()
+        Self::SHARED.into_iter().chain(own.iter().copied())
     }
 
     /// The sound this system plays for `self`: another system's sound plays the default.
     pub fn on_this_system(self) -> Self {
-        if Self::choices().contains(&self) {
+        if Self::choices().any(|sound| sound == self) {
             self
         } else {
             Self::Default
@@ -861,6 +921,7 @@ impl NotificationSound {
         match self {
             Self::Off => "off",
             Self::Default => "default",
+            Self::Compi => "compi",
             Self::Message => "message",
             Self::Mail => "mail",
             Self::Reminder => "reminder",
@@ -886,6 +947,7 @@ impl NotificationSound {
         match self {
             Self::Off => "Off",
             Self::Default => "Default",
+            Self::Compi => "Compi",
             Self::Message => "Message",
             Self::Mail => "Mail",
             Self::Reminder => "Reminder",
@@ -994,6 +1056,9 @@ pub struct LoadedConfig {
     /// see [`MIN_FILE_TEXT_SIZE`].
     #[serde(default)]
     pub file_text_size: Option<f32>,
+    /// The sidebar's and the rest of the interface's text sizes.
+    #[serde(default)]
+    pub ui_text_sizes: UiTextSizes,
     /// How chats' harnesses ask before running tools; see [`CHAT_APPROVALS`].
     #[serde(default)]
     pub chat_approval: ChatApproval,
@@ -1060,6 +1125,7 @@ impl Default for LoadedConfig {
             tab_bar_visibility: TabBarVisibility::default(),
             chat_text_size: DEFAULT_CHAT_TEXT_SIZE,
             file_text_size: None,
+            ui_text_sizes: UiTextSizes::default(),
             chat_approval: ChatApproval::Harness,
             chat_enter: ChatEnter::Steer,
             chat_open: ChatOpen::InPlace,
@@ -1477,6 +1543,33 @@ impl LoadedConfig {
         Ok(())
     }
 
+    /// Persist the text size of `area`, or remove it (`None`) to use the default.
+    pub fn save_ui_text_size(&mut self, area: UiTextArea, size: Option<f32>) -> Result<(), String> {
+        if size.is_some_and(|size| {
+            !valid_number(
+                f64::from(size),
+                MIN_UI_TEXT_SIZE.into(),
+                MAX_UI_TEXT_SIZE.into(),
+            )
+        }) {
+            return Err(format!(
+                "{} must be from {MIN_UI_TEXT_SIZE} through {MAX_UI_TEXT_SIZE}",
+                area.label()
+            ));
+        }
+        update_table(&self.path, area.table(), |table| match size {
+            Some(size) if size.fract() == 0.0 => {
+                set_table_value(table, "text_size", i64::from(size as i32).into());
+            }
+            Some(size) => set_table_value(table, "text_size", f64::from(size).into()),
+            None => {
+                table.remove("text_size");
+            }
+        })?;
+        *self.ui_text_sizes.get_mut(area) = size.unwrap_or(DEFAULT_UI_TEXT_SIZE);
+        Ok(())
+    }
+
     /// Persist the chat approval; Harness, the default, removes it.
     pub fn save_chat_approval(&mut self, approval: ChatApproval) -> Result<(), String> {
         update_table(&self.path, "chat", |table| match approval {
@@ -1767,6 +1860,33 @@ impl LoadedConfig {
     /// Whether `project` is Home's folder, by whichever name.
     pub fn is_home_project(&self, project: &compi_protocol::Project) -> bool {
         project_folder_key(project) == project_folder_key(&self.home_project())
+    }
+
+    /// The projects Review lists: every saved project not archived, and Home; pinned
+    /// first, then in their dragged order, then by key.
+    pub fn review_projects(&self) -> Vec<compi_protocol::Project> {
+        let home = self.home_project();
+        let home_folder = project_folder_key(&home);
+        let mut entries: Vec<_> = self
+            .projects
+            .iter()
+            .filter_map(|(key, settings)| {
+                let project = project_from_key(key)?;
+                let is_home = project_folder_key(&project) == home_folder;
+                (is_home || !settings.archived).then_some((
+                    !settings.pinned,
+                    settings.order.unwrap_or(u32::MAX),
+                    key.as_str(),
+                    is_home,
+                    project,
+                ))
+            })
+            .collect();
+        if !entries.iter().any(|entry| entry.3) {
+            entries.push((false, u32::MAX, "", true, home));
+        }
+        entries.sort_unstable_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+        entries.into_iter().map(|entry| entry.4).collect()
     }
 
     /// What `project` has before anything is set for it: nothing, but Home is pinned.
@@ -2956,6 +3076,23 @@ fn apply_source(source: &str, loaded: &mut LoadedConfig) {
             ),
         }
     }
+    for area in [UiTextArea::Sidebar, UiTextArea::Interface] {
+        if let Some(section) = table(&document, area.table(), loaded)
+            && let Some(value) = section.get("text_size")
+        {
+            match number(value).filter(|value| {
+                valid_number(*value, MIN_UI_TEXT_SIZE.into(), MAX_UI_TEXT_SIZE.into())
+            }) {
+                Some(size) => *loaded.ui_text_sizes.get_mut(area) = size as f32,
+                None => invalid(
+                    loaded,
+                    &format!("{}.text_size", area.table()),
+                    "a finite number from 11 through 20",
+                    "configuration",
+                ),
+            }
+        }
+    }
     if let Some(chat) = table(&document, "chat", loaded) {
         if let Some(value) = chat.get("text_size") {
             match number(value).filter(|value| {
@@ -3088,7 +3225,7 @@ fn apply_source(source: &str, loaded: &mut LoadedConfig) {
                 None => invalid(
                     loaded,
                     "notifications.sound",
-                    "\"off\", \"default\" or a Windows or macOS sound name",
+                    "\"off\", \"default\", \"compi\" or a Windows or macOS sound name",
                     "configuration",
                 ),
             }
@@ -4374,11 +4511,19 @@ mod tests {
             sound: NotificationSound::Reminder,
             focused_pane_after: 0,
         };
-        loaded.save_notification_settings(changed).unwrap();
-        assert_eq!(
-            load(Some(&path), FontOverrides::default()).notifications,
-            changed
-        );
+        for changed in [
+            changed,
+            NotificationSettings {
+                sound: NotificationSound::Compi,
+                ..changed
+            },
+        ] {
+            loaded.save_notification_settings(changed).unwrap();
+            assert_eq!(
+                load(Some(&path), FontOverrides::default()).notifications,
+                changed
+            );
+        }
         assert!(fs::read_to_string(&path).unwrap().contains("# retain me"));
 
         let invalid = parse(
@@ -4417,6 +4562,7 @@ mod tests {
         // A configuration shared between systems keeps either system's sound.
         assert_eq!(read("mail"), NotificationSound::Mail);
         assert_eq!(read("glass"), NotificationSound::Glass);
+        assert_eq!(read("compi").on_this_system(), NotificationSound::Compi);
         let (own, other) = if cfg!(target_os = "macos") {
             (NotificationSound::Glass, NotificationSound::Mail)
         } else {
@@ -4428,7 +4574,7 @@ mod tests {
             NotificationSound::Off.on_this_system(),
             NotificationSound::Off
         );
-        assert!(!NotificationSound::choices().contains(&other));
+        assert!(!NotificationSound::choices().any(|sound| sound == other));
     }
 
     #[test]
@@ -5009,6 +5155,63 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|message| message.contains("files.text_size"))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sidebar_and_interface_sizes_save_apart_and_reject_invalid_values() {
+        let root = std::env::temp_dir().join(format!(
+            "compi-ui-text-size-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.toml");
+        fs::write(&path, "version = 1\n[sidebar]\n# retain me\n").unwrap();
+
+        let mut loaded = load(Some(&path), FontOverrides::default());
+        assert_eq!(loaded.ui_text_sizes, UiTextSizes::default());
+        loaded
+            .save_ui_text_size(UiTextArea::Sidebar, Some(18.0))
+            .unwrap();
+        loaded
+            .save_ui_text_size(UiTextArea::Interface, Some(12.5))
+            .unwrap();
+        let reloaded = load(Some(&path), FontOverrides::default());
+        assert_eq!(
+            reloaded.ui_text_sizes,
+            UiTextSizes {
+                sidebar: 18.0,
+                interface: 12.5
+            }
+        );
+        assert!(fs::read_to_string(&path).unwrap().contains("# retain me"));
+        assert!(
+            loaded
+                .save_ui_text_size(UiTextArea::Sidebar, Some(MAX_UI_TEXT_SIZE + 1.0))
+                .is_err()
+        );
+        loaded.save_ui_text_size(UiTextArea::Sidebar, None).unwrap();
+        let reset = load(Some(&path), FontOverrides::default()).ui_text_sizes;
+        assert_eq!(
+            (reset.sidebar, reset.interface),
+            (DEFAULT_UI_TEXT_SIZE, 12.5)
+        );
+
+        let invalid = parse(
+            "version = 1\n[interface]\ntext_size = 40",
+            FontOverrides::default(),
+        );
+        assert_eq!(invalid.ui_text_sizes, UiTextSizes::default());
+        assert!(
+            invalid
+                .diagnostics
+                .iter()
+                .any(|message| message.contains("interface.text_size"))
         );
         fs::remove_dir_all(root).unwrap();
     }

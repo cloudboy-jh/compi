@@ -32,7 +32,9 @@ pub(in crate::gui) mod program_status;
 pub(in crate::gui) mod project_icon_picker;
 pub(in crate::gui) mod project_settings;
 pub(in crate::gui) mod prompt;
+pub(in crate::gui) mod rem_scope;
 pub(in crate::gui) mod remote;
+pub(in crate::gui) mod review;
 pub(in crate::gui) mod settings;
 mod settings_preview;
 pub(in crate::gui) mod sidebar;
@@ -1043,6 +1045,7 @@ impl CompiApp {
             project_icons: Default::default(),
             settings: settings::SettingsUi::default(),
             monitor: monitor::MonitorUi::default(),
+            review: review::ReviewUi::default(),
             browser: browser::BrowserUi::default(),
             chat: chat::ChatUi::new(),
             popup: None,
@@ -1327,6 +1330,7 @@ impl CompiApp {
                                 terminal_font: loaded.configured_font,
                                 chat_text_size: loaded.chat_text_size,
                                 file_text_size: loaded.file_text_size,
+                                ui_text_sizes: loaded.ui_text_sizes,
                                 diagnostics: loaded.diagnostics,
                             });
                         }
@@ -2340,6 +2344,7 @@ impl CompiApp {
                 terminal_font,
                 chat_text_size,
                 file_text_size,
+                ui_text_sizes,
                 diagnostics,
             } => {
                 self.pending_appearance_reload = Some((
@@ -2350,6 +2355,7 @@ impl CompiApp {
                     terminal_font,
                     chat_text_size,
                     file_text_size,
+                    ui_text_sizes,
                 ));
                 self.config_diagnostics = diagnostics;
                 self.global_warning =
@@ -4589,6 +4595,7 @@ impl CompiApp {
             Command::OpenQuickAppearance => self.open_quick_appearance(),
             Command::OpenSettings => self.open_settings(None, None, window, cx),
             Command::OpenMonitor => self.open_monitor(window, cx),
+            Command::OpenReview => self.open_review(window, cx),
             Command::OpenBrowser => self.open_browser(compi_protocol::BrowserContent::BLANK.into()),
             Command::OpenChat => {
                 self.open_chat(self.new_tab_agent(), window, cx);
@@ -5174,6 +5181,7 @@ impl CompiApp {
                         }
                         compi_protocol::PaneContent::Settings(_) => ("Settings".to_owned(), None),
                         compi_protocol::PaneContent::Monitor(_) => ("Monitor".to_owned(), None),
+                        compi_protocol::PaneContent::Review(_) => ("Review".to_owned(), None),
                         compi_protocol::PaneContent::Browser(browser) => {
                             (self.browser_title(&pane_id, &browser.url), None)
                         }
@@ -5479,6 +5487,7 @@ impl CompiApp {
             terminal_font,
             chat_text_size,
             file_text_size,
+            ui_text_sizes,
         )) = self.pending_appearance_reload.take()
         {
             self.sync_global_appearance(
@@ -5489,6 +5498,7 @@ impl CompiApp {
                 terminal_font,
                 chat_text_size,
                 file_text_size,
+                ui_text_sizes,
                 window,
             );
         }
@@ -5510,6 +5520,7 @@ impl CompiApp {
         self.prepare_content(window, cx);
         self.prepare_settings(window, cx);
         self.prepare_monitor(window, cx);
+        self.prepare_review(window, cx);
         self.prepare_browsers(window, cx);
         self.prepare_chats(window, cx);
         self.reconcile_keyboard_focus(window, cx);
@@ -5671,7 +5682,10 @@ impl CompiApp {
                     .min_h_0()
                     .min_w_0()
                     .when(self.sidebar_open, |row| {
-                        row.child(self.render_sidebar(window, cx))
+                        row.child(self.scaled(
+                            crate::config::UiTextArea::Sidebar,
+                            self.render_sidebar(window, cx),
+                        ))
                     })
                     .child(self.render_panes(cx)),
             )
@@ -5740,11 +5754,14 @@ impl CompiApp {
                 root.child(self.render_fps_overlay())
             })
             .when(self.overlay.is_some(), |root| {
-                root.child(if let Some(picker) = &self.add_project {
-                    self.animate_overlay(self.render_add_project(picker, window, cx), true)
-                } else {
-                    self.render_overlay(window, cx)
-                })
+                root.child(self.scaled(
+                    crate::config::UiTextArea::Interface,
+                    if let Some(picker) = &self.add_project {
+                        self.animate_overlay(self.render_add_project(picker, window, cx), true)
+                    } else {
+                        self.render_overlay(window, cx)
+                    },
+                ))
             })
             .when_some(
                 self.drag_position
@@ -7650,7 +7667,7 @@ impl CompiApp {
             cx.notify();
             return;
         }
-        if self.drag_monitor_column(event.position.x) {
+        if self.drag_monitor_column(event.position.x) || self.drag_files_sidebar(event.position.x) {
             cx.stop_propagation();
             cx.notify();
             return;
@@ -7744,7 +7761,7 @@ impl CompiApp {
             cx.notify();
             return;
         }
-        if self.finish_monitor_column_drag() {
+        if self.finish_monitor_column_drag() || self.finish_files_sidebar_drag() {
             cx.notify();
             return;
         }

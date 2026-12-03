@@ -1,6 +1,6 @@
 # Review view (design draft)
 
-Status: in discussion (started 2026-11-23). Nothing here is built. Product order lives in the vault's `feat and bugs.md`.
+Status: step 1 built on `main`'s next batch (2026-12-02, protocol 47, workspace format 12): the commit list per project, chat and trailer credit, Mark reviewed, palette and Ctrl+Shift+Alt+R (Cmd+Alt+R), the project heading's menu, `compi review` and `compi review list`, and Review in a new thread's Open here list. Still to build: terminal credit and **you**, task cards (Goal · Result · Checks), the project line's one diff across commits, reflog events, and the range picker. Product order lives in the vault's `feat and bugs.md`.
 
 ## Problem
 
@@ -32,6 +32,7 @@ The agent mark sits beside the icon: the icon says what happened, the mark says 
 - Palette **Review**, a shortcut, `compi review`: every project.
 - From inside a project: that project, with an **All projects** switch.
 - Terminal first: opens in place of the focused terminal, like Monitor. Chat first: opens beside the focused chat.
+- A new thread's **Open here** list gains **Review**, after Changes: Terminal, Files, Changes, Review, Browser, Monitor, Settings, one row each (decided 2026-12-02).
 
 ## Which agent made a commit
 
@@ -43,7 +44,7 @@ Three sources, most certain first:
 
 A commit from a Compi terminal with no agent running shows **you**. Anything else unmatched shows no mark; the view never guesses. Per-turn file snapshots are not needed for this list.
 
-`compi review --json` gives agents the same list with credit, so an agent in a terminal can ask what is unreviewed or summarize its own work.
+`compi review list` (JSON when piped or with `--json`) gives agents the same list with credit, so an agent in a terminal can ask what is unreviewed or summarize its own work. `compi review` opens the pane, like `compi monitor`.
 
 ## Diff view additions
 

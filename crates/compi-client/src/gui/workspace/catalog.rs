@@ -785,6 +785,7 @@ impl CompiApp {
         terminal_font: crate::config::FontSettings,
         chat_text_size: f32,
         file_text_size: Option<f32>,
+        ui_text_sizes: crate::config::UiTextSizes,
         window: &mut Window,
     ) {
         // The family and size follow live; line height and fallbacks do not.
@@ -800,6 +801,7 @@ impl CompiApp {
             && !font_size_changed
             && !chat_text_size_changed
             && !file_text_size_changed
+            && self.config.ui_text_sizes == ui_text_sizes
         {
             return;
         }
@@ -809,6 +811,7 @@ impl CompiApp {
         }
         // Files pick their typography up when they next draw (`prepare_content`).
         self.config.file_text_size = file_text_size;
+        self.config.ui_text_sizes = ui_text_sizes;
         self.config.configured_appearance = appearance.clone();
         self.config.theme_favorites = favorites;
         self.config.ui_font = ui_font;
@@ -889,6 +892,7 @@ impl CompiApp {
                         self.config.configured_font.clone(),
                         self.config.chat_text_size,
                         self.config.file_text_size,
+                        self.config.ui_text_sizes,
                         target_window,
                     );
                     target_cx.notify();
@@ -1394,14 +1398,14 @@ impl CompiApp {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .p(px(THEME_LIST_PADDING))
+            .p(ui_rems(THEME_LIST_PADDING))
             .border_b_1()
             .border_color(color(colors.border))
             .child(
                 div()
                     .relative()
                     .flex_1()
-                    .min_w(px(120.0))
+                    .min_w(ui_rems(120.0))
                     .child(
                         gpui_component::input::Input::new(search)
                             .appearance(true)
@@ -1436,8 +1440,8 @@ impl CompiApp {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .text_size(px(UI_SMALL_TEXT_SIZE))
-                    .line_height(px(UI_SMALL_LINE_HEIGHT))
+                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                    .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
                     .text_color(muted)
                     .when(locked, |notes| notes.child("Colors are fixed by --theme."))
                     .when(override_note && !locked, |notes| {
@@ -1462,8 +1466,8 @@ impl CompiApp {
             settings_card(&colors)
                 .p_4()
                 .gap_4()
-                .text_size(px(UI_SMALL_TEXT_SIZE))
-                .line_height(px(UI_SMALL_LINE_HEIGHT))
+                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
                 .child(settings_group_label("Selected theme attribution", &colors))
                 .child(attribution.attribution().to_owned())
                 .child(settings_group_label("Bundled theme licenses", &colors))
@@ -1507,10 +1511,10 @@ impl CompiApp {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(THEME_ROW_GAP))
+                        .gap(ui_rems(THEME_ROW_GAP))
                         .child(
                             settings_group_label(group.label, &colors)
-                                .h(px(THEME_GROUP_LABEL_HEIGHT))
+                                .h(ui_rems(THEME_GROUP_LABEL_HEIGHT))
                                 .flex()
                                 .items_end(),
                         )
@@ -1531,8 +1535,8 @@ impl CompiApp {
         let rows = div()
             .relative()
             .min_w_0()
-            .when(terminal_page, |area| area.flex_1().min_h(px(120.0)))
-            .when(!terminal_page, |area| area.h(px(THEME_LIST_HEIGHT)))
+            .when(terminal_page, |area| area.flex_1().min_h(ui_rems(120.0)))
+            .when(!terminal_page, |area| area.h(ui_rems(THEME_LIST_HEIGHT)))
             // GPUI hands a wheel to every scroll under the pointer, so the page would
             // scroll along with the list. The list keeps the wheel while it has room to
             // move; past either end the page takes it.
@@ -1550,9 +1554,9 @@ impl CompiApp {
                     .track_scroll(list)
                     // Room for a row's ring on every edge, and on the right for the
                     // scrollbar.
-                    .pl(px(THEME_LIST_PADDING))
-                    .py(px(THEME_LIST_PADDING))
-                    .pr(px(THEME_LIST_PADDING + THEME_LIST_SCROLLBAR))
+                    .pl(ui_rems(THEME_LIST_PADDING))
+                    .py(ui_rems(THEME_LIST_PADDING))
+                    .pr(ui_rems(THEME_LIST_PADDING + THEME_LIST_SCROLLBAR))
                     .child(content),
             )
             .child(
@@ -1681,7 +1685,7 @@ impl CompiApp {
         let star = div()
             .id(("theme-star", index))
             .flex_none()
-            .size(px(20.0))
+            .size(ui_rems(20.0))
             .flex()
             .items_center()
             .justify_center()
@@ -1720,11 +1724,11 @@ impl CompiApp {
             .relative()
             .w_full()
             .min_w_0()
-            .h(px(THEME_ROW_HEIGHT))
+            .h(ui_rems(THEME_ROW_HEIGHT))
             .px_3()
             .flex()
             .items_center()
-            .gap(px(10.0))
+            .gap(ui_rems(10.0))
             .rounded_lg()
             .bg(material_color(own.background, 1.0))
             .text_color(color(own.foreground))
@@ -1757,13 +1761,13 @@ impl CompiApp {
                 line.child(
                     div()
                         .flex_none()
-                        .px(px(7.0))
+                        .px(ui_rems(7.0))
                         .rounded_full()
                         .border_1()
                         .border_color(accent)
                         .text_color(accent)
-                        .text_size(px(11.0))
-                        .line_height(px(16.0))
+                        .text_size(ui_rems(11.0))
+                        .line_height(ui_rems(16.0))
                         .child("Current"),
                 )
             })
@@ -1771,7 +1775,7 @@ impl CompiApp {
             .child(
                 div()
                     .flex_none()
-                    .size(px(16.0))
+                    .size(ui_rems(16.0))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1793,7 +1797,7 @@ impl CompiApp {
                 line.child(
                     div()
                         .absolute()
-                        .top(px(-above))
+                        .top(ui_rems(-above))
                         .left_0()
                         .right_0()
                         .bottom_0()
@@ -1858,6 +1862,7 @@ impl CompiApp {
                 .flex()
                 .items_center()
                 .gap_2()
+                .text_size(ui_rems(UI_BODY_TEXT_SIZE))
                 .border_t_1()
                 .border_color(color(colors.border))
                 .bg(color(colors.surface))
@@ -1868,7 +1873,7 @@ impl CompiApp {
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .text_size(px(UI_SMALL_TEXT_SIZE))
+                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                         .text_color(color(modal_text_color(colors.muted, &colors)))
                         .child(status),
                 )
@@ -2163,16 +2168,16 @@ pub(super) fn theme_swatch(theme: &ThemeDefinition, compact: bool) -> [AnyElemen
             move |bounds, _, window, _| crate::gui::brand::paint(bounds, accent, window),
         )
         .flex_none()
-        .size(px(16.0))
+        .size(ui_rems(16.0))
         .into_any_element(),
         div()
             .flex_none()
             .flex()
-            .gap(px(3.0))
+            .gap(ui_rems(3.0))
             .children(
                 theme.terminal().ansi[1..=dots]
                     .iter()
-                    .map(|&tint| div().size(px(6.0)).rounded_full().bg(color(tint))),
+                    .map(|&tint| div().size(ui_rems(6.0)).rounded_full().bg(color(tint))),
             )
             .into_any_element(),
     ]
@@ -2184,7 +2189,7 @@ pub(super) fn half_mark(theme: &ThemeDefinition) -> AnyElement {
     let tint = color(theme.colors().muted);
     div()
         .flex_none()
-        .size(px(16.0))
+        .size(ui_rems(16.0))
         .flex()
         .items_center()
         .justify_center()
@@ -2214,7 +2219,7 @@ pub(super) fn half_mark(theme: &ThemeDefinition) -> AnyElement {
                     }
                 },
             )
-            .size(px(12.0)),
+            .size(ui_rems(12.0)),
         )
         .into_any_element()
 }

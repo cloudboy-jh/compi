@@ -74,6 +74,7 @@ pub(super) const fn view_label(content: &PaneContent) -> &'static str {
         PaneContent::Monitor(_) => "Monitor",
         PaneContent::Browser(_) => "Browser",
         PaneContent::Chat(_) => "Chat",
+        PaneContent::Review(_) => "Review",
     }
 }
 
@@ -241,6 +242,7 @@ impl CompiApp {
         self.move_content_pane(from, to, cx);
         self.move_settings_pane(from, to, cx);
         self.move_monitor_pane(from, to, cx);
+        self.move_review_pane(from, to);
     }
 
     /// Cmd/Ctrl+Shift+E: the focused terminal flips between its view and its shell;

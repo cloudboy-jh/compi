@@ -126,6 +126,12 @@ gpui_kit_assets::icon_assets!(
         Trash,
         CornerDownLeft,
         Monitor,
+        GitCommitHorizontal,
+        GitMerge,
+        Tag,
+        Undo2,
+        Pencil,
+        CloudUpload,
     ]
 );
 
@@ -424,6 +430,8 @@ pub(super) struct Control {
     tab_stop: bool,
     /// The menu this button opened is showing: its tooltip would cover the menu.
     menu_open: bool,
+    /// Narrows to its container, the label ending in "…" with the whole label as tooltip.
+    shrink: bool,
     on_click: Option<ClickHandler>,
     /// A second icon and label after the label, with the same text.
     trailing: Option<(Icon, SharedString)>,
@@ -464,6 +472,7 @@ impl Control {
             quiet: false,
             tab_stop: true,
             menu_open: false,
+            shrink: false,
             on_click: None,
             trailing: None,
         }
@@ -518,6 +527,14 @@ impl Control {
     /// Hides the tooltip while the menu this button opened is showing.
     pub(super) fn menu_open(mut self, open: bool) -> Self {
         self.menu_open = open;
+        self
+    }
+
+    /// Lets the button narrow to fit its container, down to nothing, instead of keeping
+    /// its label's width: for labels that come from elsewhere and can be long. A cut
+    /// label shows whole in the tooltip.
+    pub(super) fn shrink(mut self) -> Self {
+        self.shrink = true;
         self
     }
 
@@ -577,7 +594,10 @@ impl RenderOnce for Control {
             .tab_stop(self.tab_stop)
             .selected(self.selected)
             .disabled(self.disabled.is_some())
-            .loading(self.loading);
+            .loading(self.loading)
+            .when(self.shrink, |button| {
+                button.flex_shrink_1().min_w_0().max_w_full()
+            });
         if self.selected || self.quiet {
             button = button.toggled(self.selected);
         }
@@ -655,9 +675,9 @@ impl RenderOnce for Control {
             });
         }
         // The title is the tooltip; a label that already says it needs one only to
-        // explain, to name a key or to give a reason.
+        // explain, to name a key or to give a reason, or when it may be cut.
         let title = self.tooltip.or_else(|| {
-            (self.detail.is_some() || self.key.is_some() || self.disabled.is_some())
+            (self.shrink || self.detail.is_some() || self.key.is_some() || self.disabled.is_some())
                 .then(|| self.label.clone())
                 .flatten()
         });
@@ -667,6 +687,9 @@ impl RenderOnce for Control {
         div()
             .id(self.id)
             .flex_none()
+            .when(self.shrink, |wrapper| {
+                wrapper.flex_shrink_1().min_w_0().max_w_full()
+            })
             .flex()
             .items_center()
             .child(button)
@@ -678,7 +701,8 @@ impl RenderOnce for Control {
 
 /// A switch between options in one bordered strip: `options` are controls (from
 /// [`text_button`] or [`icon_button`]), the current one [`Control::selected`]. 24 px
-/// tall, the header size, around 20 px options.
+/// tall, the header size, around 20 px options. Narrower than its options, it narrows
+/// to its container, cutting their labels, instead of running past it.
 pub(super) fn segmented(
     id: impl Into<ElementId>,
     options: impl IntoIterator<Item = Control>,
@@ -701,18 +725,21 @@ impl RenderOnce for Segmented {
         div()
             .id(self.id)
             .flex_none()
+            .min_w_0()
+            .max_w_full()
             .flex()
             .items_center()
-            .h(px(ControlSize::Header.height()))
+            .h(ui_rems(ControlSize::Header.height()))
             .p(px(1.0))
             .gap(px(1.0))
-            .rounded(px(CONTROL_RADIUS))
+            .rounded(ui_rems(CONTROL_RADIUS))
             .border_1()
             .border_color(color(colors.border))
             .children(self.options.into_iter().map(|mut option| {
                 option.variant = Variant::Ghost;
                 option.size = ControlSize::Row;
                 option.quiet = !option.selected;
+                option.shrink = true;
                 option
             }))
     }
@@ -787,7 +814,7 @@ impl RenderOnce for CheckControl {
             .checked(self.checked)
             .with_size(Size::XSmall)
             .disabled(self.disabled.is_some())
-            .text_size(px(self.size.text_size()));
+            .text_size(ui_rems(self.size.text_size()));
         if let Some(on_toggle) = self.on_toggle {
             check = check.on_click(move |checked, window, cx| {
                 cx.stop_propagation();
@@ -798,7 +825,7 @@ impl RenderOnce for CheckControl {
         div()
             .id(self.id)
             .flex_none()
-            .h(px(self.size.height()))
+            .h(ui_rems(self.size.height()))
             .px_1()
             .flex()
             .items_center()
@@ -864,7 +891,7 @@ impl RenderOnce for SwitchControl {
         div()
             .id(self.id)
             .flex_none()
-            .h(px(ControlSize::Header.height()))
+            .h(ui_rems(ControlSize::Header.height()))
             .flex()
             .items_center()
             .child(control)
@@ -878,6 +905,7 @@ pub(super) fn highlight(highlighted: bool, child: impl IntoElement, cx: &App) ->
     div()
         .relative()
         .flex_none()
+        .max_w_full()
         .child(child)
         .when(highlighted, |wrapper| {
             wrapper.child(
@@ -887,7 +915,7 @@ pub(super) fn highlight(highlighted: bool, child: impl IntoElement, cx: &App) ->
                     .left(px(-2.0))
                     .right(px(-2.0))
                     .bottom(px(-2.0))
-                    .rounded(px(CONTROL_RADIUS + 2.0))
+                    .rounded(ui_rems(CONTROL_RADIUS + 2.0))
                     .border_2()
                     .border_color(color(colors.accent)),
             )
@@ -934,9 +962,9 @@ impl RenderOnce for Chip {
             color(background),
         )
         .with_size(Size::XSmall)
-        .rounded(px(CONTROL_RADIUS))
+        .rounded(ui_rems(CONTROL_RADIUS))
         .flex_none()
-        .text_size(px(UI_MICRO_TEXT_SIZE))
+        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
         .child(self.label)
     }
 }
@@ -1002,7 +1030,7 @@ pub(super) fn spinner_at(style: SpinnerStyle, tint: gpui::Hsla, size: f32) -> An
         },
     )
     .flex_none()
-    .size(px(size))
+    .size(ui_rems(size))
     .into_any_element()
 }
 
@@ -1014,7 +1042,7 @@ pub(super) fn spinner_still(style: SpinnerStyle, tint: gpui::Hsla, size: f32) ->
         move |bounds, _, window, _| paint_spinner(style, 0, tint, bounds, window),
     )
     .flex_none()
-    .size(px(size))
+    .size(ui_rems(size))
     .into_any_element()
 }
 
@@ -1519,6 +1547,7 @@ impl PopoverControl {
 impl RenderOnce for PopoverControl {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let focus = popup_focus(&self.id, window, cx);
+        let rem = window.rem_size();
         let content = self.content.filter(|_| self.open);
         kit_popover(
             self.id,
@@ -1533,9 +1562,20 @@ impl RenderOnce for PopoverControl {
             popover.trigger_style(StyleRefinement::default().w_full())
         })
         .when_some(content, |popover, content| {
-            popover.child(popup_keys(&focus, self.on_key).child(content))
+            popover.child(popup_keys(&focus, self.on_key).child(at_rem(rem, content)))
         })
     }
+}
+
+/// `content` of a popup at `rem`, the rem where its trigger is: a popup draws after
+/// the rest of the window, outside any part scaled to its own text size (Settings, a
+/// chat), and would otherwise lose that size.
+fn at_rem(rem: Pixels, content: impl IntoElement) -> AnyElement {
+    super::workspace::rem_scope::WithRemSize {
+        rem,
+        child: content.into_any_element(),
+    }
+    .into_any_element()
 }
 
 /// Draws an option's mark beside its label; `true` in the closed control.
@@ -1714,20 +1754,20 @@ impl RenderOnce for Select {
             div()
                 .when(self.full_width, |trigger| trigger.w_full())
                 .when(!self.full_width, |trigger| {
-                    trigger.flex_none().max_w(px(POPUP_MAX_WIDTH))
+                    trigger.flex_none().max_w(ui_rems(POPUP_MAX_WIDTH))
                 })
-                .h(px(ControlSize::Header.height()))
+                .h(ui_rems(ControlSize::Header.height()))
                 .px_2()
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .rounded(px(CONTROL_RADIUS))
+                .rounded(ui_rems(CONTROL_RADIUS))
                 .border_1()
                 .border_color(color(if ring { colors.accent } else { colors.border }))
                 .bg(color(palette.outline[0]))
                 .hover(move |style| style.bg(color(palette.outline[1])))
                 .cursor_pointer()
-                .text_size(px(UI_SMALL_TEXT_SIZE))
+                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                 .text_color(color(palette.outline_text))
                 .children(
                     current
@@ -1750,9 +1790,10 @@ impl RenderOnce for Select {
                 )
                 .child(glyph(IconName::ChevronDown, color(palette.outline_text)))
                 .into_any_element();
+        let rem = window.rem_size();
         let content = self
             .open
-            .then(|| self.render_list(&focus, palette, window, cx));
+            .then(|| at_rem(rem, self.render_list(&focus, palette, window, cx)));
         kit_popover(
             self.id,
             trigger,
@@ -1860,13 +1901,13 @@ impl Select {
             let list = list.clone();
             div()
                 .id(index)
-                .min_h(px(ControlSize::Header.height()))
+                .min_h(ui_rems(ControlSize::Header.height()))
                 .px_2()
                 .py_0p5()
                 .flex()
                 .items_center()
                 .gap_2()
-                .rounded(px(CONTROL_RADIUS))
+                .rounded(ui_rems(CONTROL_RADIUS))
                 .when(option.disabled, |row| row.opacity(0.55))
                 .when(!option.disabled, |row| {
                     row.when(index == highlight, |row| row.bg(color(palette.ghost_hover)))
@@ -1886,7 +1927,7 @@ impl Select {
                 })
                 .child(
                     div()
-                        .w(px(12.0))
+                        .w(ui_rems(12.0))
                         .flex_none()
                         .when(selected == Some(index), |mark| {
                             mark.child(glyph(IconName::Check, color(palette.popup_text)))
@@ -1907,7 +1948,7 @@ impl Select {
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(UI_SMALL_TEXT_SIZE))
+                                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                                 .text_color(color(palette.popup_text))
                                 .child(option.label.clone()),
                         )
@@ -1915,7 +1956,7 @@ impl Select {
                             text.child(
                                 div()
                                     .truncate()
-                                    .text_size(px(UI_MICRO_TEXT_SIZE))
+                                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                                     .text_color(color(palette.popup_muted))
                                     .child(detail),
                             )
@@ -1925,9 +1966,9 @@ impl Select {
         popup_keys(focus, Some(on_key)).child(
             div()
                 .id(child_id(&self.id, "options"))
-                .min_w(px(160.0))
-                .max_w(px(POPUP_MAX_WIDTH))
-                .max_h(px(POPUP_MAX_HEIGHT))
+                .min_w(ui_rems(160.0))
+                .max_w(ui_rems(POPUP_MAX_WIDTH))
+                .max_h(ui_rems(POPUP_MAX_HEIGHT))
                 .overflow_y_scroll()
                 .track_scroll(&scroll)
                 .flex()
@@ -2049,7 +2090,13 @@ fn popup_menu_item(item: &MenuItem) -> PopupMenuItem {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_none().size(px(8.0)).rounded_full().bg(swatch))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(ui_rems(8.0))
+                            .rounded_full()
+                            .bg(swatch),
+                    )
                     .child(body),
                 None => body,
             }
@@ -2516,6 +2563,13 @@ mod tests {
             IconName::Monitor,
             IconName::Sun,
             IconName::Moon,
+            IconName::GitCommitHorizontal,
+            IconName::GitMerge,
+            IconName::Tag,
+            IconName::Undo2,
+            IconName::Pencil,
+            IconName::CloudUpload,
+            IconName::ArrowUp,
         ] {
             let path = icon.path();
             assert!(

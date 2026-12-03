@@ -66,6 +66,34 @@ pub(in crate::gui) enum NoticeKind {
     Note,
 }
 
+/// A manual preview never changes what actual notifications play.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SoundPreview {
+    Selected,
+    NeedsYou,
+    Finished,
+}
+
+pub(super) const COMPI_PREVIEWS: [(&str, SoundPreview); 2] = [
+    ("Play Needs you", SoundPreview::NeedsYou),
+    ("Play Finished", SoundPreview::Finished),
+];
+
+impl SoundPreview {
+    /// Compi has its own two preview buttons; Off has no selected sound to play.
+    pub(super) fn offers_selected(sound: NotificationSound) -> bool {
+        !matches!(sound, NotificationSound::Off | NotificationSound::Compi)
+    }
+
+    fn resolve(self, selected: NotificationSound) -> (NotificationSound, bool) {
+        match self {
+            Self::Selected => (selected, false),
+            Self::NeedsYou => (NotificationSound::Compi, false),
+            Self::Finished => (NotificationSound::Compi, true),
+        }
+    }
+}
+
 /// What a notification opens: a terminal, or the pane holding a chat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::gui) enum NoticeTarget {
@@ -103,7 +131,7 @@ pub(in crate::gui) struct NotificationsUi {
     /// What the last test did, for Settings.
     test_result: Option<String>,
     /// What the last Play did, for Settings.
-    sound_result: Option<String>,
+    sound_result: Option<(NotificationSound, String)>,
     os_status: RefCell<Option<(Instant, OsStatus)>>,
     /// The last key press, click or scroll in this window.
     last_input: Instant,
@@ -194,10 +222,14 @@ fn sound_in_compi(wants_sound: bool, in_app: bool, system_sound: bool) -> bool {
     wants_sound && in_app && !system_sound
 }
 
-/// What a notification's sound or Play did, for Settings.
-fn sound_line(sound: NotificationSound, played: Result<SoundPlayed, String>) -> String {
-    let name = sound.on_this_system().label().to_lowercase();
-    match played {
+/// Plays the requested cue once and reports what happened, including system quiet checks.
+fn play_sound_line(sound: NotificationSound, finished: bool) -> String {
+    let name = match sound {
+        NotificationSound::Compi if finished => "Finished",
+        NotificationSound::Compi => "Needs you",
+        _ => sound.on_this_system().label(),
+    };
+    match os_notifications::play_sound(sound, finished) {
         Ok(SoundPlayed::Played) => format!("Played the {name} sound"),
         Ok(SoundPlayed::Handed) => format!(
             "Sent the {name} sound to {SYSTEM_NAME}; Focus or its notification sound setting can keep it quiet"
@@ -556,6 +588,7 @@ impl CompiApp {
     fn deliver(&mut self, notice: Notice, cx: &mut Context<Self>) -> String {
         let settings = self.config.notifications;
         let wants_sound = settings.sound != NotificationSound::Off;
+        let finished = notice.kind == NoticeKind::Finished;
         let active = self.active_compi(cx).is_some();
         let (in_app, os) = channels(settings.delivery, active);
         let mut outcome = Vec::new();
@@ -581,6 +614,7 @@ impl CompiApp {
                 title: notice.title.clone(),
                 body,
                 sound: settings.sound,
+                finished,
             });
             outcome.push(match submitted {
                 OsSubmit::Submitted => {
@@ -606,10 +640,7 @@ impl CompiApp {
             outcome.push("Shown in Compi".to_owned());
         }
         if sound_in_compi(wants_sound, in_app, system_sound) {
-            outcome.push(sound_line(
-                settings.sound,
-                os_notifications::play_sound(settings.sound),
-            ));
+            outcome.push(play_sound_line(settings.sound, finished));
         }
         outcome.join(". ")
     }
@@ -687,14 +718,18 @@ impl CompiApp {
         let shelf_height = window.viewport_size().height * 0.32;
         div()
             .absolute()
-            .right(px(12.0))
-            .bottom(px(12.0))
+            .right(ui_rems(12.0))
+            .bottom(ui_rems(12.0))
             .max_w(gpui::relative(0.9))
             .flex()
             .flex_col()
             .items_end()
             .gap_2()
-            .children(self.render_toasts(cx))
+            .children(
+                self.render_toasts(cx)
+                    .into_iter()
+                    .map(|toast| self.scaled(crate::config::UiTextArea::Interface, toast)),
+            )
             .when(self.overlay.is_none(), |corner| {
                 corner.child(self.render_image_previews(shelf_height, cx))
             })
@@ -829,8 +864,7 @@ impl CompiApp {
         )
     }
 
-    /// Sound: a dropdown (Off, or the system's notification sound) and Play, which plays
-    /// it the way a notification shown in Compi would.
+    /// The sound for actual notifications, with Play for a selected system sound.
     pub(super) fn render_notification_sound_row(
         &self,
         row: &RowCx,
@@ -839,15 +873,12 @@ impl CompiApp {
         let popup = Popup::NotificationSound;
         let action = SettingsAction::Select(popup);
         let current = self.config.notifications.sound;
-        let sounds = NotificationSound::choices();
         let focused = self.settings_focused(row, action);
         let open_row = row.clone();
         let select = controls::select(
             "notification-sound-select",
-            sounds
-                .iter()
-                .map(|sound| controls::select_option(sound.label())),
-            sounds.iter().position(|sound| *sound == current),
+            NotificationSound::choices().map(|sound| controls::select_option(sound.label())),
+            NotificationSound::choices().position(|sound| sound == current),
             focused && self.popup == Some(popup),
         )
         .placeholder(current.label())
@@ -865,25 +896,31 @@ impl CompiApp {
             cx.notify();
         }))
         .on_pick(cx.listener(move |this, index: &usize, _, cx| {
-            if let Some(sound) = sounds.get(*index) {
+            if let Some(sound) = NotificationSound::choices().nth(*index) {
                 let mut settings = this.config.notifications;
-                settings.sound = *sound;
+                settings.sound = sound;
                 this.set_notification_settings(settings, cx);
                 this.notifications.sound_result = None;
             }
             cx.notify();
         }));
-        let play = self.settings_button(row, 1, "Play", SettingsAction::PlayNotificationSound, cx);
         let control = div()
             .relative()
-            .flex_none()
+            .min_w_0()
             .flex()
+            .when(row.compact, |control| control.w_full().flex_wrap())
             .items_center()
             .gap_2()
             .child(select)
             .child(self.settings_focus_anchor(focused, cx))
-            .when(current != NotificationSound::Off, |control| {
-                control.child(play)
+            .when(SoundPreview::offers_selected(current), |control| {
+                control.child(self.settings_button(
+                    row,
+                    1,
+                    "Play",
+                    SettingsAction::PlayNotificationSound(SoundPreview::Selected),
+                    cx,
+                ))
             })
             .into_any_element();
         let setting = self.settings_row(
@@ -892,13 +929,19 @@ impl CompiApp {
             control,
             row.compact,
         );
-        let note =
-            self.notifications.sound_result.clone().or_else(|| {
-                (current.on_this_system() != current).then(|| format!(
-                "{} is a {OTHER_SYSTEM_NAME} sound, so {SYSTEM_NAME} plays its default sound.",
-                current.label()
-            ))
-            });
+        let note = match &self.notifications.sound_result {
+            Some((sound, result))
+                if *sound == current && SoundPreview::offers_selected(current) =>
+            {
+                Some(result.clone())
+            }
+            _ => (current.on_this_system() != current).then(|| {
+                format!(
+                    "{} is a {OTHER_SYSTEM_NAME} sound, so {SYSTEM_NAME} plays its default sound.",
+                    current.label()
+                )
+            }),
+        };
         match note {
             Some(note) => div()
                 .child(setting)
@@ -912,11 +955,57 @@ impl CompiApp {
         }
     }
 
+    pub(super) fn render_compi_sound_previews(
+        &self,
+        row: &RowCx,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let control =
+            div()
+                .min_w_0()
+                .flex()
+                .gap_2()
+                .when(row.compact, |control| control.w_full().flex_wrap())
+                .children(COMPI_PREVIEWS.into_iter().enumerate().map(
+                    |(index, (label, preview))| {
+                        self.settings_button(
+                            row,
+                            index,
+                            label,
+                            SettingsAction::PlayNotificationSound(preview),
+                            cx,
+                        )
+                    },
+                ))
+                .into_any_element();
+        let setting = self.settings_row(
+            row.title,
+            row_description(row.row).into(),
+            control,
+            row.compact,
+        );
+        match &self.notifications.sound_result {
+            Some((NotificationSound::Compi, result)) => div()
+                .child(setting)
+                .child(
+                    div()
+                        .pb_2()
+                        .child(self.item_detail(result.clone(), self.colors().muted)),
+                )
+                .into_any_element(),
+            _ => setting,
+        }
+    }
+
     /// Play: the notification sound now, through the same checks as a notification.
-    pub(super) fn play_notification_sound(&mut self, cx: &mut Context<Self>) {
-        let sound = self.config.notifications.sound;
-        let played = os_notifications::play_sound(sound);
-        self.notifications.sound_result = Some(format!("{}.", sound_line(sound, played)));
+    pub(super) fn play_notification_sound(
+        &mut self,
+        preview: SoundPreview,
+        cx: &mut Context<Self>,
+    ) {
+        let (sound, finished) = preview.resolve(self.config.notifications.sound);
+        let result = format!("{}.", play_sound_line(sound, finished));
+        self.notifications.sound_result = Some((sound, result));
         cx.notify();
     }
 
@@ -1033,8 +1122,9 @@ impl CompiApp {
             let target = notice.target.clone();
             div()
                 .id(("notification-toast", id as usize))
-                .w(px(300.0))
+                .w(ui_rems(300.0))
                 .max_w_full()
+                .text_size(ui_rems(UI_BODY_TEXT_SIZE))
                 .p_3()
                 .flex()
                 .items_start()
@@ -1055,7 +1145,7 @@ impl CompiApp {
                 }))
                 .child(
                     gpui_component::Icon::new(icon)
-                        .size(px(16.0))
+                        .size(ui_rems(16.0))
                         .text_color(color(tint)),
                 )
                 .child(
@@ -1064,7 +1154,7 @@ impl CompiApp {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(ui_rems(2.0))
                         .child(
                             div()
                                 .font_weight(FontWeight::MEDIUM)
@@ -1075,8 +1165,8 @@ impl CompiApp {
                         .when(!notice.message.is_empty(), |text| {
                             text.child(
                                 div()
-                                    .text_size(px(UI_SMALL_TEXT_SIZE))
-                                    .line_height(px(UI_SMALL_LINE_HEIGHT))
+                                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                                    .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
                                     .text_color(color(modal_text_color(colors.muted, &colors)))
                                     .child(notice.message.clone()),
                             )
@@ -1084,7 +1174,7 @@ impl CompiApp {
                         .when(!notice.place.is_empty(), |text| {
                             text.child(
                                 div()
-                                    .text_size(px(UI_MICRO_TEXT_SIZE))
+                                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                                     .text_color(color(modal_text_color(colors.muted, &colors)))
                                     .overflow_hidden()
                                     .text_ellipsis()
@@ -1255,6 +1345,28 @@ mod tests {
         assert_eq!(
             kind(Some(&one_blocked), &restarted, true, true),
             Some(NoticeKind::Attention)
+        );
+    }
+
+    #[test]
+    fn compi_sound_previews_do_not_depend_on_the_selected_sound() {
+        for selected in [
+            NotificationSound::Off,
+            NotificationSound::Glass,
+            NotificationSound::Compi,
+        ] {
+            assert_eq!(
+                SoundPreview::NeedsYou.resolve(selected),
+                (NotificationSound::Compi, false)
+            );
+            assert_eq!(
+                SoundPreview::Finished.resolve(selected),
+                (NotificationSound::Compi, true)
+            );
+        }
+        assert_eq!(
+            SoundPreview::Selected.resolve(NotificationSound::Glass),
+            (NotificationSound::Glass, false)
         );
     }
 

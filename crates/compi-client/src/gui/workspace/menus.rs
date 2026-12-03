@@ -69,6 +69,7 @@ impl PaneAction {
             Self::ShowSide => match facts.view {
                 Some("Settings") => "Show Settings",
                 Some("Monitor") => "Show Monitor",
+                Some("Review") => "Show Review",
                 Some("Browser") => "Show Browser",
                 _ => "Show Files",
             },
@@ -80,6 +81,7 @@ impl PaneAction {
             Self::CloseView => match facts.view {
                 Some("Settings") => "Close Settings",
                 Some("Monitor") => "Close Monitor",
+                Some("Review") => "Close Review",
                 Some("Browser") => "Close Browser",
                 _ => "Close Files",
             },
@@ -317,9 +319,10 @@ impl CompiApp {
                     None => folder.root.clone(),
                 }),
                 PaneContent::Chat(chat) => Some(chat.folder.clone()),
-                PaneContent::Settings(_) | PaneContent::Monitor(_) | PaneContent::Browser(_) => {
-                    None
-                }
+                PaneContent::Settings(_)
+                | PaneContent::Monitor(_)
+                | PaneContent::Browser(_)
+                | PaneContent::Review(_) => None,
             });
         if let Some(path) = shown
             && paths.iter().all(|(_, copied)| *copied != path)
@@ -977,10 +980,10 @@ impl CompiApp {
     pub(super) fn render_menus(&self, window: &Window, cx: &Context<Self>) -> Vec<AnyElement> {
         let mut menus = Vec::new();
         if let Some(menu) = &self.context_menu {
-            menus.push(menu.render());
+            menus.push(self.scaled(crate::config::UiTextArea::Interface, menu.render()));
         }
         if let Some(menu) = self.render_tab_menu(window, cx) {
-            menus.push(menu);
+            menus.push(self.scaled(crate::config::UiTextArea::Interface, menu));
         }
         menus
     }
@@ -1057,12 +1060,22 @@ impl CompiApp {
                         })
                         .when_some(groups_open, |item, highlight| {
                             item.child(
-                                div().absolute().top(px(-4.0)).right(px(-4.0)).child(
-                                    deferred(anchored().snap_to_window_with_margin(px(8.0)).child(
-                                        self.render_tab_menu_groups(&menu.tab_id, highlight, cx),
-                                    ))
-                                    .with_priority(gpui_base::POPUP_PRIORITY + 1),
-                                ),
+                                div()
+                                    .absolute()
+                                    .top(ui_rems(-4.0))
+                                    .right(ui_rems(-4.0))
+                                    .child(
+                                        deferred(
+                                            anchored().snap_to_window_with_margin(px(8.0)).child(
+                                                self.render_tab_menu_groups(
+                                                    &menu.tab_id,
+                                                    highlight,
+                                                    cx,
+                                                ),
+                                            ),
+                                        )
+                                        .with_priority(gpui_base::POPUP_PRIORITY + 1),
+                                    ),
                             )
                         })
                         .into_any_element(),
@@ -1187,7 +1200,7 @@ impl CompiApp {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_size(px(UI_MICRO_TEXT_SIZE))
+                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                             .text_color(detail)
                             .child(directory)
                     }))
@@ -1206,11 +1219,11 @@ impl CompiApp {
                 div()
                     .id(("tab-menu-pane-close", index))
                     .flex_none()
-                    .size(px(18.0))
+                    .size(ui_rems(18.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(3.0))
+                    .rounded(ui_rems(3.0))
                     .when(!lit, |button| {
                         button
                             .invisible()
@@ -1229,11 +1242,11 @@ impl CompiApp {
                 div()
                     .id(("tab-menu-pane-actions", index))
                     .flex_none()
-                    .size(px(18.0))
+                    .size(ui_rems(18.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(3.0))
+                    .rounded(ui_rems(3.0))
                     .hover(move |style| style.bg(text.opacity(0.16)))
                     .on_hover(cx.listener({
                         let sub_id = sub_id.clone();
@@ -1267,14 +1280,18 @@ impl CompiApp {
             )
             .when_some(open, |row, (pane_id, highlight)| {
                 row.child(
-                    div().absolute().top(px(-4.0)).right(px(-4.0)).child(
-                        deferred(
-                            anchored()
-                                .snap_to_window_with_margin(px(8.0))
-                                .child(self.render_tab_menu_actions(pane_id, *highlight, cx)),
-                        )
-                        .with_priority(gpui_base::POPUP_PRIORITY + 1),
-                    ),
+                    div()
+                        .absolute()
+                        .top(ui_rems(-4.0))
+                        .right(ui_rems(-4.0))
+                        .child(
+                            deferred(
+                                anchored()
+                                    .snap_to_window_with_margin(px(8.0))
+                                    .child(self.render_tab_menu_actions(pane_id, *highlight, cx)),
+                            )
+                            .with_priority(gpui_base::POPUP_PRIORITY + 1),
+                        ),
                 )
             })
             .into_any_element()
@@ -1360,7 +1377,9 @@ impl CompiApp {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.pick_tab_menu_group(&tab_id, run_pick.clone(), window, cx);
                 }))
-                .children(tint.map(|tint| div().flex_none().size(px(8.0)).rounded_full().bg(tint)))
+                .children(
+                    tint.map(|tint| div().flex_none().size(ui_rems(8.0)).rounded_full().bg(tint)),
+                )
                 .child(controls::menu_item_body(label.into(), None, None, cx))
             });
         controls::menu_surface(cx)

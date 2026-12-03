@@ -164,6 +164,7 @@ impl CompiApp {
                 PaneContent::Browser(_) => {
                     "Browser has no folder; select a terminal or a files pane"
                 }
+                PaneContent::Review(_) => "Review has no folder; select a terminal or a files pane",
                 PaneContent::Settings(_) | PaneContent::Files(_) | PaneContent::Chat(_) => {
                     "Settings has no folder; select a terminal or a files pane"
                 }

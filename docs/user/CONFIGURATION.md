@@ -56,6 +56,16 @@ Terminal presets include the platform default, JetBrains Mono, IBM Plex Mono, an
 text_size = 15 # 8 through 32; unset follows font.size
 ```
 
+**Settings → Appearance → Fonts → Interface size** and **Sidebar size** size the rest of the window with −, + and **Reset**, in every window. Sidebar size covers the sidebar's text, icons, cards and footer; its width stays where you drag it. Interface size covers Settings, the Files and diff tab strips and headers, dialogs, menus, the palette and notification cards. Pop-up lists follow the area they open from. Both are saved as `text_size` (11 through 20, default 14); Reset removes the key.
+
+```toml
+[sidebar]
+text_size = 14 # 11 through 20
+
+[interface]
+text_size = 14 # 11 through 20
+```
+
 ## Chat
 
 **Settings → General** holds **New tabs** and **Default agent**, **Settings → Agents** each agent's card and how agents ask before running tools, and **Settings → Chat** how the conversation looks and behaves; the model, thinking level and mode are picked in each chat's model picker. A change made in Settings applies to every open window.
@@ -211,9 +221,13 @@ sidebar = true  # dot on sidebar cards, state at the start of the palette status
 delivery = "automatic"  # "automatic" (in Compi while it is active, else from the system), "in_app", "os" or "both"
 attention = true        # a program is blocked on you: a permission, a question or a sign-in
 finished = false        # a program reports its work done
-sound = "off"           # or "default"; Windows: "message", "mail", "reminder", "text_message"; macOS: "basso", "blow", "bottle", "frog", "funk", "glass", "hero", "morse", "ping", "pop", "purr", "sosumi", "submarine", "tink". Once per notification, unless the system is quiet; the other system's sounds play the default
+sound = "off"           # or "compi" (different cues for Needs you and Finished), "default", or a system sound
 focused_pane_after = 30 # seconds without a key press, click or scroll in Compi before the pane you're in notifies too; 0 never, at most 3600
 ```
+
+**Compi** uses two soft rising notes when a program needs you and one lower, settling tone when it finishes. You can preview both in Settings without turning on **Finished** notifications. Windows also offers `message`, `mail`, `reminder` and `text_message`; macOS offers `basso`, `blow`, `bottle`, `frog`, `funk`, `glass`, `hero`, `morse`, `ping`, `pop`, `purr`, `sosumi`, `submarine` and `tink`. A sound from the other platform plays the system default.
+
+Compi’s cues stay silent if Windows cannot report Do Not Disturb (including Windows 10); use a system sound there. On macOS, **Automatic** lets Notification Center play the cue when Compi is in the background. **In-app only** stays silent in the background for Compi cues rather than bypassing Focus.
 
 ## Closing tabs and panes
 

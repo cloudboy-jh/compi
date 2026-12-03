@@ -34,6 +34,7 @@ const GROUPS: &[(&str, &[&str])] = &[
         "Views",
         &[
             "files", "edit", "notes", "diff", "browse", "chat", "threads", "settings", "monitor",
+            "review",
         ],
     ),
     ("Palette", &["command"]),
@@ -557,6 +558,22 @@ const CATALOGUE: &[Entry] = &[
         summary: "Quit a process, asking first",
         detail: "Ask a process of the daemon's host (or --source host|wsl:NAME) to quit, as Monitor's Quit does: SIGTERM, or on Windows a close request to its windows. --force ends it at once (SIGKILL, or TerminateProcess), and unsaved work in it is lost. Asks first, naming the process and whether it runs in a Compi terminal; without a terminal to ask on it exits 4 with confirmation_required, and there is no bypass. The daemon signals only the process the PID named when it was looked up, never its group. Prints what was sent; --json returns {source, pid, start_time, name, force, outcome}. Exits 1 with no_process (no such PID), process_gone (it exited, or the PID was reused, first), permission_denied, no_window (Windows: nothing to close; use --force) or refused (the daemon will not signal it, with the reason); 2 with unknown_source for an unknown source; 4 with cancelled when the answer is not yes.",
         example: "compi monitor quit 4120",
+    },
+    Entry {
+        command: "review",
+        action: None,
+        usage: "review [PROJECT]",
+        summary: "Show Review in the terminal's pane",
+        detail: "Show Review in the selected terminal's own pane, in place of the shell, which keeps running underneath at its size; Cmd/Ctrl+Shift+E or Esc returns to it. Review lists each project's commits since you last reviewed it (the last 7 days for a project never reviewed), newest first, with the agent that made each, its message, short ID, age and lines added and removed, and the project's uncommitted work on top; Mark reviewed on a project's line clears it. PROJECT is a project's name (the one you gave it, else its folder's; Home for Home) or folder, or . for the project holding the shell's directory; without it, Review shows every project. A PROJECT that names none exits 3 with unknown_project and the project names. From a Review pane (--pane), that pane changes project. review list prints the same list with no window.",
+        example: "compi review compi",
+    },
+    Entry {
+        command: "review",
+        action: Some("list"),
+        usage: "review list [PROJECT]",
+        summary: "Print each project's commits since you last reviewed it, with the agent that made each",
+        detail: "Print, with no window, each project's commits since it was last marked reviewed (the last 7 days for a project never reviewed), newest first: a line per project with its name, branch, commits not pushed, commit count and lines added and removed, then a table of the agent that made each commit (blank when unknown), its short ID, age, lines and message, with uncommitted work first and a row where the commits already pushed begin. Projects with nothing new fold into one line at the end; folders outside Git are left out. PROJECT picks one project as compi review does. --json (also used when piped) returns the protocol's list of {project, state}: state.type is read (with repo, branch, head, upstream, ahead, reviewed, commits, truncated and uncommitted), not_repository or failed (with message); each commit has id, short, time (Unix seconds), summary, merge, tags, pushed, added, removed, kinds and by ({harness, chat}, when known).",
+        example: "compi --json review list .",
     },
     Entry {
         command: "command",

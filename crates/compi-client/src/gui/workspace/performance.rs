@@ -228,7 +228,7 @@ impl CompiApp {
                     div()
                         .min_w_0()
                         .pb_3()
-                        .text_size(px(UI_SMALL_TEXT_SIZE))
+                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                         .text_color(color(modal_text_color(colors.error, &colors)))
                         .child(error),
                 )
@@ -270,7 +270,7 @@ impl CompiApp {
             .child(
                 div()
                     .min_w_0()
-                    .text_size(px(UI_SMALL_TEXT_SIZE))
+                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                     .text_color(color(modal_text_color(colors.muted, &colors)))
                     .child(notice),
             )

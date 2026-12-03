@@ -11,6 +11,7 @@ pub mod perf;
 pub mod pipe;
 pub mod program_status;
 pub mod prompt;
+pub mod review;
 mod screen;
 pub mod system_metrics;
 #[cfg(windows)]
@@ -117,7 +118,10 @@ use std::fmt;
 // `GitAction::CreateWorktree` no longer takes a `hint`. It also adds Pi as a chat agent
 // (`ChatHarness::Pi`), and lets a client deliver a prompt by thread ID, honoring the
 // draft's location.
-pub const PROTOCOL_VERSION: u32 = 46;
+// Version 47 adds Review: a content kind (`PaneContent::Review`) listing each project's
+// commits since it was last reviewed with the agent that made them (`ReadReview`,
+// `ReviewRead`), and the point each project was reviewed up to (`MarkReviewed`).
+pub const PROTOCOL_VERSION: u32 = 47;
 pub const CONTROL_FRAME: u8 = 1;
 pub const SCREEN_FRAME: u8 = 2;
 /// A content file of `MAX_CONTENT_FILE_BYTES` stays within this even if JSON escapes every
@@ -433,6 +437,17 @@ pub enum ClientMessage {
         environment: ContentEnvironment,
         repo: String,
         action: GitAction,
+    },
+    /// Each project's commits since it was last reviewed, at most `MAX_REVIEW_PROJECTS`.
+    /// Answered by `ReviewRead` in the same order.
+    ReadReview {
+        projects: Vec<Project>,
+    },
+    /// Marks `project` reviewed up to `commit`, the full id of the HEAD its review
+    /// showed. Answered by `ReviewRead` with that project alone.
+    MarkReviewed {
+        project: Project,
+        commit: String,
     },
     Mutate {
         mutation: MutationRequest,
@@ -885,6 +900,9 @@ pub enum ServerMessage {
     },
     Threads {
         threads: Vec<chat::ThreadInfo>,
+    },
+    ReviewRead {
+        projects: Vec<review::ProjectReview>,
     },
     Error {
         code: ErrorCode,
@@ -1770,6 +1788,8 @@ pub enum PaneContent {
     Browser(BrowserContent),
     /// A conversation with an agent harness, run by the daemon.
     Chat(chat::ChatContent),
+    /// Review: projects' commits since they were last reviewed.
+    Review(review::ReviewContent),
 }
 
 impl PaneContent {
@@ -1782,6 +1802,7 @@ impl PaneContent {
             Self::Monitor(monitor) => monitor.source.validate(),
             Self::Browser(browser) => browser.validate(),
             Self::Chat(chat) => chat.validate(),
+            Self::Review(review) => review.validate(),
         }
     }
 
@@ -1793,6 +1814,7 @@ impl PaneContent {
             Self::Monitor(_) => "Monitor",
             Self::Browser(_) => "Browser",
             Self::Chat(_) => "Chat",
+            Self::Review(_) => "Review",
         }
     }
 
@@ -1800,7 +1822,11 @@ impl PaneContent {
     pub fn folder(&self) -> Option<&FolderContent> {
         match self {
             Self::Files(folder) => Some(folder),
-            Self::Settings(_) | Self::Monitor(_) | Self::Browser(_) | Self::Chat(_) => None,
+            Self::Settings(_)
+            | Self::Monitor(_)
+            | Self::Browser(_)
+            | Self::Chat(_)
+            | Self::Review(_) => None,
         }
     }
 
@@ -1808,7 +1834,11 @@ impl PaneContent {
     pub fn settings(&self) -> Option<&SettingsContent> {
         match self {
             Self::Settings(settings) => Some(settings),
-            Self::Files(_) | Self::Monitor(_) | Self::Browser(_) | Self::Chat(_) => None,
+            Self::Files(_)
+            | Self::Monitor(_)
+            | Self::Browser(_)
+            | Self::Chat(_)
+            | Self::Review(_) => None,
         }
     }
 
@@ -1816,7 +1846,11 @@ impl PaneContent {
     pub fn browser(&self) -> Option<&BrowserContent> {
         match self {
             Self::Browser(browser) => Some(browser),
-            Self::Files(_) | Self::Settings(_) | Self::Monitor(_) | Self::Chat(_) => None,
+            Self::Files(_)
+            | Self::Settings(_)
+            | Self::Monitor(_)
+            | Self::Chat(_)
+            | Self::Review(_) => None,
         }
     }
 
@@ -1824,7 +1858,23 @@ impl PaneContent {
     pub fn chat(&self) -> Option<&chat::ChatContent> {
         match self {
             Self::Chat(chat) => Some(chat),
-            Self::Files(_) | Self::Settings(_) | Self::Monitor(_) | Self::Browser(_) => None,
+            Self::Files(_)
+            | Self::Settings(_)
+            | Self::Monitor(_)
+            | Self::Browser(_)
+            | Self::Review(_) => None,
+        }
+    }
+
+    /// The Review shown, when this shows Review.
+    pub fn review(&self) -> Option<&review::ReviewContent> {
+        match self {
+            Self::Review(review) => Some(review),
+            Self::Files(_)
+            | Self::Settings(_)
+            | Self::Monitor(_)
+            | Self::Browser(_)
+            | Self::Chat(_) => None,
         }
     }
 
