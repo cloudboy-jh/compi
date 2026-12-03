@@ -2,7 +2,7 @@
 
 Open work only. Product scope and order live in the vault's `feat and bugs.md`; shipped work and its checks are in [Completed work](COMPLETED.md) and [release notes](../user/release-notes.md). Release steps: [Release flow](RELEASE-FLOW.md).
 
-Latest public release: [0.9.7](https://github.com/cloudboy-jh/compi/releases/tag/v0.9.7) (tag `v0.9.7`, `1ba0edb`, published 2026-12-01), daemon protocol 46, workspace format 11. Read back: 12 assets; signed Windows metadata with version 0.9.7, protocol 46 and the 0.9.7 notes, its package hash matching `SHA256SUMS.txt`; qualified daemon 0.9.7. Release checks passed: portable artifact, installed Setup migration and in-app update (the first Windows run's runner hung in the portable step and lost its logs; the rerun passed in 10 s). The installed 0.9.6's `compi update --check` reported 0.9.7. Core CI failed at the tag only on the Pi tests' CRLF checkout of `probe.jsonl`, a test fixture; `4e36610` on `main` keeps it LF and passed.
+Latest public release: [0.9.8](https://github.com/cloudboy-jh/compi/releases/tag/v0.9.8) (tag `v0.9.8`, `ae8ca73`, published 2026-12-03), daemon protocol 47, workspace format 12. Read back: 12 assets; signed Windows metadata with version 0.9.8, protocol 47, qualified daemon 0.9.8 and the 0.9.8 notes, its package hash matching `SHA256SUMS.txt`. Release workflow passed (Windows, macOS, publish) and Core CI passed at the tag. The installed 0.9.7's `compi update --check` reported 0.9.8 with the new notes. The in-app update itself was not run on this PC.
 
 ## Next
 
