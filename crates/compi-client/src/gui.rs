@@ -58,7 +58,7 @@ use std::hash::{Hash, Hasher};
 use std::io::Write as _;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender, TryRecvError};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -190,6 +190,14 @@ fn run_application(
         }
     });
     application.run(move |cx: &mut App| {
+        // `[NSApp terminate:]` exits without returning to the owner of the window host,
+        // whose drop would otherwise leave this host in the update inventory.
+        #[cfg(target_os = "macos")]
+        cx.on_app_quit(|_| {
+            crate::window_host::release_update_registration();
+            async {}
+        })
+        .detach();
         let mut config = config;
         if !empty_measurement {
             gpui_component::init(cx);
@@ -3182,6 +3190,8 @@ fn run_tab_connection(
     }
     let mut reader =
         DaemonClient::from_attached_parts(connection, next_request_id, target, workspace);
+    let mut idle = IdleWait::default();
+    let mut received = None;
     loop {
         if stop.load(Ordering::Acquire) {
             // A successor waits for this worker, so acknowledge release before
@@ -3190,7 +3200,11 @@ fn run_tab_connection(
             return Ok(());
         }
         loop {
-            match command_rx.try_recv() {
+            let next = match received.take() {
+                Some(message) => Ok(message),
+                None => command_rx.try_recv(),
+            };
+            match next {
                 Ok(message) => {
                     let latency_id = match &message {
                         ClientMessage::Input { latency_id, .. } => *latency_id,
@@ -3207,11 +3221,13 @@ fn run_tab_connection(
         }
         match reader.poll_event()? {
             Some(ServerEvent::Screen(message)) => {
+                idle.reset();
                 if !sender.send(UiEvent::TabScreen { tab_id, message }) {
                     return Ok(());
                 }
             }
             Some(ServerEvent::Control { message, .. }) => {
+                idle.reset();
                 let detached = matches!(&message, ServerMessage::Detached { .. });
                 if !sender.send(UiEvent::TabControl { tab_id, message }) {
                     return Ok(());
@@ -3220,8 +3236,43 @@ fn run_tab_connection(
                     return Ok(());
                 }
             }
-            None => thread::sleep(Duration::from_millis(2)),
+            // Input wakes the wait at once; output is checked again after it.
+            None => match command_rx.recv_timeout(idle.next()) {
+                Ok(message) => {
+                    idle.reset();
+                    received = Some(message);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            },
         }
+    }
+}
+
+/// How long a terminal worker waits for input before looking for output again: 2 ms
+/// while the terminal is busy, doubling to 16 ms as it stays quiet, so an idle terminal
+/// wakes about 60 times a second instead of 500.
+#[derive(Debug)]
+struct IdleWait(Duration);
+
+impl IdleWait {
+    const BUSY: Duration = Duration::from_millis(2);
+    const QUIET: Duration = Duration::from_millis(16);
+
+    fn next(&mut self) -> Duration {
+        let wait = self.0;
+        self.0 = (wait * 2).min(Self::QUIET);
+        wait
+    }
+
+    fn reset(&mut self) {
+        self.0 = Self::BUSY;
+    }
+}
+
+impl Default for IdleWait {
+    fn default() -> Self {
+        Self(Self::BUSY)
     }
 }
 fn snapshot_contains_marker(snapshot: Option<&ScreenSnapshot>, marker: &str) -> bool {
@@ -3422,6 +3473,15 @@ fn log_performance_sample(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn idle_terminal_waits_longer_until_activity() {
+        let mut idle = super::IdleWait::default();
+        let waits: Vec<_> = (0..5).map(|_| idle.next().as_millis()).collect();
+        assert_eq!(waits, [2, 4, 8, 16, 16]);
+        idle.reset();
+        assert_eq!(idle.next().as_millis(), 2);
+    }
+
     use super::*;
     use crate::theme::ThemePreset;
     #[test]

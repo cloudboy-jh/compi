@@ -3,11 +3,11 @@ use crate::config::LoadedConfig;
 use compi_protocol::{Result, identity};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, Sender},
     },
@@ -177,7 +177,6 @@ pub struct WindowHost {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     _lock: platform::HostLock,
-    _registration: HostRegistration,
 }
 
 impl WindowHost {
@@ -195,6 +194,7 @@ impl Drop for WindowHost {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        release_update_registration();
     }
 }
 
@@ -246,13 +246,13 @@ pub fn acquire(instance: Option<&str>, request: LaunchRequest) -> Result<HostAcq
                 .spawn(move || {
                     serve(listener, sender, instance, &worker_stop);
                 })?;
+            *REGISTRATION.lock().unwrap_or_else(PoisonError::into_inner) = Some(registration);
             return Ok(HostAcquisition::Host(
                 WindowHost {
                     receiver: Some(receiver),
                     stop,
                     worker: Some(worker),
                     _lock: lock,
-                    _registration: registration,
                 },
                 Box::new(envelope.launch),
             ));
@@ -449,6 +449,20 @@ struct HostRegistration {
     _lock: File,
 }
 
+/// This process's update registration. `WindowHost` releases it when dropped; on macOS,
+/// where `[NSApp terminate:]` exits without returning to that drop, the app's quit
+/// handler releases it.
+static REGISTRATION: Mutex<Option<HostRegistration>> = Mutex::new(None);
+
+/// Removes this process's GUI host from the update inventory.
+pub(crate) fn release_update_registration() {
+    let registration = REGISTRATION
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    drop(registration);
+}
+
 fn registry_root() -> Result<PathBuf> {
     Ok(compi_protocol::paths::data_dir()?.join("update-gui-hosts-v1"))
 }
@@ -484,8 +498,14 @@ fn registration_lock(path: &Path) -> Result<File> {
 
 impl HostRegistration {
     fn create(instance: Option<String>) -> Result<Self> {
-        let root = registry_root()?;
-        fs::create_dir_all(&root)?;
+        Self::create_in(&registry_root()?, instance)
+    }
+
+    /// Registers under the registry's guard, first deleting the entries of exited hosts
+    /// (macOS quits and crashes leave theirs behind).
+    fn create_in(root: &Path, instance: Option<String>) -> Result<Self> {
+        let registry = compi_update::HostRegistry::lock(root)?;
+        registry.prune()?;
         let pid = std::process::id();
         let path = root.join(format!("{pid}.json"));
         let lock = registration_lock(&path.with_extension("lock"))?;
@@ -516,27 +536,18 @@ impl HostRegistration {
 
 impl Drop for HostRegistration {
     fn drop(&mut self) {
+        // The `.json` first: a host whose lock is held but has no `.json` is exiting.
         let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_file(self.path.with_extension("lock"));
     }
 }
 
 /// Inventory every live GUI host using this installation, including older payloads.
 pub fn update_hosts() -> Result<Vec<UpdateHost>> {
     let installation = registry_installation()?;
-    let root = registry_root()?;
-    fs::create_dir_all(&root)?;
+    let registry = compi_update::HostRegistry::lock(&registry_root()?)?;
     let mut hosts = Vec::new();
-    for entry in fs::read_dir(root)? {
-        let path = entry?.path();
-        if path.extension().is_none_or(|extension| extension != "json") {
-            continue;
-        }
-        let lock = registration_lock(&path.with_extension("lock"))?;
-        match lock.try_lock() {
-            Ok(()) => continue,
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        }
+    for path in registry.prune()? {
         let bytes = fs::read(&path)?;
         if bytes.len() > 16 * 1024 {
             return Err("GUI update registry exceeds its bound".into());
@@ -1083,6 +1094,42 @@ mod tests {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         )
+    }
+
+    #[test]
+    fn registration_prunes_exited_hosts_and_leaves_nothing_on_exit() {
+        let root = std::env::temp_dir().join(format!("compi-gui-hosts-{}", instance()));
+        fs::create_dir_all(&root).unwrap();
+        // An exited host's entry, and the lone lock of one that exited before writing.
+        fs::write(root.join("4000000001.json"), b"{}").unwrap();
+        fs::write(root.join("4000000001.lock"), b"").unwrap();
+        fs::write(root.join("4000000002.lock"), b"").unwrap();
+        fs::write(root.join("4000000003.json"), b"{}").unwrap();
+        let live = registration_lock(&root.join("4000000003.lock")).unwrap();
+        live.try_lock().unwrap();
+        let entries = || {
+            let mut names: Vec<_> = fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.ends_with(".json") || name.ends_with(".lock"))
+                .collect();
+            names.sort();
+            names
+        };
+        let registration = HostRegistration::create_in(&root, None).unwrap();
+        let own = std::process::id();
+        let mut expected = vec![
+            "4000000003.json".to_owned(),
+            "4000000003.lock".to_owned(),
+            format!("{own}.json"),
+            format!("{own}.lock"),
+        ];
+        expected.sort();
+        assert_eq!(entries(), expected);
+        drop(registration);
+        assert_eq!(entries(), ["4000000003.json", "4000000003.lock"]);
+        drop(live);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

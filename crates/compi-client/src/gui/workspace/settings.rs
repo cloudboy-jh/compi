@@ -3350,13 +3350,18 @@ impl CompiApp {
                     2 => settings.git = !settings.git,
                     _ => settings.dimensions = !settings.dimensions,
                 }
-                if let Err(error) = self.config.save_metadata_settings(settings) {
+                if let Err(error) = self.config.save_metadata_settings(settings.clone()) {
                     self.global_error = Some(error);
+                } else {
+                    share_config_change(cx, move |config| config.metadata = settings.clone());
                 }
             }
             SettingsAction::ToggleConfirmClose => {
-                if let Err(error) = self.config.save_confirm_close(!self.config.confirm_close) {
+                let confirm = !self.config.confirm_close;
+                if let Err(error) = self.config.save_confirm_close(confirm) {
                     self.global_error = Some(error);
+                } else {
+                    share_config_change(cx, move |config| config.confirm_close = confirm);
                 }
             }
             SettingsAction::CopyInstallCommand(agent) => {
@@ -3411,8 +3416,12 @@ impl CompiApp {
                     1 => settings.panes = !settings.panes,
                     _ => settings.sidebar = !settings.sidebar,
                 }
-                if let Err(error) = self.config.save_program_status_settings(settings) {
+                if let Err(error) = self.config.save_program_status_settings(settings.clone()) {
                     self.global_error = Some(error);
+                } else {
+                    share_config_change(cx, move |config| {
+                        config.program_status = settings.clone();
+                    });
                 }
             }
             SettingsAction::Scope => self.set_settings_scope(match self.settings_scope {
@@ -4976,7 +4985,7 @@ impl CompiApp {
 
     /// New chats with `agent` use its program on `side` (`[chat.<program>] side`; Linux,
     /// the default, is written as no setting). Open chats keep theirs.
-    fn set_agent_side(&mut self, agent: ChatHarness, side: AgentSide) {
+    fn set_agent_side(&mut self, agent: ChatHarness, side: AgentSide, cx: &mut Context<Self>) {
         let mut models = self
             .config
             .chat_models
@@ -4986,7 +4995,17 @@ impl CompiApp {
         models.side = (side == AgentSide::Windows).then_some(side);
         if let Err(error) = self.config.save_chat_models(agent, models) {
             self.global_error = Some(error);
+            return;
         }
+        let saved = self.config.chat_models.get(&agent).cloned();
+        share_config_change(cx, move |config| match &saved {
+            Some(models) => {
+                config.chat_models.insert(agent, models.clone());
+            }
+            None => {
+                config.chat_models.remove(&agent);
+            }
+        });
     }
 
     /// Updates `agent` on `side` through the daemon, off the UI thread; once it worked,
@@ -5244,7 +5263,7 @@ impl CompiApp {
                     option
                 }
             },
-            move |this, side, _, _| this.set_agent_side(agent, side),
+            move |this, side, _, cx| this.set_agent_side(agent, side, cx),
             cx,
         )
     }
@@ -5546,9 +5565,11 @@ impl CompiApp {
                     FocusIndicator::None => "Show only the cursor",
                 })
             },
-            |this, indicator, _, _| {
+            |this, indicator, _, cx| {
                 if let Err(error) = this.config.save_focus_indicator(indicator) {
                     this.global_error = Some(error);
+                } else {
+                    share_config_change(cx, move |config| config.focus_indicator = indicator);
                 }
             },
             cx,

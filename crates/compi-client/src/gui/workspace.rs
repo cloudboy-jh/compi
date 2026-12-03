@@ -1258,6 +1258,10 @@ impl CompiApp {
                 .ok()
                 .and_then(|metadata| Some((metadata.modified().ok()?, metadata.len())));
             let mut library_ticks = 0_u8;
+            // One control connection serves every tick; a fresh one each time restarted a
+            // stopped local daemon and spawned a new ssh twice a second.
+            let mut client: Option<DaemonClient> = None;
+            let mut poll = ControlPoll::default();
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(500))
@@ -1266,6 +1270,8 @@ impl CompiApp {
                     break;
                 }
                 if quiesced.load(Ordering::Acquire) {
+                    client = None;
+                    poll.forget_workspace();
                     continue;
                 }
                 let sender = sender.clone();
@@ -1277,20 +1283,41 @@ impl CompiApp {
                 let collect_performance = performance_enabled.load(Ordering::Acquire);
                 let quiesced = quiesced.clone();
                 let connection_guard = connection_guard.clone();
-                (appearance_stamp, polling_theme_library) = cx
+                let mut held = client.take();
+                let mut tick_poll = std::mem::take(&mut poll);
+                (appearance_stamp, polling_theme_library, client, poll) = cx
                     .background_executor()
                     .spawn(async move {
                         let _guard = connection_guard
                             .lock()
                             .expect("Update connection barrier poisoned");
                         if quiesced.load(Ordering::Acquire) {
-                            return (previous_stamp, polling_theme_library);
+                            tick_poll.forget_workspace();
+                            return (previous_stamp, polling_theme_library, None, tick_poll);
                         }
-                        match target.connect() {
-                            Ok(mut client) => {
-                                sender.send(UiEvent::SurfacesLoaded(
-                                    client.workspace().map_err(|error| error.to_string()),
-                                ));
+                        // A held connection that fails (the daemon restarted) is replaced
+                        // at once; with none, reconnecting waits out the backoff.
+                        let mut workspace = held.as_mut().map(|client| client.workspace());
+                        if matches!(workspace, Some(Err(_))) {
+                            held = None;
+                            workspace = None;
+                        }
+                        let connected = match (held, workspace) {
+                            (Some(client), Some(Ok(workspace))) => Some(Ok((client, workspace))),
+                            _ if !tick_poll.may_connect() => None,
+                            _ => Some(target.connect().and_then(|mut client| {
+                                let workspace = client.workspace()?;
+                                Ok((client, workspace))
+                            })),
+                        };
+                        let mut held = None;
+                        match connected {
+                            None => {}
+                            Some(Ok((mut client, workspace))) => {
+                                tick_poll.connected();
+                                if tick_poll.workspace_changed(&workspace) {
+                                    sender.send(UiEvent::SurfacesLoaded(Ok(workspace)));
+                                }
                                 if collect_performance {
                                     let sample = client.runtime_metrics().map(|daemon| {
                                         performance::PerformanceSample {
@@ -1304,8 +1331,10 @@ impl CompiApp {
                                         sample.map_err(|error| error.to_string()),
                                     ));
                                 }
+                                held = Some(client);
                             }
-                            Err(error) => {
+                            Some(Err(error)) => {
+                                tick_poll.failed();
                                 let error = error.to_string();
                                 sender.send(UiEvent::SurfacesLoaded(Err(error.clone())));
                                 if collect_performance {
@@ -1340,7 +1369,7 @@ impl CompiApp {
                                 diagnostics: loaded.diagnostics,
                             });
                         }
-                        (stamp, polling_theme_library)
+                        (stamp, polling_theme_library, held, tick_poll)
                     })
                     .await;
             }
@@ -8689,6 +8718,56 @@ fn resolved_tab_folder(
     }
 }
 
+/// The control poll's memory between ticks: what it last told the window, and how long
+/// to wait before reconnecting after the daemon connection failed.
+#[derive(Debug, Default)]
+struct ControlPoll {
+    sent: Option<WorkspaceSnapshot>,
+    failures: u32,
+    wait_ticks: u32,
+}
+
+impl ControlPoll {
+    /// The longest wait between reconnect attempts, in 500 ms ticks.
+    const MAX_WAIT_TICKS: u32 = 15;
+
+    /// Whether this tick may connect; while backing off it counts the tick instead.
+    fn may_connect(&mut self) -> bool {
+        if self.wait_ticks == 0 {
+            return true;
+        }
+        self.wait_ticks -= 1;
+        false
+    }
+
+    /// A connection attempt failed: wait 1, 3, 7, then 15 ticks before the next one. The
+    /// window shows the error, so the next workspace read is news again.
+    fn failed(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        self.wait_ticks = ((1_u32 << self.failures.min(4)) - 1).min(Self::MAX_WAIT_TICKS);
+        self.sent = None;
+    }
+
+    fn connected(&mut self) {
+        self.failures = 0;
+        self.wait_ticks = 0;
+    }
+
+    /// The window ignored or lost what was sent; send the next read whatever it holds.
+    fn forget_workspace(&mut self) {
+        self.sent = None;
+    }
+
+    /// Whether `workspace` differs from what the window was last sent, remembering it if so.
+    fn workspace_changed(&mut self, workspace: &WorkspaceSnapshot) -> bool {
+        if self.sent.as_ref() == Some(workspace) {
+            return false;
+        }
+        self.sent = Some(workspace.clone());
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -8704,6 +8783,60 @@ mod tests {
     };
     use compi_protocol::{PaneId, TabId};
     use gpui::{Bounds, point, px, size};
+
+    fn snapshot(revision: u64) -> compi_protocol::WorkspaceSnapshot {
+        compi_protocol::WorkspaceSnapshot {
+            server_id: compi_protocol::ServerId::new("server"),
+            server_generation: compi_protocol::ServerGeneration::new("generation"),
+            revision,
+            initialized: true,
+            sessions: Vec::new(),
+            surfaces: Vec::new(),
+            recovery_message: None,
+        }
+    }
+
+    #[test]
+    fn control_poll_sends_only_changed_workspaces() {
+        let mut poll = super::ControlPoll::default();
+        assert!(poll.workspace_changed(&snapshot(1)));
+        assert!(!poll.workspace_changed(&snapshot(1)));
+        assert!(poll.workspace_changed(&snapshot(2)));
+        // After an error the window shows Disconnected, so the same workspace is news.
+        poll.failed();
+        assert!(poll.workspace_changed(&snapshot(2)));
+        poll.forget_workspace();
+        assert!(poll.workspace_changed(&snapshot(2)));
+    }
+
+    #[test]
+    fn control_poll_backs_off_reconnecting_until_connected() {
+        let mut poll = super::ControlPoll::default();
+        // Every attempt fails, as while the daemon stays down.
+        let failing_attempts = |poll: &mut super::ControlPoll, ticks: usize| {
+            (0..ticks)
+                .filter(|_| {
+                    let attempt = poll.may_connect();
+                    if attempt {
+                        poll.failed();
+                    }
+                    attempt
+                })
+                .count()
+        };
+        assert!(poll.may_connect());
+        poll.failed();
+        assert!(!poll.may_connect());
+        assert!(poll.may_connect());
+        poll.failed();
+        poll.failed();
+        poll.failed();
+        poll.failed();
+        // Capped at one attempt every 16 ticks (8 s).
+        assert_eq!(failing_attempts(&mut poll, 32), 2);
+        poll.connected();
+        assert!(poll.may_connect());
+    }
 
     #[test]
     fn linked_wsl_folder_keeps_its_execution_environment_for_new_tabs() {

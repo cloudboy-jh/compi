@@ -1754,6 +1754,80 @@ fn registry_directory() -> Result<PathBuf> {
         });
     Ok(data.join("update-gui-hosts-v1"))
 }
+/// Exclusive use of a GUI-host update registry: one `<pid>.json` per host with a
+/// `<pid>.lock` the host holds for its lifetime. Hosts register, and exited hosts' entries
+/// are deleted, only under it, so pruning never deletes the lock a new host that reused an
+/// exited host's PID has just taken.
+pub struct HostRegistry {
+    directory: PathBuf,
+    _guard: File,
+}
+impl HostRegistry {
+    /// Waits for exclusive use of `directory`, creating it if missing.
+    pub fn lock(directory: &Path) -> Result<Self> {
+        fs::create_dir_all(directory)?;
+        let guard = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("registry.guard"))?;
+        guard.lock()?;
+        Ok(Self {
+            directory: directory.to_owned(),
+            _guard: guard,
+        })
+    }
+    /// Deletes the entries of hosts that exited (their lock is free or missing) and returns
+    /// the `.json` of every live host. A stale file that cannot be deleted now is never
+    /// reported as a host; the next prune retries it.
+    pub fn prune(&self) -> Result<Vec<PathBuf>> {
+        let mut stems = HashSet::new();
+        for entry in fs::read_dir(&self.directory)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "json" || e == "lock")
+                && let Some(stem) = path.file_stem()
+            {
+                stems.insert(stem.to_owned());
+            }
+        }
+        let entry = |stem: &OsString, extension: &str| {
+            let mut name = stem.clone();
+            name.push(extension);
+            self.directory.join(name)
+        };
+        let mut live = Vec::new();
+        for stem in stems {
+            let json = entry(&stem, ".json");
+            let lock_path = entry(&stem, ".lock");
+            let lock = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+                Ok(lock) => lock,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let _ = fs::remove_file(&json);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            match lock.try_lock() {
+                // Deleted while held, so no reader takes the exited host for a live one.
+                Ok(()) => {
+                    let _ = fs::remove_file(&json);
+                    let _ = fs::remove_file(&lock_path);
+                }
+                // A host that is exiting removes its `.json` before releasing its lock.
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if json.exists() {
+                        live.push(json);
+                    }
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(err(format!("Could not establish GUI-host ownership: {e}")));
+                }
+            }
+        }
+        Ok(live)
+    }
+}
 fn validate_host_inventory(target: &InstallTarget, allowed_process_ids: &[u32]) -> Result<()> {
     validate_host_inventory_at(target, allowed_process_ids, &registry_directory()?)
 }
@@ -1770,39 +1844,18 @@ fn validate_host_inventory_at(
     if !directory.exists() {
         return Ok(());
     }
-    let mut count = 0;
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        if entry.path().extension().is_none_or(|e| e != "json") {
-            continue;
-        }
-        count += 1;
-        if count > 1024 {
-            return Err(err("GUI-host inventory exceeds safe bound"));
-        }
-        let host: Host = read_json(&entry.path(), 16384)?;
-        if host.installation != target.root {
-            continue;
-        }
-        let lock_path = entry.path().with_extension("lock");
-        let file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        };
-        match file.try_lock_exclusive() {
-            Ok(()) => {
-                let _ = FileExt::unlock(&file);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if !allowed_process_ids.contains(&host.pid) {
-                    return Err(err(format!(
-                        "Another GUI host ({}) opened during update preparation; prepare all hosts again before installing",
-                        host.pid
-                    )));
-                }
-            }
-            Err(e) => return Err(err(format!("Could not establish GUI-host ownership: {e}"))),
+    let registry = HostRegistry::lock(directory)?;
+    let live = registry.prune()?;
+    if live.len() > 1024 {
+        return Err(err("GUI-host inventory exceeds safe bound"));
+    }
+    for path in live {
+        let host: Host = read_json(&path, 16384)?;
+        if host.installation == target.root && !allowed_process_ids.contains(&host.pid) {
+            return Err(err(format!(
+                "Another GUI host ({}) opened during update preparation; prepare all hosts again before installing",
+                host.pid
+            )));
         }
     }
     Ok(())
@@ -2720,6 +2773,58 @@ if ($t) {{ Assert-Owner $t.Principal.UserId @($t.Actions | ForEach-Object {{ $_.
             operation_status(&target).unwrap().unwrap().phase,
             JournalStage::RolledBack
         );
+    }
+    #[test]
+    fn host_inventory_prunes_exited_hosts_past_its_bound_and_keeps_live_ones() {
+        let directory = tempdir();
+        let target = InstallTarget {
+            kind: InstallationKind::PortableWindows,
+            root: directory.path().join("Compi"),
+        };
+        let inventory = directory.path().join("hosts");
+        fs::create_dir(&inventory).unwrap();
+        let host = |pid: u32| {
+            fs::write(
+                inventory.join(format!("{pid}.json")),
+                serde_json::to_vec(&serde_json::json!({
+                    "pid": pid, "installation": target.root
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(inventory.join(format!("{pid}.lock")))
+                .unwrap()
+        };
+        // More exited hosts than the inventory bound, each leaving its `.json` and `.lock`.
+        for pid in 1..=1030 {
+            host(pid);
+        }
+        // A host that exited before writing its `.json`, and one whose `.lock` is gone.
+        fs::write(inventory.join("2000.lock"), b"").unwrap();
+        fs::write(
+            inventory.join("2001.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "pid": 2001, "installation": target.root
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let live = host(3000);
+        live.lock_exclusive().unwrap();
+        validate_host_inventory_at(&target, &[3000], &inventory).unwrap();
+        let mut left: Vec<_> = fs::read_dir(&inventory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".json") || name.ends_with(".lock"))
+            .collect();
+        left.sort();
+        assert_eq!(left, ["3000.json", "3000.lock"]);
+        // The live host still counts: it was not prepared for this update.
+        assert!(validate_host_inventory_at(&target, &[], &inventory).is_err());
     }
     #[test]
     fn crash_recovery_restores_prior_client_and_task_generation() {

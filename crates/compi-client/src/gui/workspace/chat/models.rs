@@ -14,6 +14,7 @@
 use super::*;
 use crate::config::ChatModels;
 use crate::gui::model_icons;
+use crate::gui::workspace::settings::share_config_change;
 use crate::listed_models::AgentModels;
 use compi_protocol::Project;
 use compi_protocol::chat::{ChatChoice, ChatOption, ChatPlan, ChatProvider};
@@ -669,12 +670,23 @@ impl CompiApp {
         &mut self,
         harness: ChatHarness,
         change: impl FnOnce(&mut ChatModels),
+        cx: &mut Context<Self>,
     ) {
         let mut models = self.remembered_models(harness);
         change(&mut models);
         if let Err(error) = self.config.save_chat_models(harness, models) {
             self.global_error = Some(error);
+            return;
         }
+        let saved = self.config.chat_models.get(&harness).cloned();
+        share_config_change(cx, move |config| match &saved {
+            Some(models) => {
+                config.chat_models.insert(harness, models.clone());
+            }
+            None => {
+                config.chat_models.remove(&harness);
+            }
+        });
     }
 
     /// `owner`'s open picker.
@@ -1335,7 +1347,7 @@ impl CompiApp {
             _ => model.menu = None,
         }
         if harness != ChatHarness::Omp {
-            self.remember_models(harness, |models| models.picked_model(&value));
+            self.remember_models(harness, |models| models.picked_model(&value), cx);
         }
         self.send_chat_option(chat, option, value, window, cx);
     }
@@ -1365,7 +1377,11 @@ impl CompiApp {
         let harness = model.harness();
         model.menu = None;
         self.send_chat_option(chat, option, value.clone(), window, cx);
-        self.remember_models(harness, |models| models.picks.thought_level = Some(value));
+        self.remember_models(
+            harness,
+            |models| models.picks.thought_level = Some(value),
+            cx,
+        );
     }
 
     /// Gives chat `chat` the permissions `approval` and closes the picker: its watcher
@@ -1398,7 +1414,7 @@ impl CompiApp {
     }
 
     /// Stars or unstars the highlighted model.
-    fn toggle_highlighted_favorite(&mut self, owner: &PickerOwner, cx: &App) {
+    fn toggle_highlighted_favorite(&mut self, owner: &PickerOwner, cx: &mut Context<Self>) {
         let layout = self.model_layout(owner, cx);
         let (Some(picker), Some((layout, _))) = (self.owner_picker(owner), layout) else {
             return;
@@ -1413,14 +1429,14 @@ impl CompiApp {
 
     /// Stars or unstars model `index` (into the model setting's choices), which stays
     /// highlighted where the list now has it.
-    fn toggle_favorite(&mut self, owner: &PickerOwner, index: usize, cx: &App) {
+    fn toggle_favorite(&mut self, owner: &PickerOwner, index: usize, cx: &mut Context<Self>) {
         let Some((harness, option, _)) = self.owner_models(owner) else {
             return;
         };
         let Some(value) = option.choices.get(index).map(|choice| choice.value.clone()) else {
             return;
         };
-        self.remember_models(harness, |models| models.toggle_favorite(&value));
+        self.remember_models(harness, |models| models.toggle_favorite(&value), cx);
         let Some((layout, _)) = self.model_layout(owner, cx) else {
             return;
         };
