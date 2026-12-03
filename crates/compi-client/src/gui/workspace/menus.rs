@@ -150,7 +150,6 @@ const TAB_COMMANDS: [&[(Command, &str)]; 3] = [
     &[
         (Command::SplitRight, "Split right"),
         (Command::SplitDown, "Split down"),
-        (Command::ArrangePanes, "Arrange…"),
         (Command::RestoreArrangement, "Restore previous arrangement"),
     ],
     &[

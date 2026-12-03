@@ -171,6 +171,8 @@ pub(super) enum SettingsAction {
     /// Spinner style.
     Spinner,
     ToggleChatAgentsBar,
+    /// Whether projects naming a group are gathered under its heading in the sidebar.
+    ToggleProjectGroups,
     /// Copies how to install an agent installed nowhere.
     CopyInstallCommand(ChatHarness),
     /// Updates an agent's program on one side to its newest version.
@@ -904,7 +906,7 @@ static ROWS: &[Row] = &[
         SettingsSection::Projects,
         "Projects",
         "Add projects and manage their names, icons, pins, thread defaults, and archives.",
-        "project projects add clone folder repository rename name icon emoji monogram logo favicon pin pinned agent model new thread archive archived restore remove delete forget",
+        "project projects add clone folder repository rename name icon emoji monogram logo favicon pin pinned group groups heading sidebar agent model new thread archive archived restore remove delete forget",
         |app| app.project_stops(),
         |app, row, _, cx| app.render_projects_page(row, cx),
     ),
@@ -1155,6 +1157,26 @@ static ROWS: &[Row] = &[
                         ))
                         .into_any_element(),
                     row.compact,
+                )
+            },
+        ),
+    ),
+    grouped(
+        "Layout",
+        row(
+            "sidebar-project-groups",
+            SettingsSection::Appearance,
+            "Project groups",
+            "Gather projects that name a group under its foldable heading; a project joins a group from its heading's menu or its Project settings.",
+            "sidebar project group groups folder heading fold",
+            |_| vec![SettingsAction::ToggleProjectGroups],
+            |app, row, cx| {
+                app.render_toggle_row(
+                    row,
+                    app.config.group_projects,
+                    SettingsAction::ToggleProjectGroups,
+                    row_description("sidebar-project-groups"),
+                    cx,
                 )
             },
         ),
@@ -3315,6 +3337,9 @@ impl CompiApp {
             }
             SettingsAction::ToggleChatAgentsBar => {
                 self.set_chat_agents_bar(!self.config.chat_agents_bar, cx);
+            }
+            SettingsAction::ToggleProjectGroups => {
+                self.set_group_projects(!self.config.group_projects, cx);
             }
             SettingsAction::OtherShellCommands => {
                 let enabled = !self.config.other_shell_commands();
@@ -5633,6 +5658,14 @@ impl CompiApp {
         share_config_change(cx, move |config| config.chat_agents_bar = shown);
     }
 
+    fn set_group_projects(&mut self, grouped: bool, cx: &mut Context<Self>) {
+        if let Err(error) = self.config.save_group_projects(grouped) {
+            self.global_error = Some(error);
+            return;
+        }
+        share_config_change(cx, move |config| config.group_projects = grouped);
+    }
+
     /// The folder new tabs start in when they open from no other pane; `None` is home.
     fn starting_folder(&self) -> Option<&str> {
         self.config
@@ -7602,6 +7635,7 @@ mod tests {
                 "interface-text-size",
                 "density",
                 "sidebar-width",
+                "sidebar-project-groups",
                 "window-layout",
                 "metadata-directory",
                 "metadata-process",

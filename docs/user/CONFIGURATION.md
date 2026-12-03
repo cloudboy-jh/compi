@@ -19,7 +19,10 @@ Compact rounded-rectangle tabs use a subtle active fill, transparent inactive ta
 ```toml
 [workspace]
 tab_bar_visibility = "always" # always, on_hover, or sidebar_only
+group_projects = true         # gather projects that name a group under its sidebar heading; true is the default
 ```
+
+**Settings → Appearance → Project groups** gathers the projects that name a group under one foldable heading in the sidebar. A project joins a group by dragging its heading onto another project's, from its heading's menu (**Group ›**), or from **Settings → Projects → Group**. With **Project groups** off, the sidebar lists every project as before and the names are kept in the config for the next time it is on.
 
 Five interface-font choices apply globally to Compi's chrome and controls. Four terminal-font choices apply independently to the fixed-width terminal grid.
 
@@ -151,12 +154,13 @@ A project is a saved folder in a particular environment. In a Git repository it 
 - **Name** is what tabs' tooltips, the sidebar's project headers and cards, the palette's project list and a new thread's draft call the project; typing it in the palette finds the project, as its folder does. Type it in the Name field: Enter saves (so does leaving the field), Escape puts back the saved name. **Reset** (or its folder's name, or nothing) goes back to the folder's.
 - **Icon** shows the icon every place uses. **Change icon…** opens a dialog with five tabs: **Automatic** (the project's favicon or logo, else its first letter on a coloured tile), **Icons** (any Lucide icon, searched by name), **Emoji**, **Monogram** (one or two letters or numbers; icons and monograms take a colour of the terminal palette) and **Image file** (**Choose file…** takes a PNG, SVG or ICO, which Compi copies into its data folder, `project-icons/`). **Save icon** saves it; **Reset** goes back to Automatic.
 - **Pin** puts the project first in the sidebar and the Settings list. **Home** starts pinned; unpin it like any other project.
+- **Group** is the sidebar heading the project stands under: **Change group…** types its group's name (an existing name joins that group; a new one makes one), and **Reset** leaves its group. Its heading folds the whole group, and **Rename group…** under the heading renames it for every project in it.
 - **New threads' agent** is the agent new threads in the project start with (New thread here, New thread, a new tab, New chat, `compi chat` without `--agent`): **Default** follows **Settings → General → Default agent**, or pick **OMP**, **Claude Code**, **Codex**, **OpenCode** or **Pi**. Changing it clears the model.
 - **New threads' model** is a button with the model's mark and name; it opens the model picker chats use (providers on the left, a search, favourites and recent picks; Ctrl+D stars). No agent runs here, so it lists the models that agent listed last in any chat (Compi keeps them in its data folder, `listed-models.json`), plus your favourite and recent models of it; until a chat of that agent has listed them it says so ("Open a chat with OMP once to list its models"). **OMP's default** (and so on) goes back to what the agent starts on elsewhere. Picking a model while the agent is Default keeps the agent it belongs to as the project's.
 - **Archive** hides the project from the sidebar and the main Settings list. Open tabs move under **Home**; threads, settings and files are kept. Use **Restore** under **Archived** to bring it back.
 - **Remove from Compi…** forgets the project's settings and its place among recent projects and deletes its threads, after asking with how many ("Deletes 12 threads. Files on disk are untouched."). It is refused while a tab is open in the project, naming the tabs.
 
-Projects are kept under `[projects]`, each under its key: `host:<folder>`, or `wsl:<distribution>:<folder>` for a project in WSL. `saved = true` keeps a project listed even with no custom settings. `order` is the project's place in the sidebar and the Settings list, saved when you drag a project's heading; projects without one come after the others of their group (pinned, then the rest), by key.
+Projects are kept under `[projects]`, each under its key: `host:<folder>`, or `wsl:<distribution>:<folder>` for a project in WSL. `saved = true` keeps a project listed even with no custom settings. `order` is the project's place in the sidebar and the Settings list, saved when you drag a project's heading; projects without one come after the others of their group (pinned, then the rest), by key. `group` is the sidebar heading it stands under, together with the projects that name the same one; unset lists it ungrouped.
 
 ```toml
 [projects."wsl:Ubuntu:/home/me/compi"]
@@ -164,6 +168,7 @@ name = "Compi"
 icon = { kind = "lucide", name = "rocket", color = 4 } # color: terminal palette index, 0 through 15
 pinned = true
 order = 0 # set by dragging the project's heading in the sidebar
+group = "Work" # the sidebar heading it stands under; unset lists it ungrouped
 agent = "claude" # omp, claude, codex, opencode or pi; unset follows [chat] agent
 model = "opus" # the agent's own name for the model; unset starts on the agent's default
 

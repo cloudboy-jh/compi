@@ -142,16 +142,6 @@ impl CompiApp {
             } else {
                 (None, (!choice.detail.is_empty()).then_some(choice.detail))
             };
-            // Arrangement layouts only preview on click; double-click, Enter, or
-            // Apply commits them. Clicking a tab to combine toggles it in place,
-            // keeping the previewed layout selected. Other rows act on one click.
-            let in_arrangements = matches!(self.overlay, Some(Overlay::Arrangements { .. }));
-            let preview_only =
-                in_arrangements && matches!(choice.action, ChoiceAction::Arrangement(_));
-            let toggle_tab = match &choice.action {
-                ChoiceAction::ArrangementTab(tab_id) if in_arrangements => Some(tab_id.clone()),
-                _ => None,
-            };
             let line = |text: Option<String>, size: f32| {
                 text.map(|text| {
                     div()
@@ -191,14 +181,9 @@ impl CompiApp {
                 .hover(move |style| style.bg(color(colors.surface_hover)).cursor_pointer())
                 .on_click(
                     cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                        if let Some(tab_id) = &toggle_tab {
-                            this.toggle_arrangement_tab(tab_id);
-                        } else {
-                            this.overlay_index = index;
-                            if !preview_only || event.click_count() >= 2 {
-                                this.activate_overlay(window, cx);
-                            }
-                        }
+                        let _ = event;
+                        this.overlay_index = index;
+                        this.activate_overlay(window, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }),
@@ -1248,9 +1233,6 @@ impl CompiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if matches!(self.overlay, Some(Overlay::Arrangements { .. })) {
-            return self.handle_arrangement_key(key, cx);
-        }
         if matches!(self.overlay, Some(Overlay::ProjectIcon(_))) {
             return self.handle_icon_picker_key(key, window, cx);
         }
@@ -1366,8 +1348,6 @@ impl CompiApp {
             self.render_diagnostics_dialog(window, cx)
         } else if matches!(self.overlay, Some(Overlay::ChooseNewTab)) {
             self.render_new_tab_dialog(window, cx)
-        } else if matches!(self.overlay, Some(Overlay::Arrangements { .. })) {
-            self.render_arrangement_overlay(window, cx)
         } else if matches!(self.overlay, Some(Overlay::ProjectIcon(_))) {
             self.render_icon_picker(window, cx)
         } else {

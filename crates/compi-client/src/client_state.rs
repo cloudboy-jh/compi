@@ -247,6 +247,9 @@ pub struct ClientState {
     /// Project headers folded in the window's sidebar.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folded_projects: Vec<FoldedProject>,
+    /// Project group headings folded in the window's sidebar, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folded_groups: Vec<String>,
     /// The project of the tab selected last, where new tabs start while none is
     /// selected. Additive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,6 +280,7 @@ impl Default for ClientState {
             project_files: Vec::new(),
             pinned_tabs: Vec::new(),
             folded_projects: Vec::new(),
+            folded_groups: Vec::new(),
             last_project: None,
         }
     }
@@ -369,6 +373,20 @@ impl ClientState {
             self.folded_projects.push(FoldedProject {
                 project: project.cloned(),
             });
+        }
+    }
+
+    /// Whether the sidebar group `name` is folded.
+    pub fn group_folded(&self, name: &str) -> bool {
+        self.folded_groups.iter().any(|fold| fold == name)
+    }
+
+    /// Changes the fold for the sidebar group `name`.
+    pub fn toggle_group_folded(&mut self, name: &str) {
+        if self.group_folded(name) {
+            self.folded_groups.retain(|fold| fold != name);
+        } else {
+            self.folded_groups.push(name.to_owned());
         }
     }
 
@@ -915,7 +933,8 @@ impl ClientState {
             + self.hidden_tabs.len()
             + self.pinned_tabs.len()
             + self.viewports.len()
-            + self.folded_projects.len();
+            + self.folded_projects.len()
+            + self.folded_groups.len();
         self.selected_tabs
             .retain(|key, id| valid_id(key) && valid_id(id.as_str()));
         self.focused_panes
@@ -929,13 +948,18 @@ impl ClientState {
         self.folded_projects
             .retain(|fold| folded.insert(fold.clone()));
         self.folded_projects.truncate(MAX_REFERENCES);
+        let mut groups = HashSet::new();
+        self.folded_groups
+            .retain(|name| !name.is_empty() && groups.insert(name.clone()));
+        self.folded_groups.truncate(MAX_REFERENCES);
         changed |= before
             != self.selected_tabs.len()
                 + self.focused_panes.len()
                 + self.hidden_tabs.len()
                 + self.pinned_tabs.len()
                 + self.viewports.len()
-                + self.folded_projects.len();
+                + self.folded_projects.len()
+                + self.folded_groups.len();
         changed |= self.project_history.sanitize();
         let project_files = self.project_files.len();
         self.project_files.truncate(MAX_FILE_PROJECTS);

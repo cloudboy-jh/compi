@@ -801,21 +801,29 @@ impl CompiApp {
 
     /// A new group holding `tab_id`, in the colour fewest groups of its workspace use.
     pub(super) fn create_group(&mut self, tab_id: TabId, name: String) {
-        let color = self
-            .workspace
-            .as_ref()
-            .and_then(|workspace| {
-                workspace
-                    .sessions
-                    .iter()
-                    .find(|session| session.tabs.iter().any(|tab| tab.id == tab_id))
+        self.create_group_for(vec![tab_id], name);
+    }
+
+    /// A new group holding every picked tab, in the colour fewest groups of their
+    /// workspace use.
+    pub(super) fn create_group_for(&mut self, tab_ids: Vec<TabId>, name: String) {
+        let color = tab_ids
+            .first()
+            .and_then(|tab_id| {
+                self.workspace.as_ref().and_then(|workspace| {
+                    workspace
+                        .sessions
+                        .iter()
+                        .find(|session| session.tabs.iter().any(|tab| &tab.id == tab_id))
+                })
             })
             .map_or(TabGroupColor::Grey, |session| {
                 TabGroupColor::next_free(&session.groups)
             });
+        self.clear_tab_pick();
         self.mutate(
             WorkspaceMutation::CreateTabGroup {
-                tab_ids: vec![tab_id],
+                tab_ids,
                 name,
                 color,
             },
