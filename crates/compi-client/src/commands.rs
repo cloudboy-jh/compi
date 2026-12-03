@@ -198,7 +198,12 @@ registry! {
     ResizeSplitDecrease, "resize_split_decrease", "Move divider toward first pane", Some("cmd-alt-minus"), Some("alt-shift-left");
     ResizeSplitIncrease, "resize_split_increase", "Move divider toward second pane", Some("cmd-alt-equal"), Some("alt-shift-right");
     ResetSplitRatio, "reset_split_ratio", "Equalize focused split", None, None;
-    ArrangePanes, "arrange_panes", "Arrange panes and tabs", None, None;
+    LayoutColumns, "layout_columns", "Layout: Columns", None, None;
+    LayoutRows, "layout_rows", "Layout: Rows", None, None;
+    LayoutGrid, "layout_grid", "Layout: Grid", None, None;
+    LayoutMainSide, "layout_main_side", "Layout: Main pane with a stack beside it", None, None;
+    LayoutMainTop, "layout_main_top", "Layout: Main pane with a row below it", None, None;
+    LayoutEqualize, "layout_equalize", "Layout: Equal sizes", None, None;
     MirrorArrangement, "mirror_arrangement", "Mirror pane arrangement", None, None;
     FlipArrangement, "flip_arrangement", "Flip pane arrangement", None, None;
     RestoreArrangement, "restore_arrangement", "Restore previous pane arrangement", None, None;
@@ -441,7 +446,8 @@ impl Command {
             SplitRight | SplitDown | TogglePaneZoom | DetachPane | TogglePaneFloat
             | ToggleFloatingFocus | NextFloatingPane | FocusLeft | FocusRight | FocusUp
             | FocusDown | ResizeSplitDecrease | ResizeSplitIncrease | ResetSplitRatio
-            | ArrangePanes | MirrorArrangement | FlipArrangement | RestoreArrangement
+            | LayoutColumns | LayoutRows | LayoutGrid | LayoutMainSide | LayoutMainTop
+            | LayoutEqualize | MirrorArrangement | FlipArrangement | RestoreArrangement
             | SplitMergedTabs | SaveArrangement | SwapPaneLeft | SwapPaneRight | SwapPaneUp
             | SwapPaneDown | RemovePane | OpenBrowser | OpenChat | OpenChatWith(_) | Threads
             | BrowserBack | BrowserForward | BrowserReload | FocusAddressBar => {
@@ -533,8 +539,9 @@ impl Command {
             ToggleFloatingFocus => {
                 Some("Moves keyboard input between floating panes and this tab's split.")
             }
-            ArrangePanes => Some(
-                "Moves and resizes this tab's panes, or combines other tabs into it; every terminal keeps running.",
+            LayoutColumns | LayoutRows | LayoutGrid | LayoutMainSide | LayoutMainTop
+            | LayoutEqualize => Some(
+                "Moves and resizes this tab's panes into that layout; every terminal keeps running.",
             ),
             MirrorArrangement | FlipArrangement => {
                 Some("Moves and resizes this tab's panes; every terminal keeps running.")
@@ -672,9 +679,12 @@ impl Command {
             DetachPane => "detach split pane tab",
             TogglePaneFloat => "floating overlay popup dock undock",
             ToggleFloatingFocus | NextFloatingPane => "floating keyboard cycle",
-            ArrangePanes => {
-                "layout preset grid columns rows main stack equalize mirror flip tabs merge combine join"
-            }
+            LayoutColumns => "layout preset columns side by side arrange",
+            LayoutRows => "layout preset rows stacked arrange",
+            LayoutGrid => "layout preset grid cells arrange",
+            LayoutMainSide => "layout preset main focused pane large stack beside arrange",
+            LayoutMainTop => "layout preset main focused pane large row below arrange",
+            LayoutEqualize => "layout preset equal sizes even arrange",
             MirrorArrangement | FlipArrangement => "layout reverse horizontal vertical",
             RestoreArrangement => "layout undo previous unmerge",
             SplitMergedTabs => "unmerge separate tabs layout",
@@ -801,7 +811,12 @@ impl Command {
                 | ResizeSplitDecrease
                 | ResizeSplitIncrease
                 | ResetSplitRatio
-                | ArrangePanes
+                | LayoutColumns
+                | LayoutRows
+                | LayoutGrid
+                | LayoutMainSide
+                | LayoutMainTop
+                | LayoutEqualize
                 | MirrorArrangement
                 | FlipArrangement
                 | RestoreArrangement
@@ -975,13 +990,12 @@ impl Command {
                         .then_some("No other pane is floating")
                 }
             }
-            ArrangePanes => {
+            LayoutColumns | LayoutRows | LayoutGrid | LayoutMainSide | LayoutMainTop
+            | LayoutEqualize => {
                 if !c.has_tab {
                     Some("Select a terminal tab first")
                 } else {
-                    (c.arrangement_pane_count < 2 && c.tab_count < 2).then_some(
-                        "This tab has only one pane and there is no other tab to combine",
-                    )
+                    (c.arrangement_pane_count < 2).then_some("This tab has only one pane")
                 }
             }
             MirrorArrangement | FlipArrangement | SaveArrangement => {

@@ -1013,6 +1013,9 @@ struct CompiApp {
     dragging_tab: Option<TabId>,
     /// A group label picked up in the tab strip; let go without dragging, it folds.
     dragging_group: Option<compi_protocol::TabGroupId>,
+    /// The tabs picked with Shift or Ctrl/Cmd in the tab bar or the sidebar, for one
+    /// action over all of them; see `workspace::pick`.
+    tab_pick: workspace::pick::TabPick,
     drag_position: Option<Point<Pixels>>,
     /// The tab strip's chips as this frame lays them out; see `workspace::tab_groups`.
     tab_strip: workspace::tab_groups::TabStrip,

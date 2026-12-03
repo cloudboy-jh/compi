@@ -284,6 +284,10 @@ impl UiTextArea {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// File text size, `[files] text_size`, in logical pixels: the monospace text of editors,
 /// diffs, large text and folder trees. Unset, it follows the terminal font size.
 pub const MIN_FILE_TEXT_SIZE: f32 = 8.0;
@@ -468,6 +472,9 @@ pub struct ProjectSettings {
     /// Its place among the projects in the sidebar and Settings → Projects, set by
     /// dragging its heading; projects without one follow the others of their group.
     pub order: Option<u32>,
+    /// The sidebar group it is listed under, gathered with the projects of the same
+    /// name under one heading; `None` leaves it in the ungrouped list.
+    pub group: Option<String>,
     /// The agent new threads in the project start with.
     pub agent: Option<ChatHarness>,
     /// The model new threads in the project start on (the agent's own model id).
@@ -1049,6 +1056,9 @@ pub struct LoadedConfig {
     /// When the workspace tab bar is visible.
     #[serde(default)]
     pub tab_bar_visibility: TabBarVisibility,
+    /// Whether projects naming a group are gathered under its heading in the sidebar.
+    #[serde(default = "default_true")]
+    pub group_projects: bool,
     /// Message text size of every chat; see [`DEFAULT_CHAT_TEXT_SIZE`].
     #[serde(default = "default_chat_text_size")]
     pub chat_text_size: f32,
@@ -1123,6 +1133,7 @@ impl Default for LoadedConfig {
             focus_indicator: FocusIndicator::default(),
             spinner: SpinnerStyle::default(),
             tab_bar_visibility: TabBarVisibility::default(),
+            group_projects: true,
             chat_text_size: DEFAULT_CHAT_TEXT_SIZE,
             file_text_size: None,
             ui_text_sizes: UiTextSizes::default(),
@@ -1974,6 +1985,20 @@ impl LoadedConfig {
         Ok(())
     }
 
+    /// Persist whether projects naming a group are gathered in the sidebar; on, the
+    /// default, removes the key.
+    pub fn save_group_projects(&mut self, grouped: bool) -> Result<(), String> {
+        update_table(&self.path, "workspace", |table| {
+            if grouped {
+                table.remove("group_projects");
+            } else {
+                set_table_value(table, "group_projects", false.into());
+            }
+        })?;
+        self.group_projects = grouped;
+        Ok(())
+    }
+
     /// Persist what a terminal does when a dev server starts; Offer, the default,
     /// removes it.
     pub fn save_dev_server(&mut self, action: DevServer) -> Result<(), String> {
@@ -2820,6 +2845,7 @@ fn write_project_table(projects: &mut toml_edit::Table, key: &str, settings: &Pr
     set("pinned", settings.pinned.then(|| true.into()));
     set("archived", settings.archived.then(|| true.into()));
     set("order", settings.order.map(|order| i64::from(order).into()));
+    set("group", settings.group.as_deref().map(Into::into));
     set("agent", settings.agent.map(|agent| agent.program().into()));
     set("model", settings.model.as_deref().map(Into::into));
     set("worktree", settings.worktree.map(|mode| mode.id().into()));
@@ -3291,6 +3317,17 @@ fn apply_source(source: &str, loaded: &mut LoadedConfig) {
                 ),
             }
         }
+        if let Some(value) = workspace.get("group_projects") {
+            match value.as_bool() {
+                Some(grouped) => loaded.group_projects = grouped,
+                None => invalid(
+                    loaded,
+                    "workspace.group_projects",
+                    "true or false",
+                    "configuration",
+                ),
+            }
+        }
         if let Some(value) = workspace.get("dev_server") {
             match value.as_str().and_then(DevServer::parse) {
                 Some(action) => loaded.dev_server = action,
@@ -3610,7 +3647,11 @@ fn apply_projects(document: &toml::Table, loaded: &mut LoadedConfig) {
             continue;
         };
         let mut settings = ProjectSettings::default();
-        for (name, slot) in [("name", &mut settings.name), ("model", &mut settings.model)] {
+        for (name, slot) in [
+            ("name", &mut settings.name),
+            ("model", &mut settings.model),
+            ("group", &mut settings.group),
+        ] {
             if let Some(value) = table.get(name) {
                 match value
                     .as_str()
@@ -4651,6 +4692,47 @@ mod tests {
     }
 
     #[test]
+    fn group_projects_defaults_on_round_trips_and_rejects_non_booleans() {
+        let root = std::env::temp_dir().join(format!(
+            "compi-group-projects-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.toml");
+        fs::write(&path, "version = 1\n[workspace]\nconfirm_close = true\n").unwrap();
+        let mut loaded = load(Some(&path), FontOverrides::default());
+        assert!(loaded.group_projects);
+        loaded.save_group_projects(false).unwrap();
+        let reloaded = load(Some(&path), FontOverrides::default());
+        assert!(!reloaded.group_projects);
+        assert!(reloaded.confirm_close);
+        loaded.save_group_projects(true).unwrap();
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("group_projects")
+        );
+        fs::write(
+            &path,
+            "version = 1\n[workspace]\ngroup_projects = \"yes\"\n",
+        )
+        .unwrap();
+        let invalid = load(Some(&path), FontOverrides::default());
+        assert!(invalid.group_projects);
+        assert!(
+            invalid
+                .diagnostics
+                .iter()
+                .any(|message| message.contains("workspace.group_projects"))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn tab_bar_visibility_round_trips_and_rejects_invalid_values() {
         let root = std::env::temp_dir().join(format!(
             "compi-tab-bar-config-{}-{}",
@@ -4957,6 +5039,7 @@ mod tests {
             pinned: true,
             archived: true,
             order: Some(3),
+            group: Some("Work".into()),
             agent: Some(ChatHarness::Omp),
             model: Some("anthropic/claude-opus-5-5".into()),
             worktree: Some(ChatWorktreeMode::Worktree),

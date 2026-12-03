@@ -27,6 +27,7 @@ pub(in crate::gui) mod notifications;
 pub(in crate::gui) mod palette;
 pub(in crate::gui) mod pane_drag;
 pub(in crate::gui) mod performance;
+pub(in crate::gui) mod pick;
 pub(in crate::gui) mod presentation;
 pub(in crate::gui) mod program_status;
 pub(in crate::gui) mod project_icon_picker;
@@ -370,13 +371,25 @@ pub(super) enum TextPurpose {
     SaveArrangement(TabId),
     /// A new group holding the tab; the name may be empty.
     NewTabGroup(TabId),
+    /// A new group holding every picked tab; the name may be empty.
+    NewTabGroupFor(Vec<TabId>),
     RenameTabGroup(compi_protocol::TabGroupId),
+    /// The sidebar group's new name; empty leaves its projects ungrouped.
+    RenameProjectGroup(String),
+    /// A new sidebar group holding the project.
+    NewProjectGroup(compi_protocol::Project),
 }
 
 impl TextPurpose {
     /// Group names may be empty: the group shows only its colour.
     pub(super) fn allows_empty(&self) -> bool {
-        matches!(self, Self::NewTabGroup(_) | Self::RenameTabGroup(_))
+        matches!(
+            self,
+            Self::NewTabGroup(_)
+                | Self::NewTabGroupFor(_)
+                | Self::RenameTabGroup(_)
+                | Self::RenameProjectGroup(_)
+        )
     }
 }
 
@@ -443,14 +456,6 @@ pub(super) enum Overlay {
     /// Backed-up edits of files no pane has open.
     Recover {
         backups: Vec<unsaved::BackupEntry>,
-    },
-    /// Bound to one tab; mirror/flip apply to whichever preset is selected.
-    Arrangements {
-        tab_id: TabId,
-        transform: crate::arrangement::Transform,
-        confirm_delete: Option<String>,
-        /// Other tabs in this workspace to merge into `tab_id`, in tab order.
-        merge: Vec<TabId>,
     },
     AddProject,
     /// Choose project icon, from Settings → Projects.
@@ -999,6 +1004,7 @@ impl CompiApp {
             tab_drag_origin: None,
             dragging_tab: None,
             dragging_group: None,
+            tab_pick: Default::default(),
             drag_position: None,
             tab_strip: Default::default(),
             tab_bar_hovered: false,
@@ -3926,6 +3932,11 @@ impl CompiApp {
             cx.notify();
             return true;
         }
+        if key.key == "escape" && !self.tab_pick.tabs().is_empty() {
+            self.clear_tab_pick();
+            cx.notify();
+            return true;
+        }
         if key.key == "escape" && self.divider_drag.is_some() {
             self.divider_drag = None;
             self.preview_layout = None;
@@ -4039,11 +4050,7 @@ impl CompiApp {
                 }
                 _ => {
                     // Printable and composing input belongs to native text fields, never menus.
-                    if !matches!(self.overlay, Some(Overlay::Arrangements { .. }))
-                        && key.key_char.is_some()
-                        && !key.modifiers.control
-                        && !key.modifiers.platform
-                    {
+                    if key.key_char.is_some() && !key.modifiers.control && !key.modifiers.platform {
                         return false;
                     }
                 }
@@ -4105,7 +4112,6 @@ impl CompiApp {
                     | Overlay::Unsaved { .. }
                     | Overlay::Diagnostics
                     | Overlay::ChooseNewTab
-                    | Overlay::Arrangements { .. }
                     | Overlay::AddProject
             )
         ) {
@@ -4476,7 +4482,24 @@ impl CompiApp {
                     self.focus_pane(target);
                 }
             }
-            Command::ArrangePanes => self.open_arrangements(),
+            Command::LayoutColumns => {
+                self.apply_layout_builtin(crate::arrangement::Builtin::Columns, window)
+            }
+            Command::LayoutRows => {
+                self.apply_layout_builtin(crate::arrangement::Builtin::Rows, window)
+            }
+            Command::LayoutGrid => {
+                self.apply_layout_builtin(crate::arrangement::Builtin::Grid, window)
+            }
+            Command::LayoutMainSide => {
+                self.apply_layout_builtin(crate::arrangement::Builtin::MainSide, window)
+            }
+            Command::LayoutMainTop => {
+                self.apply_layout_builtin(crate::arrangement::Builtin::MainTop, window)
+            }
+            Command::LayoutEqualize => {
+                self.apply_layout_builtin(crate::arrangement::Builtin::Equalize, window)
+            }
             Command::SaveArrangement => self.open_save_arrangement(),
             Command::MirrorArrangement
             | Command::FlipArrangement
@@ -4851,12 +4874,30 @@ impl CompiApp {
                         cx.notify();
                         return;
                     }
+                    TextPurpose::NewTabGroupFor(tab_ids) => {
+                        self.create_group_for(tab_ids, label);
+                        window.focus(&self.focus_handle, cx);
+                        cx.notify();
+                        return;
+                    }
                     TextPurpose::RenameTabGroup(group_id) => WorkspaceMutation::UpdateTabGroup {
                         group_id,
                         name: Some(label),
                         color: None,
                         folded: None,
                     },
+                    TextPurpose::RenameProjectGroup(from) => {
+                        self.rename_project_group(&from, &label, cx);
+                        window.focus(&self.focus_handle, cx);
+                        cx.notify();
+                        return;
+                    }
+                    TextPurpose::NewProjectGroup(project) => {
+                        self.set_project_group(&project, Some(label), cx);
+                        window.focus(&self.focus_handle, cx);
+                        cx.notify();
+                        return;
+                    }
                 };
                 self.mutate(operation, true);
             }
@@ -4944,9 +4985,7 @@ impl CompiApp {
                         self.global_error = Some(reason);
                         return;
                     }
-                    if !matches!(choice.action, ChoiceAction::ArrangementTab(_)) {
-                        self.dismiss_overlay();
-                    }
+                    self.dismiss_overlay();
                     match choice.action {
                         ChoiceAction::Command(command) => self.execute(command, window, cx),
                         ChoiceAction::Workspace(id) => {
@@ -4983,22 +5022,6 @@ impl CompiApp {
                                 self.recover_backup(backup, window, cx);
                             }
                         }
-                        ChoiceAction::Arrangement(choice) => {
-                            if let Overlay::Arrangements {
-                                tab_id,
-                                transform,
-                                merge,
-                                ..
-                            } = &other
-                            {
-                                self.apply_arrangement_choice(
-                                    tab_id, merge, &choice, *transform, window,
-                                );
-                            }
-                        }
-                        ChoiceAction::ArrangementTab(source) => {
-                            self.toggle_arrangement_tab(&source);
-                        }
                     }
                 }
             }
@@ -5022,9 +5045,6 @@ enum ChoiceAction {
     /// A thread, from the palette, by its chat's id: opened, or its pane focused.
     Thread(String),
     Window(AnyWindowHandle),
-    Arrangement(arrangements::ArrangementChoice),
-    /// Toggles whether another tab is merged by the arrangement picker.
-    ArrangementTab(TabId),
     /// A backup in `Overlay::Recover`, by index.
     Recover(usize),
     /// Name a new group holding the tab.
@@ -5439,14 +5459,6 @@ impl CompiApp {
                         }
                     }
                 }
-            }
-            Some(Overlay::Arrangements {
-                tab_id,
-                confirm_delete,
-                merge,
-                ..
-            }) => {
-                choices = self.arrangement_choices(tab_id, merge, confirm_delete.as_deref());
             }
             Some(Overlay::Recover { backups }) => {
                 choices = self.recover_choices(backups, &query);
@@ -5939,6 +5951,8 @@ impl CompiApp {
             let selected = self
                 .selected_tab()
                 .is_some_and(|selected| selected.id == id);
+            let picked = self.tab_pick.contains(&id);
+            let context_session = session.map(|session| session.id.clone());
             let panes = self.tab_panes(tab);
             let (primary, secondary) = self.metadata_tab_caption(tab, &panes);
             let drop_here = pane_drop.is_some_and(|tab| tab == Some(&id));
@@ -6009,7 +6023,7 @@ impl CompiApp {
                             ))
                             .opacity(header_alpha))
                         })
-                        .when(drop_here, |tab| {
+                        .when(drop_here || picked, |tab| {
                             tab.border_1()
                                 .border_color(color(colors.accent))
                                 .bg(color(colors.accent).opacity(0.18))
@@ -6018,7 +6032,18 @@ impl CompiApp {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        let shift = event.modifiers.shift;
+                        let toggle = event.modifiers.control || event.modifiers.platform;
+                        if shift || toggle {
+                            // Picking only: the tab is not opened, and no drag starts.
+                            let order = this.strip_tab_order();
+                            this.pick_click(&order, &id, shift, toggle);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
                         this.select_terminal(id.clone(), false);
+                        this.pick_click(&[], &id, false, false);
                         this.dragging_tab = Some(id.clone());
                         this.tab_drag_origin = Some(event.position);
                         this.titlebar_drag = false;
@@ -6029,9 +6054,20 @@ impl CompiApp {
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        // The menu targets this tab without switching to it; its pane
-                        // actions apply to the clicked tab's panes.
-                        this.open_tab_menu(context_id.clone(), event.position, window, cx);
+                        // Picked tabs act together; otherwise the menu targets this tab
+                        // without switching to it, its pane actions on its own panes.
+                        let picked = context_session.clone().is_some_and(|session_id| {
+                            this.open_pick_menu(
+                                context_id.clone(),
+                                session_id,
+                                event.position,
+                                window,
+                                cx,
+                            )
+                        });
+                        if !picked {
+                            this.open_tab_menu(context_id.clone(), event.position, window, cx);
+                        }
                         cx.stop_propagation();
                         cx.notify();
                     }),
@@ -6183,6 +6219,8 @@ impl CompiApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, _| {
+                    // Empty space between the chips: the pick is dropped.
+                    this.clear_tab_pick();
                     this.titlebar_drag = true;
                     this.tab_drag_origin = Some(event.position);
                     #[cfg(target_os = "macos")]

@@ -97,13 +97,23 @@ pub(super) enum ProjectLine {
     Last,
 }
 
+/// Where over a heading a dragged heading is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProjectZone {
+    /// Its top: the project lands before the heading's.
+    Before,
+    /// Its middle: the project joins the heading's group.
+    Onto,
+    /// Its bottom: the project lands after the heading's.
+    After,
+}
+
 /// The heading a dragged heading is over, and where its project would land.
 pub(super) struct ProjectDrop {
     moved: Project,
     over: Project,
-    /// The pointer is over the heading's lower half: the project lands after it.
-    after: bool,
-    /// Nothing when the project would not move.
+    zone: ProjectZone,
+    /// Nothing when the project would not move, or would join the heading's group.
     line: Option<ProjectLine>,
 }
 
@@ -157,21 +167,24 @@ fn moved_order<'a>(
     after: bool,
 ) -> Option<Vec<&'a ListedProject>> {
     let from = listed.iter().position(|listed| listed.project == *moved)?;
-    let group = listed[from].group();
-    let mut order: Vec<&ListedProject> = listed
+    let tier = listed[from].tier();
+    let group = listed[from].group.clone();
+    // The list stands by tier and group, so a dragged project stays within its own run:
+    // a group's projects keep together, and pinned, other and archived keep apart.
+    let in_run = |listed: &ListedProject| listed.tier() == tier && listed.group == group;
+    let mut order: Vec<&'a ListedProject> = listed
         .iter()
         .filter(|listed| listed.project != *moved)
         .collect();
     let target = order.iter().position(|listed| listed.project == *over)? + usize::from(after);
-    // The list is sorted by group, so the group's places run from its first to its last.
     let start = order
         .iter()
-        .position(|listed| listed.group() >= group)
+        .position(|listed| in_run(listed))
         .unwrap_or(order.len());
     let end = order
         .iter()
-        .position(|listed| listed.group() > group)
-        .unwrap_or(order.len());
+        .rposition(|listed| in_run(listed))
+        .map_or(start, |last| last + 1);
     let index = target.clamp(start, end);
     (index != from).then(|| {
         order.insert(index, &listed[from]);
@@ -262,7 +275,8 @@ impl CompiApp {
     }
 
     /// The pointer moved over `project`'s heading during a heading drag: over its upper
-    /// half the dragged project would land before it, over its lower half after it.
+    /// quarter the dragged project would land before it, over its lower quarter after
+    /// it, and over its middle it would join the heading's group.
     pub(super) fn hover_project_drop(
         &mut self,
         event: &DragMoveEvent<ProjectDrag>,
@@ -272,23 +286,57 @@ impl CompiApp {
         if !event.bounds.contains(&event.event.position) {
             return;
         }
-        let after = event.event.position.y > event.bounds.center().y;
+        let quarter = event.bounds.size.height * 0.25;
+        let y = event.event.position.y;
+        let zone = if y < event.bounds.top() + quarter {
+            ProjectZone::Before
+        } else if y > event.bounds.bottom() - quarter {
+            ProjectZone::After
+        } else {
+            ProjectZone::Onto
+        };
         let moved = &event.drag(cx).project;
-        if self.sidebar.project_drop.as_ref().is_some_and(|drop| {
-            drop.moved == *moved && drop.over == *project && drop.after == after
-        }) {
+        // A heading dropped on itself keeps its own half: before or after.
+        let zone = if *moved == *project && zone == ProjectZone::Onto {
+            if y > event.bounds.center().y {
+                ProjectZone::After
+            } else {
+                ProjectZone::Before
+            }
+        } else {
+            zone
+        };
+        if self
+            .sidebar
+            .project_drop
+            .as_ref()
+            .is_some_and(|drop| drop.moved == *moved && drop.over == *project && drop.zone == zone)
+        {
             return;
         }
         let listed = self.listed_projects();
-        let line = moved_order(&listed, moved, project, after)
-            .and_then(|order| project_line(&order, moved));
+        let line = match zone {
+            ProjectZone::Onto => None,
+            zone => moved_order(&listed, moved, project, zone == ProjectZone::After)
+                .and_then(|order| project_line(&order, moved)),
+        };
         self.sidebar.project_drop = Some(ProjectDrop {
             moved: moved.clone(),
             over: project.clone(),
-            after,
+            zone,
             line,
         });
         cx.notify();
+    }
+
+    /// The heading a dragged heading is over to join its group, while one is dragged.
+    pub(super) fn project_drop_onto(&self, cx: &App) -> Option<&Project> {
+        self.sidebar
+            .project_drop
+            .as_ref()
+            .filter(|_| cx.has_active_drag())
+            .filter(|drop| drop.zone == ProjectZone::Onto)
+            .map(|drop| &drop.over)
     }
 
     /// The pointer left the sidebar during a heading drag: no line shows.
@@ -313,14 +361,27 @@ impl CompiApp {
             .and_then(|drop| drop.line.as_ref())
     }
 
-    /// A heading was dropped on the sidebar: its project lands where the line showed,
-    /// and the order is saved.
+    /// A heading was dropped on the sidebar: its project joins the heading's group, or
+    /// lands where the line showed, and the order is saved.
     pub(super) fn drop_project(&mut self, drag: &ProjectDrag, cx: &mut Context<Self>) {
         let Some(target) = self.sidebar.project_drop.take() else {
             return;
         };
+        if target.zone == ProjectZone::Onto {
+            let group = self
+                .project_settings(&target.over)
+                .and_then(|settings| settings.group.clone());
+            self.set_project_group(&drag.project, group, cx);
+            cx.notify();
+            return;
+        }
         let listed = self.listed_projects();
-        if let Some(order) = moved_order(&listed, &drag.project, &target.over, target.after) {
+        if let Some(order) = moved_order(
+            &listed,
+            &drag.project,
+            &target.over,
+            target.zone == ProjectZone::After,
+        ) {
             let order: Vec<Project> = order
                 .into_iter()
                 .map(|listed| listed.project.clone())
@@ -541,6 +602,7 @@ mod tests {
             project: project(root),
             pinned,
             archived,
+            group: None,
         })
         .collect();
         let moved = |root: &str, over: &str, after: bool| {

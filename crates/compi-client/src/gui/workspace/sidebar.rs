@@ -109,13 +109,13 @@ struct LabelRename {
 
 /// A workspace New workspace asked the daemon for.
 struct NewWorkspace {
-    /// The tab Move to workspace › New workspace… moves into it.
-    moving: Option<TabId>,
+    /// The tabs Move to workspace › New workspace… moves into it.
+    moving: Vec<TabId>,
 }
 
 /// One card as the sidebar draws it: one tab.
-struct SidebarCard {
-    tab: TabId,
+pub(super) struct SidebarCard {
+    pub(super) tab: TabId,
     /// The workspace whose group shows it.
     session: SessionId,
     title: String,
@@ -201,8 +201,13 @@ fn card_note(card: &SidebarCard, now: u64) -> Option<String> {
 }
 
 /// A listed project's cards.
-struct ProjectSection {
+pub(super) struct ProjectSection {
     project: Project,
+    /// The sidebar group its heading stands under, when the sidebar groups projects.
+    group: Option<String>,
+    /// Its group is folded; the heading hides with the group's other projects.
+    group_folded: bool,
+    /// Its own heading or its group is folded; the cards are hidden.
     folded: bool,
     cards: Vec<SidebarCard>,
 }
@@ -228,19 +233,20 @@ fn card_order(tabs: &[TabId], pinned: &[TabId]) -> Vec<TabId> {
         .collect()
 }
 
-/// Group cards by the listed projects (`projects`, Home among them), in that list's
-/// order and each card's order. Every listed project has a section, with cards or not;
-/// a card whose project is not listed is in `home`'s.
+/// Group cards by the listed projects (`projects`, Home among them, each with the
+/// sidebar group it names), in that list's order and each card's order. Every listed
+/// project has a section, with cards or not; a card whose project is not listed is in
+/// `home`'s.
 fn project_sections(
-    projects: Vec<Project>,
+    projects: Vec<(Project, Option<String>)>,
     home: &Project,
     cards: impl IntoIterator<Item = SidebarCard>,
-    folded: impl Fn(&Project) -> bool,
+    folded: impl Fn(&Project, Option<&str>) -> (bool, bool),
 ) -> Vec<ProjectSection> {
     let indices: HashMap<_, _> = projects
         .iter()
         .enumerate()
-        .map(|(index, project)| (project, index))
+        .map(|(index, (project, _))| (project, index))
         .collect();
     let home = indices.get(home).copied();
     let mut sections: Vec<_> = projects.iter().map(|_| Vec::new()).collect();
@@ -252,12 +258,26 @@ fn project_sections(
     projects
         .into_iter()
         .zip(sections)
-        .map(|(project, cards)| ProjectSection {
-            folded: folded(&project),
-            project,
-            cards,
+        .map(|((project, group), cards)| {
+            let (group_folded, folded) = folded(&project, group.as_deref());
+            ProjectSection {
+                project,
+                group,
+                group_folded,
+                folded: folded || group_folded,
+                cards,
+            }
         })
         .collect()
+}
+
+/// Whether a group heading stands before `section`: it names a group the sections
+/// before it do not.
+fn heads_group(section: &ProjectSection, previous: Option<&str>) -> bool {
+    section
+        .group
+        .as_deref()
+        .is_some_and(|group| Some(group) != previous)
 }
 
 /// Whether every word of `query` (lowercase) is in one of `fields`.
@@ -273,17 +293,27 @@ fn searching(query: &str) -> bool {
 }
 
 /// Search temporarily expands matching sections.
-fn shown_cards(sections: &[ProjectSection]) -> impl Iterator<Item = &SidebarCard> {
+pub(super) fn shown_cards(sections: &[ProjectSection]) -> impl Iterator<Item = &SidebarCard> {
     sections
         .iter()
         .filter(|section| !section.folded)
         .flat_map(|section| &section.cards)
 }
 
-/// Every section has one header; folded sections show no cards.
+/// Every section has one header, and every group of sections one more above its
+/// first; a folded group hides its projects' headers, and folded sections show no
+/// cards.
 fn card_row(sections: &[ProjectSection], mut shown: usize) -> Option<usize> {
     let mut row = 0;
+    let mut group: Option<&str> = None;
     for section in sections {
+        if heads_group(section, group) {
+            group = section.group.as_deref();
+            row += 1;
+        }
+        if section.group_folded {
+            continue;
+        }
         row += 1;
         if section.folded {
             continue;
@@ -309,7 +339,7 @@ fn new_workspace_label<'a>(labels: impl IntoIterator<Item = &'a str>) -> String 
 
 /// Moving tab `tab` to the end of workspace `target`, out of any group; nothing when
 /// it is already there or either is gone.
-fn move_to_workspace(
+pub(super) fn move_to_workspace(
     sessions: &[WorkspaceSession],
     tab: &TabId,
     target: &SessionId,
@@ -494,14 +524,14 @@ fn menu_entries<A>(
 }
 
 impl CompiApp {
-    fn sidebar_sections(&self) -> Vec<ProjectSection> {
+    pub(super) fn sidebar_sections(&self) -> Vec<ProjectSection> {
         let query = &self.sidebar.query;
         let searching = searching(query);
-        let projects = self
+        let projects: Vec<(Project, Option<String>)> = self
             .listed_projects()
             .into_iter()
-            .map(|listed| listed.project)
-            .filter(|project| !self.project_archived(project))
+            .filter(|listed| !self.project_archived(&listed.project))
+            .map(|listed| (listed.project, listed.group))
             .collect();
         let home = self.home_project();
         let selected = self.selected_tab().map(|tab| &tab.id);
@@ -519,8 +549,13 @@ impl CompiApp {
                     })
             })
             .filter(|card| !searching || card.matches(query));
-        let mut sections = project_sections(projects, &home, cards, |project| {
-            !searching && self.state.project_folded(Some(project))
+        let mut sections = project_sections(projects, &home, cards, |project, group| {
+            let group_folded =
+                !searching && group.is_some_and(|group| self.state.group_folded(group));
+            (
+                group_folded,
+                !searching && self.state.project_folded(Some(project)),
+            )
         });
         if searching {
             sections.retain(|section| {
@@ -692,19 +727,7 @@ impl CompiApp {
 
     /// How many cards Go to sidebar card 1–9 reach.
     pub(super) fn sidebar_card_count(&self) -> usize {
-        if searching(&self.sidebar.query) {
-            return shown_cards(&self.sidebar_sections())
-                .take(SHORTCUT_CARDS)
-                .count();
-        }
-        self.workspace
-            .iter()
-            .flat_map(|workspace| &workspace.sessions)
-            .flat_map(|session| &session.tabs)
-            .filter(|tab| {
-                let project = self.section_project(tab.project.as_ref());
-                !self.state.project_folded(Some(&project))
-            })
+        shown_cards(&self.sidebar_sections())
             .take(SHORTCUT_CARDS)
             .count()
     }
@@ -769,10 +792,10 @@ impl CompiApp {
     }
 
     /// New workspace: makes "Workspace N" at once and renames its label in place; with
-    /// `moving`, moves that tab into it once it is there.
-    fn new_workspace(
+    /// `moving`, moves those tabs into it once it is there.
+    pub(super) fn new_workspace(
         &mut self,
-        moving: Option<TabId>,
+        moving: Vec<TabId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -911,10 +934,12 @@ impl CompiApp {
             if waiting && let Some(rename) = &mut self.sidebar.rename {
                 rename.session = Some(session.clone());
             }
-            if let Some(tab) = creating.moving {
+            if !creating.moving.is_empty() {
                 let session = session.clone();
-                // The rename follows once the move is done.
-                self.move_tab_to_workspace(&tab, &session);
+                // The rename follows once the moves are done.
+                for tab in &creating.moving {
+                    self.move_tab_to_workspace(tab, &session);
+                }
                 return;
             }
         }
@@ -1152,7 +1177,15 @@ impl CompiApp {
         self.sidebar.highlight = None;
     }
 
-    /// Right-click on tab `id`'s card in workspace `session` (`card_menu_rows`).
+    /// Folds or unfolds a project group's heading in the sidebar.
+    pub(super) fn toggle_project_group_fold(&mut self, group: &str) {
+        self.state.toggle_group_folded(group);
+        self.save_state();
+        self.sidebar.highlight = None;
+    }
+
+    /// Right-click on tab `id`'s card in workspace `session` (`card_menu_rows`), or on
+    /// every picked card when it is part of a pick.
     fn open_card_menu(
         &mut self,
         id: TabId,
@@ -1161,6 +1194,9 @@ impl CompiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.open_pick_menu(id.clone(), session.clone(), position, window, cx) {
+            return;
+        }
         let tab = self.tab_by_id(&id);
         let path = tab.and_then(|tab| self.tab_path(tab));
         let chat_content = tab.and_then(|tab| self.tab_chat_content(tab)).cloned();
@@ -1270,12 +1306,68 @@ impl CompiApp {
             menu_item(
                 "New workspace…",
                 cx.listener(move |this, _, window, cx| {
-                    this.new_workspace(Some(tab.clone()), window, cx);
+                    this.new_workspace(vec![tab.clone()], window, cx);
                 }),
             )
             .into(),
         );
         entries
+    }
+
+    /// The project heading menu's Group submenu: New group…, the groups to join with
+    /// this project's own checked, and leaving its group.
+    fn project_group_entries(&self, project: Project, cx: &Context<Self>) -> MenuEntry {
+        let current = self
+            .project_settings(&project)
+            .and_then(|settings| settings.group.clone());
+        let new_project = project.clone();
+        let mut entries: Vec<MenuEntry> = vec![
+            menu_item(
+                "New group…",
+                cx.listener(move |this, _, _, cx| {
+                    this.open_overlay(
+                        Overlay::Text {
+                            purpose: TextPurpose::NewProjectGroup(new_project.clone()),
+                            title: "New project group",
+                        },
+                        "",
+                    );
+                    cx.notify();
+                }),
+            )
+            .into(),
+        ];
+        for group in self.project_groups() {
+            let join = group.clone();
+            let target = project.clone();
+            let checked = current.as_deref() == Some(group.as_str());
+            entries.push(
+                menu_item(
+                    group,
+                    cx.listener(move |this, _, _, cx| {
+                        this.set_project_group(&target, Some(join.clone()), cx);
+                        cx.notify();
+                    }),
+                )
+                .checked(checked)
+                .into(),
+            );
+        }
+        if current.is_some() {
+            let leave = project.clone();
+            entries.push(MenuEntry::Separator);
+            entries.push(
+                menu_item(
+                    "Remove from group",
+                    cx.listener(move |this, _, _, cx| {
+                        this.set_project_group(&leave, None, cx);
+                        cx.notify();
+                    }),
+                )
+                .into(),
+            );
+        }
+        controls::submenu("Group", entries)
     }
 
     /// Project actions keep the workspace selection separate from the project folder.
@@ -1292,7 +1384,7 @@ impl CompiApp {
             .and_then(|workspace| self.state.selected_session(workspace))
             .map(|session| session.id.clone());
         let rows = project_menu_rows(session.is_some());
-        let entries = menu_entries(rows, |action, reason| {
+        let mut entries = menu_entries(rows, |action, reason| {
             if action == ProjectAction::CopyPath {
                 return copy_entry(action.label(), Some(project.root.clone()), reason);
             }
@@ -1323,6 +1415,8 @@ impl CompiApp {
             .disabled_because(reason)
             .into()
         });
+        entries.push(MenuEntry::Separator);
+        entries.push(self.project_group_entries(project, cx));
         self.open_menu(position, Anchor::TopLeft, entries, window, cx);
     }
 
@@ -1743,15 +1837,34 @@ impl CompiApp {
         cx: &mut Context<Self>,
     ) {
         self.clear_sidebar_search(window, cx);
+        let sections = self.sidebar_sections();
+        if let Some(group) = sections
+            .iter()
+            .find(|section| section.project == *project)
+            .and_then(|section| section.group.clone())
+            && self.state.group_folded(&group)
+        {
+            self.toggle_project_group_fold(&group);
+        }
         if self.state.project_folded(Some(project)) {
             self.toggle_project_fold(Some(project));
         }
+        // A second read: the rows are counted as they will show, unfolded.
+        let sections = self.sidebar_sections();
         let mut row = 0;
-        for section in self.sidebar_sections() {
+        let mut group: Option<&str> = None;
+        for section in &sections {
+            if heads_group(section, group) {
+                group = section.group.as_deref();
+                row += 1;
+            }
             if section.project == *project {
                 let scroll = self.sidebar.scroll.clone();
                 window.on_next_frame(move |_, _| scroll.scroll_to_item(row));
                 break;
+            }
+            if section.group_folded {
+                continue;
             }
             row += 1 + if section.folded {
                 0
@@ -1785,8 +1898,29 @@ impl CompiApp {
         }
         let drop = self.card_drop(cx).cloned();
         let project_line = self.project_drop_line(cx).cloned();
+        let onto = self.project_drop_onto(cx).cloned();
         let count = sections.len();
+        // How many projects each group holds, for its heading's count while folded.
+        let mut group_projects: HashMap<String, usize> = HashMap::new();
+        for section in &sections {
+            if let Some(group) = section.group.as_deref() {
+                *group_projects.entry(group.to_owned()).or_default() += 1;
+            }
+        }
+        let mut group: Option<String> = None;
         for (at, section) in sections.into_iter().enumerate() {
+            if heads_group(&section, group.as_deref()) {
+                let name = section.group.clone().unwrap_or_default();
+                group = Some(name.clone());
+                let projects = group_projects.get(name.as_str()).copied().unwrap_or(1);
+                rows.push(
+                    self.render_group_header(rows.len(), &name, projects, section.group_folded, cx)
+                        .into_any_element(),
+                );
+            }
+            if section.group_folded {
+                continue;
+            }
             let target = drop.as_ref().filter(|drop| drop.project == section.project);
             // A dragged heading's line sits on the heading its project lands before, or
             // under the list's last row.
@@ -1800,7 +1934,8 @@ impl CompiApp {
                 self.render_project_header(
                     rows.len(),
                     &section,
-                    target.is_some_and(|drop| drop.joins),
+                    target.is_some_and(|drop| drop.joins)
+                        || onto.as_ref() == Some(&section.project),
                     header_line,
                     cx,
                 )
@@ -1874,6 +2009,129 @@ impl CompiApp {
                     .with_size(gpui_component::Size::Small),
             )
             .into_any_element()
+    }
+
+    /// The heading over a group's project headings: its name, how many projects it
+    /// holds, and a chevron. Click folds or unfolds the group; right-click opens its
+    /// menu.
+    fn render_group_header(
+        &self,
+        row: usize,
+        group: &str,
+        projects: usize,
+        folded: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let colors = *self.colors();
+        let muted = modal_text_color(colors.muted, &colors);
+        let fold = group.to_owned();
+        let menu = group.to_owned();
+        let tooltip = controls::tooltip(
+            group.to_owned(),
+            Some(
+                if folded {
+                    "Click to unfold this group"
+                } else {
+                    "Click to fold this group"
+                }
+                .into(),
+            ),
+            None,
+        );
+        div()
+            .id(("sidebar-group", row))
+            .relative()
+            .mx_2()
+            // Room between one group and the heading before it.
+            .mt(px(if row == 0 { 4.0 } else { 16.0 }))
+            .px_2p5()
+            .py_1()
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(px(UI_SMALL_TEXT_SIZE))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(color(if folded { muted } else { colors.foreground }))
+            .cursor_pointer()
+            .hover(|style| style.bg(color(blend_rgb(colors.surface, colors.foreground, 0.05))))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_project_group_fold(&fold);
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.open_project_group_menu(menu.clone(), event.position, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .when(self.context_menu.is_none(), |header| {
+                header.tooltip(tooltip)
+            })
+            .child(controls::glyph(IconName::ListTree, color(muted)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(group.to_owned()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(UI_MICRO_TEXT_SIZE))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(color(muted))
+                    .child(projects.to_string()),
+            )
+            .child(controls::glyph(
+                if folded {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                },
+                color(muted),
+            ))
+    }
+
+    /// A group heading's menu: rename the group, or turn its projects loose.
+    fn open_project_group_menu(
+        &mut self,
+        group: String,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rename = group.clone();
+        let ungroup = group.clone();
+        let entries: Vec<MenuEntry> = vec![
+            menu_item(
+                "Rename group…",
+                cx.listener(move |this, _, _, cx| {
+                    this.open_overlay(
+                        Overlay::Text {
+                            purpose: TextPurpose::RenameProjectGroup(rename.clone()),
+                            title: "Rename project group",
+                        },
+                        &rename,
+                    );
+                    cx.notify();
+                }),
+            )
+            .into(),
+            menu_item(
+                "Ungroup projects",
+                cx.listener(move |this, _, _, cx| {
+                    this.rename_project_group(&ungroup, "", cx);
+                    cx.notify();
+                }),
+            )
+            .into(),
+        ];
+        self.open_menu(position, Anchor::TopLeft, entries, window, cx);
     }
 
     /// A saved project (even before a tab is open), or the Loose tabs section. While a
@@ -2114,13 +2372,28 @@ impl CompiApp {
                 card.border_1()
                     .border_color(color(colors.accent).opacity(0.6))
             })
+            .when(self.tab_pick.contains(&card.tab), |card| {
+                card.border_1()
+                    .border_color(color(colors.accent))
+                    .bg(color(colors.accent).opacity(0.12))
+            })
             .hover(move |style| {
                 style
                     .bg(color(blend_rgb(colors.surface, colors.foreground, 0.06)))
                     .cursor_pointer()
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                let modifiers = event.modifiers();
+                let (shift, toggle) = (modifiers.shift, modifiers.control || modifiers.platform);
+                if shift || toggle {
+                    // Picking only: the card is not opened.
+                    let order = this.sidebar_tab_order();
+                    this.pick_click(&order, &open, shift, toggle);
+                    cx.notify();
+                    return;
+                }
                 this.open_card(open.clone(), window, cx);
+                this.pick_click(&[], &open, false, false);
             }))
             .on_mouse_down(
                 MouseButton::Right,
@@ -2506,14 +2779,14 @@ mod tests {
         let saved = project("/work/site");
         let unsaved = project("/work/other");
         let sections = project_sections(
-            vec![empty.clone(), saved.clone(), home()],
+            vec![(empty.clone(), None), (saved.clone(), None), (home(), None)],
             &home(),
             [
                 tab_card("home", &home()),
                 tab_card("site", &saved),
                 tab_card("other", &unsaved),
             ],
-            |_| false,
+            |_, _| (false, false),
         );
         let headers: Vec<_> = sections.iter().map(|section| &section.project).collect();
         assert_eq!(headers, [&empty, &saved, &home()]);
@@ -2534,14 +2807,46 @@ mod tests {
     fn folded_project_cards_are_skipped_by_sidebar_shortcuts() {
         let compi = project("/work/compi");
         let sections = project_sections(
-            vec![compi.clone(), home()],
+            vec![(compi.clone(), None), (home(), None)],
             &home(),
             [tab_card("a", &compi), tab_card("b", &home())],
-            |project| *project == compi,
+            |project, _| (false, *project == compi),
         );
         assert_eq!(targets(shown_cards(&sections)), tab_targets(&["b"]));
         assert_eq!(card_row(&sections, 0), Some(2));
         assert_eq!(card_row(&sections, 1), None);
+    }
+
+    #[test]
+    fn a_group_heading_takes_a_row_and_a_folded_group_hides_its_projects() {
+        let compi = project("/work/compi");
+        let site = project("/work/site");
+        let sections_for = |group_folded: bool| {
+            project_sections(
+                vec![
+                    (compi.clone(), Some("Work".into())),
+                    (site.clone(), Some("Work".into())),
+                    (home(), None),
+                ],
+                &home(),
+                [
+                    tab_card("a", &compi),
+                    tab_card("b", &site),
+                    tab_card("c", &home()),
+                ],
+                |_, group| (group_folded && group == Some("Work"), false),
+            )
+        };
+        let sections = sections_for(false);
+        // The heading, then each project's header and card, then Home's.
+        assert_eq!(card_row(&sections, 0), Some(2));
+        assert_eq!(card_row(&sections, 1), Some(4));
+        assert_eq!(card_row(&sections, 2), Some(6));
+        // Folded: the heading, then Home's header and card.
+        let folded = sections_for(true);
+        assert_eq!(targets(shown_cards(&folded)), tab_targets(&["c"]));
+        assert_eq!(card_row(&folded, 0), Some(2));
+        assert_eq!(card_row(&folded, 1), None);
     }
 
     #[test]
@@ -2556,6 +2861,8 @@ mod tests {
         cards[2].state = Some(ProgramState::Working);
         let mut section = ProjectSection {
             project: home(),
+            group: None,
+            group_folded: false,
             folded: true,
             cards,
         };

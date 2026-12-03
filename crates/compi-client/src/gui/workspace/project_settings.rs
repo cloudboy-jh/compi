@@ -49,6 +49,9 @@ pub(super) enum ProjectControl {
     ChangeIcon,
     ResetIcon,
     Pin,
+    /// Sets or changes the project's sidebar group.
+    Group,
+    ResetGroup,
     Model,
     Archive,
     Remove,
@@ -58,12 +61,14 @@ pub(super) struct ListedProject {
     pub(super) project: Project,
     pub(super) pinned: bool,
     pub(super) archived: bool,
+    /// The sidebar group it is listed under, when the sidebar groups projects.
+    pub(super) group: Option<String>,
 }
 
 impl ListedProject {
-    /// Its group in the list: pinned, the others, then archived. Dragging keeps a
-    /// project in its group.
-    pub(super) fn group(&self) -> (bool, bool) {
+    /// Its tier in the list: pinned, the others, then archived. Dragging keeps a
+    /// project in its tier.
+    pub(super) fn tier(&self) -> (bool, bool) {
         (self.archived, !self.pinned)
     }
 }
@@ -88,8 +93,14 @@ const WORKTREE_CHOICES: [Option<ChatWorktreeMode>; 3] = [
 
 /// The saved projects and `home`, which is listed even unsaved (pinned then) and is
 /// never archived. Archived projects come last and pinned projects first; within each
-/// group projects keep their dragged order, and those never dragged follow by key.
-fn listed_order(projects: &HashMap<String, ProjectSettings>, home: &Project) -> Vec<ListedProject> {
+/// tier projects keep their dragged order, and those never dragged follow by key. With
+/// `grouped` on, projects naming the same sidebar group stand together where the
+/// group's first project stood.
+fn listed_order(
+    projects: &HashMap<String, ProjectSettings>,
+    home: &Project,
+    grouped: bool,
+) -> Vec<ListedProject> {
     let home_folder = project_folder_key(home);
     let mut entries: Vec<_> = projects
         .iter()
@@ -100,6 +111,7 @@ fn listed_order(projects: &HashMap<String, ProjectSettings>, home: &Project) -> 
                 project,
                 pinned: settings.pinned,
                 archived: settings.archived && !is_home,
+                group: settings.group.clone().filter(|_| grouped),
             };
             Some((listed, settings.order, key, is_home))
         })
@@ -110,13 +122,59 @@ fn listed_order(projects: &HashMap<String, ProjectSettings>, home: &Project) -> 
             project: home.clone(),
             pinned: true,
             archived: false,
+            group: None,
         };
         entries.push((home, None, &home_key, true));
     }
     entries.sort_unstable_by_key(|(listed, order, key, _)| {
-        (listed.group(), order.unwrap_or(u32::MAX), *key)
+        (listed.tier(), order.unwrap_or(u32::MAX), *key)
     });
-    entries.into_iter().map(|(listed, ..)| listed).collect()
+    let listed: Vec<ListedProject> = entries.into_iter().map(|(listed, ..)| listed).collect();
+    if !grouped {
+        return listed;
+    }
+    gather_groups(listed)
+}
+
+/// Each named group's projects stand together where the group's first project stood,
+/// among the listed or the archived: gathering never moves a project across archived.
+/// A group may hold pinned and unpinned projects; its first project's place leads.
+fn gather_groups(entries: Vec<ListedProject>) -> Vec<ListedProject> {
+    let mut out: Vec<ListedProject> = Vec::with_capacity(entries.len());
+    let mut run: Vec<ListedProject> = Vec::new();
+    for entry in entries {
+        if run
+            .last()
+            .is_some_and(|last| last.archived != entry.archived)
+        {
+            out.extend(gather_run(std::mem::take(&mut run)));
+        }
+        run.push(entry);
+    }
+    out.extend(gather_run(run));
+    out
+}
+
+/// One run's projects with each group gathered at its first member.
+fn gather_run(mut remaining: Vec<ListedProject>) -> Vec<ListedProject> {
+    let mut out: Vec<ListedProject> = Vec::with_capacity(remaining.len());
+    // Removing from `remaining` keeps the cursor on the next project.
+    let cursor = 0;
+    while cursor < remaining.len() {
+        let Some(name) = remaining[cursor].group.clone() else {
+            out.push(remaining.remove(cursor));
+            continue;
+        };
+        let mut index = cursor;
+        while index < remaining.len() {
+            if remaining[index].group.as_deref() == Some(name.as_str()) {
+                out.push(remaining.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Whether every word of `query` (lowercase) is in the project's `name` or `place`.
@@ -388,8 +446,57 @@ impl CompiApp {
         });
     }
 
+    /// Puts `project` in `group` (trimmed; empty or `None` leaves its group) in the
+    /// sidebar, for every window.
+    pub(super) fn set_project_group(
+        &mut self,
+        project: &Project,
+        group: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let group = group
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty());
+        if self
+            .project_settings(project)
+            .and_then(|settings| settings.group.clone())
+            != group
+        {
+            self.edit_project(project, |settings| settings.group = group, cx);
+        }
+    }
+
+    /// Renames the sidebar group `from` to `to` across its projects; an empty `to`
+    /// leaves them ungrouped.
+    pub(super) fn rename_project_group(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        let to = to.trim();
+        let members: Vec<Project> = self
+            .config
+            .projects
+            .iter()
+            .filter(|(_, settings)| settings.group.as_deref() == Some(from))
+            .filter_map(|(key, _)| project_from_key(key))
+            .collect();
+        for project in members {
+            self.set_project_group(&project, (!to.is_empty()).then(|| to.to_owned()), cx);
+        }
+    }
+
+    /// The names of the sidebar groups projects name, in list order.
+    pub(super) fn project_groups(&self) -> Vec<String> {
+        let mut groups: Vec<String> = Vec::new();
+        for listed in self.listed_projects() {
+            if let Some(group) = listed.group
+                && !groups.contains(&group)
+            {
+                groups.push(group);
+            }
+        }
+        groups
+    }
+
     /// Changes what you set for `project` with `change`, and saves it.
-    fn edit_project(
+    pub(super) fn edit_project(
         &mut self,
         project: &Project,
         change: impl FnOnce(&mut ProjectSettings),
@@ -450,7 +557,11 @@ impl CompiApp {
 
     /// Saved projects, including those with pre-existing customizations.
     pub(super) fn listed_projects(&self) -> Vec<ListedProject> {
-        listed_order(&self.config.projects, &self.home_project())
+        listed_order(
+            &self.config.projects,
+            &self.home_project(),
+            self.config.group_projects,
+        )
     }
 
     /// The Projects page's search, as `host` (else the Settings pane with the
@@ -507,6 +618,10 @@ impl CompiApp {
             stops.push(action(Control::ChangeIcon));
             if settings.is_some_and(|settings| settings.icon.is_some()) {
                 stops.push(action(Control::ResetIcon));
+            }
+            stops.push(action(Control::Group));
+            if settings.is_some_and(|settings| settings.group.is_some()) {
+                stops.push(action(Control::ResetGroup));
             }
             stops.extend([
                 action(Control::Pin),
@@ -575,6 +690,20 @@ impl CompiApp {
                 self.edit_project(&project, |settings| settings.name = None, cx);
                 self.focus_project_control(Control::ChangeIcon);
             }
+            Control::Group => {
+                let current = self
+                    .project_settings(&project)
+                    .and_then(|settings| settings.group.clone())
+                    .unwrap_or_default();
+                self.open_overlay(
+                    Overlay::Text {
+                        purpose: TextPurpose::NewProjectGroup(project.clone()),
+                        title: "Project group",
+                    },
+                    &current,
+                );
+            }
+            Control::ResetGroup => self.set_project_group(&project, None, cx),
             Control::ChangeIcon => self.open_project_icon_picker(project, window, cx),
             Control::ResetIcon => {
                 self.edit_project(&project, |settings| settings.icon = None, cx);
@@ -1382,6 +1511,41 @@ impl CompiApp {
         .child(self.settings_focus_anchor(pin_focused, cx))
         .into_any_element();
 
+        // Group: the sidebar heading it stands under, or one to make for it.
+        let group_action = action(Control::Group);
+        let group_detail = match &settings.group {
+            Some(group) => {
+                format!("In “{group}”; its heading stands over this project in the sidebar.")
+            }
+            None => "Projects in one group share a foldable heading in the sidebar.".to_owned(),
+        };
+        let group_controls = buttons()
+            .when_some(settings.group.clone(), |controls, group| {
+                controls.child(
+                    div()
+                        .flex_none()
+                        .mr_1()
+                        .truncate()
+                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                        .text_color(muted)
+                        .child(group),
+                )
+            })
+            .child(self.settings_control(
+                row,
+                group_action,
+                controls::text_button("project-group", "Change group…").header(),
+                cx,
+            ))
+            .when(settings.group.is_some(), |controls| {
+                controls.child(reset(
+                    Control::ResetGroup,
+                    "project-reset-group",
+                    "Out of its group".to_owned(),
+                ))
+            })
+            .into_any_element();
+
         let picked = project.clone();
         let agent = self.preference_select(
             row,
@@ -1481,6 +1645,12 @@ impl CompiApp {
                 "Pin",
                 "Pinned projects come first in the sidebar and the project list.".into(),
                 pin,
+                row.compact,
+            )))
+            .child(line(self.settings_row(
+                "Group",
+                group_detail,
+                group_controls,
                 row.compact,
             )))
             .child(line(self.settings_row(
@@ -1637,7 +1807,7 @@ mod tests {
             root: "/home/me".into(),
         };
         let roots = |saved: &HashMap<String, ProjectSettings>| -> Vec<_> {
-            listed_order(saved, &home)
+            listed_order(saved, &home, false)
                 .into_iter()
                 .map(|listed| (listed.project.root, listed.pinned, listed.archived))
                 .collect()
@@ -1676,6 +1846,49 @@ mod tests {
     }
 
     #[test]
+    fn a_groups_projects_gather_at_its_first_one_never_across_archived() {
+        let settings = |pinned: bool, order: u32, group: Option<&str>| ProjectSettings {
+            saved: true,
+            pinned,
+            order: Some(order),
+            group: group.map(str::to_owned),
+            ..Default::default()
+        };
+        let saved: HashMap<_, _> = [
+            ("host:/a", settings(false, 0, Some("Work"))),
+            ("host:/b", settings(false, 1, None)),
+            ("host:/c", settings(false, 2, Some("Work"))),
+            ("host:/d", settings(false, 3, Some("Side"))),
+            ("host:/e", settings(true, 0, None)),
+            ("host:/f", settings(true, 1, Some("Side"))),
+            ("host:/g", settings(false, 4, None)),
+        ]
+        .into_iter()
+        .map(|(key, settings)| (key.to_owned(), settings))
+        .collect();
+        let home = Project {
+            environment: ContentEnvironment::Host,
+            root: "/home/me".into(),
+        };
+        let roots = |grouped: bool| -> Vec<String> {
+            listed_order(&saved, &home, grouped)
+                .into_iter()
+                .map(|listed| listed.project.root.clone())
+                .collect()
+        };
+        // Ungrouped: pinned first (/e, /f, Home), then the others by their order.
+        assert_eq!(
+            roots(false),
+            ["/e", "/f", "/home/me", "/a", "/b", "/c", "/d", "/g"]
+        );
+        // Grouped: Side gathers /d at pinned /f; Work gathers /c at /a; the rest stay.
+        assert_eq!(
+            roots(true),
+            ["/e", "/f", "/d", "/home/me", "/a", "/c", "/b", "/g"]
+        );
+    }
+
+    #[test]
     fn a_dragged_project_order_is_saved_and_new_projects_join_their_group_last() {
         let root = std::env::temp_dir().join(format!(
             "compi-project-order-{}-{}",
@@ -1701,7 +1914,7 @@ mod tests {
             root: root.into(),
         };
         let roots = |config: &crate::config::LoadedConfig| -> Vec<Project> {
-            listed_order(&config.projects, &home)
+            listed_order(&config.projects, &home, false)
                 .into_iter()
                 .map(|listed| listed.project)
                 .collect()
