@@ -581,68 +581,78 @@ const NEWER_KINDS: [&str; 4] = ["monitor", "browser", "chat", "review"];
 /// A format-3 daemon (protocol 26) reads every content leaf as a folder: it needs an
 /// `environment` and a `root` and ignores other keys. A format-4 daemon (protocol 27) knows
 /// only the `files` and `settings` kinds, and a format-7 one not `browser`. So a Monitor or
-/// Browser leaf is written as a Settings leaf marked `shows: monitor` or `shows: browser`,
-/// and Settings leaves get placeholder `environment` and `root`. Loading ignores the
-/// placeholders and `restore_newer_kinds` undoes the marking.
+/// Browser content is written as Settings marked `shows: monitor` or `shows: browser`,
+/// and Settings content gets placeholder `environment` and `root`. Format-6 and later
+/// daemons parse a terminal's `view` content too, so views are marked as content leaves
+/// are. Loading ignores the placeholders and `restore_newer_kinds` undoes the marking.
 fn mark_newer_kinds(value: &mut serde_json::Value) {
     use serde_json::Value;
-    match value {
-        Value::Array(items) => items.iter_mut().for_each(mark_newer_kinds),
-        Value::Object(object) => {
-            if object.get("type").and_then(Value::as_str) == Some("content")
-                && let Some(Value::Object(content)) = object.get_mut("content")
-            {
-                if let Some(kind) = content
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .filter(|kind| NEWER_KINDS.contains(kind))
-                    .map(str::to_owned)
-                {
-                    content.insert("kind".into(), Value::from("settings"));
-                    content.insert("shows".into(), Value::from(kind));
-                    content.insert("section".into(), Value::from("appearance"));
-                }
-                if content.get("kind").and_then(Value::as_str) == Some("settings") {
-                    content
-                        .entry("environment")
-                        .or_insert_with(|| serde_json::json!({ "type": "host" }));
-                    content.entry("root").or_insert_with(|| Value::from("/"));
-                }
-                return;
-            }
-            object.values_mut().for_each(mark_newer_kinds);
+    walk_contents(value, &mut |content| {
+        if let Some(kind) = content
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|kind| NEWER_KINDS.contains(kind))
+            .map(str::to_owned)
+        {
+            content.insert("kind".into(), Value::from("settings"));
+            content.insert("shows".into(), Value::from(kind));
+            content.insert("section".into(), Value::from("appearance"));
         }
-        _ => {}
-    }
+        if content.get("kind").and_then(Value::as_str) == Some("settings") {
+            content
+                .entry("environment")
+                .or_insert_with(|| serde_json::json!({ "type": "host" }));
+            content.entry("root").or_insert_with(|| Value::from("/"));
+        }
+    });
 }
 
-/// Undoes `mark_newer_kinds`, keeping a leaf's own fields (Monitor's page, Browser's
-/// URL, a chat's environment, a review's project). Every layout copy is walked.
+/// Undoes `mark_newer_kinds`, keeping a content's own fields (Monitor's page, Browser's
+/// URL, a chat's environment, a review's project).
 fn restore_newer_kinds(value: &mut serde_json::Value) {
     use serde_json::Value;
+    walk_contents(value, &mut |content| {
+        if let Some(kind) = content
+            .get("shows")
+            .and_then(Value::as_str)
+            .filter(|kind| NEWER_KINDS.contains(kind))
+            .map(str::to_owned)
+        {
+            content.remove("shows");
+            content.remove("section");
+            content.remove("root");
+            if kind != "chat" {
+                content.remove("environment");
+            }
+            content.insert("kind".into(), Value::from(kind));
+        }
+    });
+}
+
+/// Calls `visit` on every pane content within `value`: content leaves and terminal views,
+/// in every layout copy.
+fn walk_contents(
+    value: &mut serde_json::Value,
+    visit: &mut impl FnMut(&mut serde_json::Map<String, serde_json::Value>),
+) {
+    use serde_json::Value;
     match value {
-        Value::Array(items) => items.iter_mut().for_each(restore_newer_kinds),
+        Value::Array(items) => items.iter_mut().for_each(|item| walk_contents(item, visit)),
         Value::Object(object) => {
-            if object.get("type").and_then(Value::as_str) == Some("content")
-                && let Some(Value::Object(content)) = object.get_mut("content")
-            {
-                if let Some(kind) = content
-                    .get("shows")
-                    .and_then(Value::as_str)
-                    .filter(|kind| NEWER_KINDS.contains(kind))
-                    .map(str::to_owned)
-                {
-                    content.remove("shows");
-                    content.remove("section");
-                    content.remove("root");
-                    if kind != "chat" {
-                        content.remove("environment");
-                    }
-                    content.insert("kind".into(), Value::from(kind));
-                }
+            let content = match object.get("type").and_then(Value::as_str) {
+                Some("content") => object.get_mut("content"),
+                Some("pane") => object
+                    .get_mut("view")
+                    .and_then(|view| view.get_mut("content")),
+                _ => None,
+            };
+            if let Some(Value::Object(content)) = content {
+                visit(content);
                 return;
             }
-            object.values_mut().for_each(restore_newer_kinds);
+            object
+                .values_mut()
+                .for_each(|child| walk_contents(child, visit));
         }
         _ => {}
     }
@@ -1938,13 +1948,13 @@ mod tests {
         let (store, _) = WorkspaceStore::open_path(path.clone(), &[]).unwrap();
         let workspace = views_workspace();
         store.commit(&workspace).unwrap();
-        // Only content leaves are marked for older daemons; a view is stored as it is.
+        // A view is marked for older daemons as a content leaf is.
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let view = &saved["workspace"]["sessions"][0]["tabs"][0]["layout"]["first"]["view"];
-        assert_eq!(
-            *view,
-            serde_json::json!({ "content": { "kind": "monitor", "page": "processes" }, "side": "terminal" })
-        );
+        assert_eq!(view["content"]["kind"], "settings");
+        assert_eq!(view["content"]["shows"], "monitor");
+        assert_eq!(view["content"]["page"], "processes");
+        assert_eq!(view["side"], "terminal");
         let (_, reopened) = WorkspaceStore::open_path(path.clone(), &[]).unwrap();
         assert_eq!(reopened.sessions, workspace.sessions);
         let _ = fs::remove_file(path);
@@ -1968,6 +1978,120 @@ mod tests {
             active: Some(ContentTab::edit("/project/missing.rs")),
         });
         assert!(validate(&malformed).is_err());
+    }
+
+    #[test]
+    fn a_format_7_daemon_reaches_its_version_check_on_chat_and_browser_views() {
+        // Protocol 32's content kinds, as far as a format-7 daemon parses a layout,
+        // terminal views included.
+        #[derive(Deserialize)]
+        struct OldManifest {
+            format_version: u32,
+            workspace: OldWorkspace,
+        }
+        #[derive(Deserialize)]
+        struct OldWorkspace {
+            sessions: Vec<OldSession>,
+        }
+        #[derive(Deserialize)]
+        struct OldSession {
+            tabs: Vec<OldTab>,
+        }
+        #[derive(Deserialize)]
+        struct OldTab {
+            #[allow(dead_code)]
+            layout: OldLayout,
+            #[allow(dead_code)]
+            previous_layout: Option<OldLayout>,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum OldLayout {
+            Pane {
+                #[allow(dead_code)]
+                #[serde(default)]
+                view: Option<OldView>,
+            },
+            Content {
+                #[allow(dead_code)]
+                content: OldContent,
+            },
+            Split {
+                #[allow(dead_code)]
+                first: Box<OldLayout>,
+                #[allow(dead_code)]
+                second: Box<OldLayout>,
+            },
+        }
+        #[derive(Deserialize)]
+        struct OldView {
+            #[allow(dead_code)]
+            content: OldContent,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum OldContent {
+            Files(#[allow(dead_code)] FolderContent),
+            Settings(#[allow(dead_code)] SettingsContent),
+            Monitor(#[allow(dead_code)] MonitorContent),
+        }
+
+        // A terminal showing a chat, then a page, in both its current and previous layout.
+        let chat = PaneContent::Chat(compi_protocol::chat::ChatContent {
+            id: "chat-2".into(),
+            harness: compi_protocol::chat::ChatHarness::Omp,
+            environment: ContentEnvironment::Wsl {
+                distribution: "Ubuntu".into(),
+            },
+            folder: "/home/me/project".into(),
+            prefer: None,
+            session: None,
+            worktree: None,
+            draft_location: None,
+        });
+        let browser = PaneContent::Browser(BrowserContent {
+            url: "http://localhost:3000/".into(),
+        });
+        for (name, content) in [("chat", chat), ("browser", browser)] {
+            let (mut workspace, _) = content_workspace(SurfaceStatus::Lost);
+            let tab = &mut workspace.sessions[0].tabs[0];
+            let LayoutNode::Split { first, .. } = &mut tab.layout else {
+                unreachable!()
+            };
+            let Some(LayoutNode::Split { second, .. }) = tab.previous_layout.as_deref_mut() else {
+                unreachable!()
+            };
+            for terminal in [first, second] {
+                let LayoutNode::Pane { view: slot, .. } = &mut **terminal else {
+                    unreachable!()
+                };
+                *slot = Some(PaneView {
+                    content: content.clone(),
+                    side: PaneSide::View,
+                });
+            }
+            validate(&workspace).unwrap();
+            // Without the marking, the view would fail to parse and quarantine the file.
+            let plain = serde_json::to_value(Manifest {
+                format_version: FORMAT_VERSION,
+                workspace: workspace.clone(),
+            })
+            .unwrap();
+            assert!(
+                serde_json::from_value::<OldManifest>(plain).is_err(),
+                "{name}"
+            );
+
+            let path = test_path(&format!("view-downgrade-{name}"));
+            let (store, _) = WorkspaceStore::open_path(path.clone(), &[]).unwrap();
+            store.commit(&workspace).unwrap();
+            let old: OldManifest = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(old.format_version, FORMAT_VERSION);
+            assert_eq!(old.workspace.sessions[0].tabs.len(), 1);
+            let (_, reopened) = WorkspaceStore::open_path(path.clone(), &[]).unwrap();
+            assert_eq!(reopened.sessions, workspace.sessions, "{name}");
+            let _ = fs::remove_file(path);
+        }
     }
 
     #[test]

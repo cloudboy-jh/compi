@@ -16,11 +16,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ACTOR_QUEUE: usize = 64;
 const EFFECT_QUEUE: usize = 64;
 const SUBSCRIBER_QUEUE: usize = 64;
+/// How long a failed save waits before the workspace is saved again.
+const SAVE_RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct WorkspaceActor {
@@ -162,6 +164,24 @@ enum ProjectFound {
     },
 }
 
+/// Why the workspace refuses client changes.
+enum ReadOnly {
+    /// The last save failed. The workspace is saved again at `retry_at`, and the first
+    /// save that succeeds ends this.
+    SaveFailed { message: String, retry_at: Instant },
+    /// A worker stopped; nothing is saved again in this run.
+    Stopped(&'static str),
+}
+
+impl ReadOnly {
+    fn message(&self) -> &str {
+        match self {
+            Self::SaveFailed { message, .. } => message,
+            Self::Stopped(message) => message,
+        }
+    }
+}
+
 struct ActorState {
     workspace: StoredWorkspace,
     generation: ServerGeneration,
@@ -170,7 +190,7 @@ struct ActorState {
     queued: VecDeque<ActorCommand>,
     pending: Option<PendingCommit>,
     deferred_effect: Option<WorkspaceEffect>,
-    read_only_error: Option<String>,
+    read_only: Option<ReadOnly>,
     next_ordinal: u64,
     stopping: bool,
     /// The folders each tab's project was last asked for in this run, so a tab is looked
@@ -296,7 +316,7 @@ fn run_actor(
         queued: VecDeque::new(),
         pending: None,
         deferred_effect: None,
-        read_only_error: None,
+        read_only: None,
         next_ordinal: 1,
         stopping: false,
         projects_asked: HashMap::new(),
@@ -311,9 +331,12 @@ fn run_actor(
         match completion_receiver.try_recv() {
             Ok(completion) => finish_commit(&mut state, completion),
             Err(TryRecvError::Disconnected) => {
-                state.read_only_error = Some("workspace persistence worker stopped".into())
+                state.read_only = Some(ReadOnly::Stopped("workspace persistence worker stopped"))
             }
             Err(TryRecvError::Empty) => {}
+        }
+        if state.pending.is_none() {
+            retry_save(&mut state, &persist_sender);
         }
         if state.pending.is_none() {
             while let Some(command) = state.queued.pop_front() {
@@ -333,11 +356,7 @@ fn run_actor(
 
         match receiver.recv_timeout(Duration::from_millis(5)) {
             Ok(command) if state.pending.is_some() && is_commit_command(&command) => {
-                if state.queued.len() >= ACTOR_QUEUE {
-                    reject_busy(command, state.workspace.revision);
-                } else {
-                    state.queued.push_back(command);
-                }
+                hold(&mut state.queued, command, state.workspace.revision);
             }
             Ok(command) => {
                 if process_command(&mut state, command, &persist_sender) {
@@ -354,6 +373,47 @@ fn is_commit_command(command: &ActorCommand) -> bool {
     matches!(
         command,
         ActorCommand::Mutate(..) | ActorCommand::Observe(_) | ActorCommand::ConditionalStop(..)
+    )
+}
+
+/// Holds `command`, which changes the workspace, until the pending commit finishes. A full
+/// queue refuses a client's request as Busy, but a runtime observation is always held:
+/// dropping one (an Exited) would leave a dead pane Running and its removal awaiting
+/// cleanup for good. A newer size of a shell replaces one already held, so a burst of
+/// resizes holds one.
+fn hold(queued: &mut VecDeque<ActorCommand>, command: ActorCommand, revision: u64) {
+    match command {
+        ActorCommand::Observe(observation) => {
+            let held = queued.iter_mut().find_map(|held| match held {
+                ActorCommand::Observe(held) if supersedes(&observation, held) => Some(held),
+                _ => None,
+            });
+            match held {
+                Some(held) => *held = observation,
+                None => queued.push_back(ActorCommand::Observe(observation)),
+            }
+        }
+        command if queued.len() >= ACTOR_QUEUE => reject_busy(command, revision),
+        command => queued.push_back(command),
+    }
+}
+
+/// Whether `newer` makes `older` pointless: a later size of the same shell.
+fn supersedes(newer: &RuntimeObservation, older: &RuntimeObservation) -> bool {
+    matches!(
+        (newer, older),
+        (
+            RuntimeObservation::Resized {
+                surface_id,
+                process_lifetime_id,
+                ..
+            },
+            RuntimeObservation::Resized {
+                surface_id: older_surface,
+                process_lifetime_id: older_lifetime,
+                ..
+            },
+        ) if surface_id == older_surface && process_lifetime_id == older_lifetime
     )
 }
 
@@ -442,10 +502,10 @@ fn process_command(
                 )));
                 return false;
             }
-            if let Some(error) = state.read_only_error.as_ref() {
+            if let Some(read_only) = state.read_only.as_ref() {
                 let _ = reply.send(Err(ActorError::new(
                     ErrorCode::PersistenceUnavailable,
-                    error.clone(),
+                    read_only.message().to_owned(),
                     Some(state.workspace.revision),
                 )));
                 return false;
@@ -513,8 +573,9 @@ fn process_command(
                                 (ErrorCode::Busy, "workspace runtime effect queue is full")
                             }
                             TrySendError::Disconnected(_) => {
-                                state.read_only_error =
-                                    Some("workspace runtime effect worker stopped".into());
+                                state.read_only = Some(ReadOnly::Stopped(
+                                    "workspace runtime effect worker stopped",
+                                ));
                                 (
                                     ErrorCode::PersistenceUnavailable,
                                     "workspace runtime effect worker stopped",
@@ -546,7 +607,8 @@ fn process_command(
                             "workspace persistence worker stopped",
                             Some(state.workspace.revision),
                         )));
-                        state.read_only_error = Some("workspace persistence worker stopped".into());
+                        state.read_only =
+                            Some(ReadOnly::Stopped("workspace persistence worker stopped"));
                     } else {
                         state.pending = Some(pending);
                     }
@@ -557,9 +619,6 @@ fn process_command(
             }
         }
         ActorCommand::Observe(observation) => {
-            if state.read_only_error.is_some() {
-                return false;
-            }
             if let Some(candidate) = apply_observation(&state.workspace, observation) {
                 commit_observed(state, candidate, persist_sender);
             }
@@ -569,7 +628,22 @@ fn process_command(
 }
 
 /// Saves `candidate`, a change the daemon observed rather than one a client asked for.
+/// While the workspace is read-only it is not saved but still made current: it is what
+/// happened, and the save that ends read-only mode saves it too.
 fn commit_observed(
+    state: &mut ActorState,
+    candidate: StoredWorkspace,
+    persist_sender: &SyncSender<PersistJob>,
+) {
+    if state.read_only.is_some() {
+        adopt(state, candidate);
+    } else {
+        send_commit(state, candidate, persist_sender);
+    }
+}
+
+/// Hands `candidate`, which has no client waiting on it, to the persistence worker.
+fn send_commit(
     state: &mut ActorState,
     candidate: StoredWorkspace,
     persist_sender: &SyncSender<PersistJob>,
@@ -589,7 +663,18 @@ fn commit_observed(
     {
         state.pending = Some(pending);
     } else {
-        state.read_only_error = Some("workspace persistence worker stopped".into());
+        state.read_only = Some(ReadOnly::Stopped("workspace persistence worker stopped"));
+    }
+}
+
+/// Saves the workspace again once a failed save's retry is due, so persistence that
+/// recovers (a full disk freed, a locked file released) ends read-only mode.
+fn retry_save(state: &mut ActorState, persist_sender: &SyncSender<PersistJob>) {
+    if let Some(ReadOnly::SaveFailed { retry_at, .. }) = &state.read_only
+        && Instant::now() >= *retry_at
+    {
+        let candidate = state.workspace.clone();
+        send_commit(state, candidate, persist_sender);
     }
 }
 
@@ -627,9 +712,6 @@ fn assign_projects(
     found: Vec<ProjectFound>,
     persist_sender: &SyncSender<PersistJob>,
 ) {
-    if state.read_only_error.is_some() {
-        return;
-    }
     let mut candidate = state.workspace.clone();
     let mut changed = false;
     for found in found {
@@ -717,14 +799,10 @@ fn finish_commit(state: &mut ActorState, completion: PersistResult) {
     };
     match completion.result {
         Ok(()) => {
-            state.workspace = pending.candidate;
-            ask_projects(state);
-            let revision = state.workspace.revision;
-            state.subscribers.retain(|subscriber| {
-                subscriber
-                    .try_send(WorkspaceEvent::Revision(revision))
-                    .is_ok()
-            });
+            if matches!(state.read_only, Some(ReadOnly::SaveFailed { .. })) {
+                state.read_only = None;
+            }
+            adopt(state, pending.candidate);
             defer_effects(state, pending.effects);
             if let (Some(reply), Some(receipt)) = (pending.reply, pending.receipt) {
                 let _ = reply.send(Ok(receipt));
@@ -741,16 +819,38 @@ fn finish_commit(state: &mut ActorState, completion: PersistResult) {
                 .collect();
             defer_effects(state, cleanup);
             let message = format!("workspace persistence is unavailable: {error}");
-            state.read_only_error = Some(message.clone());
-            if let Some(reply) = pending.reply {
-                let _ = reply.send(Err(ActorError::new(
-                    ErrorCode::PersistenceUnavailable,
-                    message,
-                    Some(state.workspace.revision),
-                )));
+            if !matches!(state.read_only, Some(ReadOnly::Stopped(_))) {
+                state.read_only = Some(ReadOnly::SaveFailed {
+                    message: message.clone(),
+                    retry_at: Instant::now() + SAVE_RETRY,
+                });
+            }
+            match pending.reply {
+                Some(reply) => {
+                    let _ = reply.send(Err(ActorError::new(
+                        ErrorCode::PersistenceUnavailable,
+                        message,
+                        Some(state.workspace.revision),
+                    )));
+                }
+                // What the daemon observed happened all the same; the retry saves it.
+                None if pending.candidate != state.workspace => adopt(state, pending.candidate),
+                None => {}
             }
         }
     }
+}
+
+/// Makes `workspace` the current one and tells subscribers its revision.
+fn adopt(state: &mut ActorState, workspace: StoredWorkspace) {
+    state.workspace = workspace;
+    ask_projects(state);
+    let revision = state.workspace.revision;
+    state.subscribers.retain(|subscriber| {
+        subscriber
+            .try_send(WorkspaceEvent::Revision(revision))
+            .is_ok()
+    });
 }
 
 fn effect_batch(mut effects: Vec<WorkspaceEffect>) -> Option<WorkspaceEffect> {
@@ -772,7 +872,7 @@ fn defer_effects(state: &mut ActorState, effects: Vec<WorkspaceEffect>) {
             state.deferred_effect = Some(effect);
         }
         Err(TrySendError::Disconnected(_)) => {
-            state.read_only_error = Some("workspace runtime effect worker stopped".into());
+            state.read_only = Some(ReadOnly::Stopped("workspace runtime effect worker stopped"));
         }
     }
 }
@@ -785,7 +885,7 @@ fn flush_deferred_effect(state: &mut ActorState) {
         Ok(()) => {}
         Err(TrySendError::Full(effect)) => state.deferred_effect = Some(effect),
         Err(TrySendError::Disconnected(_)) => {
-            state.read_only_error = Some("workspace runtime effect worker stopped".into());
+            state.read_only = Some(ReadOnly::Stopped("workspace runtime effect worker stopped"));
         }
     }
 }
@@ -3181,6 +3281,156 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::Busy);
         assert_eq!(actor.snapshot().unwrap().revision, revision);
+    }
+
+    #[test]
+    fn a_flood_of_requests_never_crowds_out_an_exit() {
+        let mut queued = VecDeque::new();
+        let mut replies = Vec::new();
+        // While a commit is pending, client requests fill the queue and overflow it.
+        for index in 0..ACTOR_QUEUE + 8 {
+            let (reply, receive) = mpsc::sync_channel(1);
+            let mutation = MutationRequest {
+                server_id: compi_protocol::ServerId::new("server"),
+                expected_generation: ServerGeneration::from("generation"),
+                mutation_id: MutationId::new(format!("flood-{index}")),
+                expected_revision: 7,
+                operation: WorkspaceMutation::CreateSession {
+                    label: "Flood".into(),
+                },
+                launch: None,
+            };
+            hold(
+                &mut queued,
+                ActorCommand::Mutate(Box::new(mutation), reply),
+                7,
+            );
+            replies.push(receive);
+        }
+        for receive in &replies[..ACTOR_QUEUE] {
+            assert!(matches!(receive.try_recv(), Err(TryRecvError::Empty)));
+        }
+        for receive in &replies[ACTOR_QUEUE..] {
+            assert_eq!(
+                receive.try_recv().unwrap().unwrap_err().code,
+                ErrorCode::Busy
+            );
+        }
+
+        // Observations are held all the same; a later size replaces the one held.
+        let surface_id = SurfaceId::new("surface-1");
+        let lifetime = ProcessLifetimeId::new("lifetime-1");
+        let resized = |cols| {
+            ActorCommand::Observe(RuntimeObservation::Resized {
+                surface_id: surface_id.clone(),
+                process_lifetime_id: lifetime.clone(),
+                cols,
+                rows: 24,
+            })
+        };
+        hold(&mut queued, resized(100), 7);
+        hold(
+            &mut queued,
+            ActorCommand::Observe(RuntimeObservation::Exited {
+                surface_id: surface_id.clone(),
+                process_lifetime_id: lifetime.clone(),
+                exit_code: 3,
+            }),
+            7,
+        );
+        hold(&mut queued, resized(120), 7);
+        assert_eq!(queued.len(), ACTOR_QUEUE + 2);
+        let observations: Vec<_> = queued
+            .iter()
+            .filter_map(|command| match command {
+                ActorCommand::Observe(observation) => Some(observation),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(
+            observations[..],
+            [
+                RuntimeObservation::Resized { cols: 120, .. },
+                RuntimeObservation::Exited { exit_code: 3, .. },
+            ]
+        ));
+    }
+
+    #[test]
+    fn a_failed_save_ends_read_only_mode_once_saving_works_again() {
+        let path = std::env::temp_dir().join(format!(
+            "compi-save-retry-{}-{}.json",
+            std::process::id(),
+            now_ms()
+        ));
+        let (store, workspace) = WorkspaceStore::open_path(path.clone(), &[]).unwrap();
+        let (actor, effects) = WorkspaceActor::start(store, workspace);
+        actor
+            .mutate(request(
+                &actor,
+                "initialize",
+                0,
+                WorkspaceMutation::Initialize {
+                    cols: 80,
+                    rows: 24,
+                    working_directory: None,
+                },
+            ))
+            .unwrap();
+        let WorkspaceEffect::Launch(surface, _) = effects.recv().unwrap() else {
+            unreachable!()
+        };
+        let create = |id: &str| {
+            actor.mutate(request(
+                &actor,
+                id,
+                actor.snapshot().unwrap().revision,
+                WorkspaceMutation::CreateSession {
+                    label: "Second".into(),
+                },
+            ))
+        };
+
+        // A folder where the save writes its temporary file makes saving fail.
+        let blocker = path.with_extension("json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        assert_eq!(
+            create("while-failing").unwrap_err().code,
+            ErrorCode::PersistenceUnavailable
+        );
+        // The shell exits meanwhile: the workspace shows it, though it cannot save it.
+        actor.observe(RuntimeObservation::Exited {
+            surface_id: surface.id.clone(),
+            process_lifetime_id: surface.process_lifetime_id.clone(),
+            exit_code: 3,
+        });
+        wait_for(&actor, "the exit", |workspace| {
+            workspace
+                .surface(&surface.id)
+                .is_some_and(|shown| shown.status == SurfaceStatus::Exited)
+        });
+
+        // Once saving works again, a retry saves the workspace and requests are accepted.
+        std::fs::remove_dir(&blocker).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Err(error) = create("after-recovery") {
+            assert_eq!(error.code, ErrorCode::PersistenceUnavailable);
+            assert!(Instant::now() < deadline, "the workspace stayed read-only");
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(actor);
+        drop(effects);
+
+        let (_, reopened) = WorkspaceStore::open_path(path.clone(), &[]).unwrap();
+        assert_eq!(reopened.sessions.len(), 2);
+        let exited = reopened
+            .surfaces
+            .iter()
+            .find(|shown| shown.id == surface.id)
+            .unwrap();
+        assert_eq!(exited.status, SurfaceStatus::Exited);
+        assert_eq!(exited.exit_code, Some(3));
+        let _ = std::fs::remove_file(path);
     }
 
     fn request(
