@@ -58,6 +58,8 @@ use windows::core::PCWSTR;
 const MAX_CONNECTION_UPLOADS: usize = 4;
 const REMOTE_IMAGE_STORE_BYTES: u64 = 512 * 1024 * 1024;
 const REMOTE_IMAGE_STORE_FILES: usize = 4096;
+const ACCEPT_RETRY_FIRST: Duration = Duration::from_millis(10);
+const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(1);
 static NEXT_UPLOAD: AtomicU64 = AtomicU64::new(1);
 static UPLOAD_STORE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -508,6 +510,8 @@ pub fn run(instance: Option<&str>) -> Result<()> {
     let started_at = Instant::now();
     let names = identity::instance_names(instance)?;
     let _singleton = DaemonSingleton::acquire(&names.mutex)?;
+    #[cfg(target_os = "macos")]
+    raise_open_file_limit();
     compi_protocol::perf::log_startup_metric("daemon_singleton_ready_ms", started_at.elapsed());
     let manager = Arc::new(SurfaceManager::persistent(instance)?);
     crate::chat::hub().set_instance(instance);
@@ -584,21 +588,38 @@ fn serve(
     connection_ids: &AtomicU64,
 ) -> Result<()> {
     #[cfg(windows)]
-    let mut server = pipe::create_server(&names.pipe, security, true)?;
+    let mut pending = Some(pipe::create_server(&names.pipe, security, true)?);
+    #[cfg(windows)]
+    let accept = || -> Result<File> {
+        let server = match pending.take() {
+            Some(server) => server,
+            None => pipe::create_server(&names.pipe, security, false)?,
+        };
+        if let Err(error) = pipe::accept(&server) {
+            // A client that hung up before the connect completed leaves the
+            // instance needing a disconnect before it can listen again.
+            pipe::disconnect(&server);
+            pending = Some(server);
+            return Err(error);
+        }
+        Ok(server)
+    };
     #[cfg(unix)]
     let listener = pipe::Listener::bind(&names.pipe)?;
-    while !stopping.load(Ordering::Acquire) {
-        #[cfg(windows)]
-        pipe::accept(&server)?;
-        #[cfg(unix)]
-        let server = listener.accept()?;
-        if stopping.load(Ordering::Acquire) {
-            break;
-        }
+    #[cfg(unix)]
+    let accept = || listener.accept();
 
+    accept_connections(&stopping, accept, |server| {
         let connection = Arc::new(server);
         let connection_id = connection_ids.fetch_add(1, Ordering::Relaxed);
-        let sink = ConnectionSink::new(connection_id, connection.clone())?;
+        let sink = match ConnectionSink::new(connection_id, connection.clone()) {
+            Ok(sink) => sink,
+            Err(error) => {
+                eprintln!("compi-daemon: connection {connection_id}: {error}");
+                pipe::disconnect(&connection);
+                return Ok(());
+            }
+        };
         connections
             .lock()
             .map_err(|_| "connection registry lock was poisoned")?
@@ -629,17 +650,48 @@ fn serve(
             .map_err(|_| "handler registry lock was poisoned")?;
         reap_finished_handlers(&mut active_handlers);
         active_handlers.push(handler);
+        Ok(())
+    })
+}
 
+/// Serves accepted connections until `stopping` is set. Accept failures are
+/// transient (an exhausted handle table or pipe instance limit, a client that
+/// hung up mid-connect, a refused peer) and cost at most that one connection:
+/// they are retried with backoff rather than ending the daemon and every
+/// terminal it hosts.
+fn accept_connections<C>(
+    stopping: &AtomicBool,
+    mut accept: impl FnMut() -> Result<C>,
+    mut serve: impl FnMut(C) -> Result<()>,
+) -> Result<()> {
+    let mut failures = 0_u32;
+    let mut retry = ACCEPT_RETRY_FIRST;
+    while !stopping.load(Ordering::Acquire) {
+        let connection = match accept() {
+            Ok(connection) => connection,
+            Err(error) => {
+                if failures == 0 {
+                    eprintln!("compi-daemon: accepting a connection failed, retrying: {error}");
+                }
+                failures += 1;
+                thread::sleep(retry);
+                retry = (retry * 2).min(ACCEPT_RETRY_MAX);
+                continue;
+            }
+        };
+        if failures > 0 {
+            eprintln!("compi-daemon: accepting connections again after {failures} failed attempts");
+            failures = 0;
+            retry = ACCEPT_RETRY_FIRST;
+        }
         if stopping.load(Ordering::Acquire) {
             break;
         }
-        #[cfg(windows)]
-        {
-            server = pipe::create_server(&names.pipe, security, false)?;
-        }
+        serve(connection)?;
     }
     Ok(())
 }
+
 fn reap_finished_handlers(handlers: &mut Vec<JoinHandle<()>>) {
     let mut index = 0;
     while index < handlers.len() {
@@ -2272,5 +2324,68 @@ impl DaemonSingleton {
         }
         // Do not unlink: contenders must always lock the same inode.
         Ok(Self { _file: file })
+    }
+}
+
+/// A daemon launched from the GUI inherits launchd's 256 descriptor soft
+/// limit, which a few dozen terminals with their pipes and connections use up.
+#[cfg(target_os = "macos")]
+fn raise_open_file_limit() {
+    // <sys/syslimits.h> OPEN_MAX: macOS refuses an unlimited soft limit, and
+    // this is ample for the daemon yet ordinary for the shells it spawns.
+    const OPEN_MAX: libc::rlim_t = 10240;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        eprintln!(
+            "compi-daemon: could not read the open file limit: {}",
+            io::Error::last_os_error()
+        );
+        return;
+    }
+    let wanted = limit.rlim_max.min(OPEN_MAX);
+    if limit.rlim_cur >= wanted {
+        return;
+    }
+    limit.rlim_cur = wanted;
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+        eprintln!(
+            "compi-daemon: could not raise the open file limit: {}",
+            io::Error::last_os_error()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accept_failures_are_retried_until_a_deliberate_stop() {
+        let stopping = AtomicBool::new(false);
+        let mut attempts = 0;
+        let mut served = Vec::new();
+        accept_connections(
+            &stopping,
+            || {
+                attempts += 1;
+                match attempts {
+                    1 | 2 | 4 => Err("too many open files".into()),
+                    attempt => Ok(attempt),
+                }
+            },
+            |connection| {
+                served.push(connection);
+                if connection == 5 {
+                    stopping.store(true, Ordering::Release);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(served, [3, 5]);
+        assert_eq!(attempts, 5);
     }
 }

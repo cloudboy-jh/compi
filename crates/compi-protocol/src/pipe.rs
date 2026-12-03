@@ -1,7 +1,7 @@
 use crate::Result;
 use crate::frame::{self, Frame};
 #[cfg(windows)]
-use crate::identity::PipeSecurity;
+use crate::identity::{self, PipeSecurity};
 #[cfg(windows)]
 use std::ffi::OsStr;
 use std::fs::File;
@@ -23,20 +23,24 @@ use windows::Win32::Foundation::{
 #[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_MODE,
-    FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+    SECURITY_SQOS_PRESENT,
 };
 #[cfg(windows)]
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    PIPE_WAIT, PeekNamedPipe, WaitNamedPipeW,
 };
 #[cfg(windows)]
 use windows::core::{HRESULT, PCWSTR};
 
 #[cfg(windows)]
 const PIPE_BUFFER: u32 = 64 * 1024;
+// Every client window holds an instance for its lifetime; a lower cap turns
+// many open windows into ERROR_PIPE_BUSY for the next one.
 #[cfg(windows)]
-const PIPE_INSTANCES: u32 = 64;
+const PIPE_INSTANCES: u32 = PIPE_UNLIMITED_INSTANCES;
 
 #[derive(Default)]
 pub struct PipeReader {
@@ -220,7 +224,10 @@ pub fn connect(name: &str, timeout: Duration) -> Result<File> {
     let deadline = Instant::now() + timeout;
     loop {
         match open_client(&name) {
-            Ok(file) => return Ok(file),
+            Ok(file) => {
+                check_server(&file, &identity::current_user_sid_string()?)?;
+                return Ok(file);
+            }
             Err(error) => {
                 let code = error
                     .downcast_ref::<windows::core::Error>()
@@ -264,6 +271,8 @@ pub fn disconnect(file: &File) {
     let _ = unsafe { DisconnectNamedPipe(HANDLE(file.as_raw_handle())) };
 }
 
+// SECURITY_IDENTIFICATION lets the server learn who connected but never act as
+// this user, so whoever owns the pipe cannot impersonate the client.
 #[cfg(windows)]
 fn open_client(name: &[u16]) -> Result<File> {
     let handle = unsafe {
@@ -273,11 +282,27 @@ fn open_client(name: &[u16]) -> Result<File> {
             FILE_SHARE_MODE(0),
             None,
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
             None,
         )?
     };
     Ok(unsafe { File::from_raw_handle(handle.0) })
+}
+
+/// The pipe name is predictable, so another user could create it first; only
+/// a server running as `user` may receive this client's requests.
+#[cfg(windows)]
+fn check_server(file: &File, user: &str) -> Result<()> {
+    let mut pid = 0;
+    unsafe { GetNamedPipeServerProcessId(HANDLE(file.as_raw_handle()), &mut pid)? };
+    if identity::process_user_sid_string(pid)? != user {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "daemon pipe server is not the current user",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -573,6 +598,31 @@ mod tests {
         assert_eq!(
             error.downcast_ref::<io::Error>().unwrap().kind(),
             io::ErrorKind::UnexpectedEof
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn client_accepts_its_own_user_and_refuses_another_users_server() {
+        let security = PipeSecurity::for_current_user().unwrap();
+        let name = format!(r"\\.\pipe\compi-pipe-owner-{}", std::process::id());
+        let server = create_server(&name, &security, true).unwrap();
+        let accepting = thread::spawn(move || {
+            accept(&server).unwrap();
+            server
+        });
+        let client = connect(&name, Duration::from_secs(2)).unwrap();
+        let _server = accepting.join().unwrap();
+
+        check_server(&client, &identity::current_user_sid_string().unwrap()).unwrap();
+        let error = check_server(&client, "S-1-5-21-1-2-3-1001").unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
         );
     }
 }

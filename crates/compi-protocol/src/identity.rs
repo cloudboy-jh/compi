@@ -12,7 +12,9 @@ use windows::Win32::Security::{
     GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
     TokenUser,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::core::{PCWSTR, PWSTR};
 
 const SDDL_REVISION_1: u32 = 1;
@@ -80,9 +82,22 @@ pub fn instance_names(instance: Option<&str>) -> Result<InstanceNames> {
 }
 
 pub fn current_user_sid_string() -> Result<String> {
+    unsafe { process_token_user_sid_string(GetCurrentProcess()) }
+}
+
+/// The user SID string of another local process's primary token.
+pub fn process_user_sid_string(pid: u32) -> Result<String> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
+        let process = OwnedHandle::from_raw_handle(process.0);
+        process_token_user_sid_string(HANDLE(process.as_raw_handle()))
+    }
+}
+
+unsafe fn process_token_user_sid_string(process: HANDLE) -> Result<String> {
     unsafe {
         let mut token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+        OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
         let token = OwnedHandle::from_raw_handle(token.0);
 
         let mut required = 0_u32;
