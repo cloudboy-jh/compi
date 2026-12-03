@@ -425,23 +425,24 @@ mod tests {
         assert_eq!(kinds[7], kind("k5", 10));
     }
 
-    /// A fresh repository with a pinned identity in a temporary folder, or `None` without
-    /// git.
+    /// A fresh repository with a pinned identity in a temporary folder; setting it up must
+    /// succeed.
     struct Repo(PathBuf);
 
     impl Repo {
-        fn new() -> Option<Self> {
+        fn new() -> Self {
             static NEXT_ID: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
                 "compi-git-history-{}-{}",
                 std::process::id(),
                 NEXT_ID.fetch_add(1, Ordering::Relaxed)
             ));
-            fs::create_dir(&path).ok()?;
+            fs::create_dir(&path).unwrap();
             let repo = Self(path);
-            repo.git(&["init", "-q"], 0)?;
-            repo.git(&["config", "core.autocrlf", "false"], 0)?;
-            Some(repo)
+            repo.git(&["init", "-q"], 0).expect("git init failed");
+            repo.git(&["config", "core.autocrlf", "false"], 0)
+                .expect("git config failed");
+            repo
         }
 
         fn git(&self, args: &[&str], time: u64) -> Option<String> {
@@ -491,9 +492,7 @@ mod tests {
 
     #[test]
     fn a_marked_repository_lists_the_commits_after_its_mark() {
-        let Some(repo) = Repo::new() else {
-            return;
-        };
+        let repo = Repo::new();
         assert_eq!(repo.read(None).head, None);
         let now = now_secs();
         repo.commit("one.rs", "1\n", now - 300);

@@ -9,6 +9,7 @@ pub mod file_tree;
 mod git;
 pub mod launch;
 pub mod metadata;
+mod process_tree;
 mod program_status;
 mod project;
 mod prompt;

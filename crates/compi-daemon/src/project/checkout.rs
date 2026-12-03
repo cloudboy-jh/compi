@@ -469,19 +469,14 @@ fn run(command: &mut Command, timeout: Duration, want_stdout: bool) -> io::Resul
         } else {
             Stdio::null()
         });
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
+    crate::process_tree::isolate(command);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
     }
     let mut child = command.spawn()?;
-    #[cfg(windows)]
-    let job = unsafe { crate::conpty::create_kill_on_close_job(&child) }.ok();
+    let mut tree = crate::process_tree::Tree::of(&child);
     let stdout = child.stdout.take().map(read_pipe);
     let stderr = child.stderr.take().map(read_pipe);
     let deadline = Instant::now() + timeout;
@@ -495,24 +490,14 @@ fn run(command: &mut Command, timeout: Duration, want_stdout: bool) -> io::Resul
             Ok(None) => io::Error::new(io::ErrorKind::TimedOut, "process timed out"),
             Err(error) => error,
         };
-        #[cfg(unix)]
-        {
-            // Terminate Git and its transport/helpers, not just the Git parent.
-            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-            let _ = child.kill();
-            thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        #[cfg(windows)]
-        {
-            drop(job);
-            let _ = child.kill();
-        }
+        // Terminate Git and its transport/helpers, not just the Git parent.
+        tree.kill(&mut child);
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
         return Err(error);
     };
-    #[cfg(windows)]
-    drop(job);
+    drop(tree);
     let grace = Instant::now() + Duration::from_millis(250);
     let collect = |reader: Option<thread::JoinHandle<Vec<u8>>>| {
         let Some(reader) = reader else {

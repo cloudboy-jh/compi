@@ -49,6 +49,18 @@ const GIT_WRITE_ENV: [(&str, &str); 3] = [
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GIT_EDITOR", "true"),
 ];
+/// Variables that would point git at another repository, index or object store than the
+/// folder it is asked about; the daemon's own environment must not decide that.
+const GIT_LOCATION_ENV: [&str; 8] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+];
 
 const TOP_LEVEL: &[&str] = &["rev-parse", "--show-toplevel"];
 /// The work tree's top level and the folder's path below it (`a/b/`), one per line.
@@ -150,11 +162,8 @@ pub fn read_changes(
 
     let parsed = parse_status(&status.stdout);
     let mut entries = parsed.entries;
-    entries.sort_by(|a, b| {
-        (a.scope == GitScope::Staged, &a.path).cmp(&(b.scope == GitScope::Staged, &b.path))
-    });
     let truncated = status.cut || entries.len() > MAX_GIT_CHANGES;
-    entries.truncate(MAX_GIT_CHANGES);
+    keep_staged_first(&mut entries);
     let candidates: Vec<&str> = entries
         .iter()
         .filter(|entry| may_be_line_endings(entry, unstaged.get(&entry.path)))
@@ -218,6 +227,15 @@ pub fn read_changes(
         changes,
         truncated,
     }))
+}
+
+/// Orders `entries` staged first, each scope by path, and cuts them to `MAX_GIT_CHANGES`,
+/// so a flood of untracked or unstaged files cannot hide what a commit would include.
+fn keep_staged_first(entries: &mut Vec<Entry>) {
+    entries.sort_by(|a, b| {
+        (a.scope != GitScope::Staged, &a.path).cmp(&(b.scope != GitScope::Staged, &b.path))
+    });
+    entries.truncate(MAX_GIT_CHANGES);
 }
 
 /// The folder `path` names, or the one holding it when it is a file.
@@ -939,9 +957,13 @@ fn run(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Its own group (unix) or job (Windows), so a deadline also ends hooks and helpers
+    // git started, which would otherwise keep running and hold `index.lock`.
+    crate::process_tree::isolate(&mut command);
     let mut child = command
         .spawn()
         .map_err(|error| (ErrorCode::Internal, format!("could not run git: {error}")))?;
+    let mut tree = crate::process_tree::Tree::detached(&child);
     let stdin = child.stdin.take();
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let mut stderr = child.stderr.take().expect("stderr is piped");
@@ -977,7 +999,7 @@ fn run(
             if let Some(finished) = reader.take_if(|reader| reader.is_finished()) {
                 let bytes = finished.join().unwrap_or_default();
                 if bytes.len() > limit {
-                    let _ = child.kill();
+                    tree.kill(&mut child);
                     let _ = child.wait();
                     return Ok(Err(bytes));
                 }
@@ -987,7 +1009,7 @@ fn run(
                 Ok(Some(status)) => return Ok(Ok(status)),
                 Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
                 result => {
-                    let _ = child.kill();
+                    tree.kill(&mut child);
                     let _ = child.wait();
                     return Err((
                         ErrorCode::Internal,
@@ -1072,6 +1094,9 @@ fn git_command(environment: &ContentEnvironment, reading: bool) -> Result<Comman
     match environment {
         ContentEnvironment::Host => {
             let mut command = Command::new("git");
+            for key in GIT_LOCATION_ENV {
+                command.env_remove(key);
+            }
             command.envs(env.iter().copied());
             #[cfg(windows)]
             {
@@ -1087,6 +1112,7 @@ fn git_command(environment: &ContentEnvironment, reading: bool) -> Result<Comman
             command.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
             command
                 .args(["--distribution", distribution, "--exec", "/usr/bin/env"])
+                .args(GIT_LOCATION_ENV.iter().flat_map(|&key| ["-u", key]))
                 .args(env.iter().map(|(key, value)| format!("{key}={value}")))
                 .arg("git");
             Ok(command)
@@ -1198,6 +1224,33 @@ mod tests {
     }
 
     #[test]
+    fn staged_changes_survive_the_cut_of_a_long_list() {
+        let entry = |scope: GitScope, path: String| Entry {
+            scope,
+            kind: GitChangeKind::Modified,
+            path,
+            old_path: None,
+            stamp: String::new(),
+            in_work_tree: false,
+        };
+        // Unstaged paths sort before the staged ones, and alone they fill the list.
+        let mut entries: Vec<Entry> = (0..MAX_GIT_CHANGES)
+            .map(|index| entry(GitScope::Unstaged, format!("a{index:05}.txt")))
+            .collect();
+        entries.push(entry(GitScope::Staged, "z2.txt".into()));
+        entries.push(entry(GitScope::Staged, "z1.txt".into()));
+        keep_staged_first(&mut entries);
+        assert_eq!(entries.len(), MAX_GIT_CHANGES);
+        let staged: Vec<&str> = entries
+            .iter()
+            .filter(|entry| entry.scope == GitScope::Staged)
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert_eq!(staged, ["z1.txt", "z2.txt"]);
+        assert_eq!(entries[2].path, "a00000.txt");
+    }
+
+    #[test]
     fn branch_records_skip_remote_heads_and_a_cut_line() {
         let output = b"*\0refs/heads/main\0origin/main\x00200\n\
              \0refs/heads/topic\0\x00100\n\
@@ -1226,27 +1279,28 @@ mod tests {
         );
     }
 
-    /// A fresh repository in a temporary folder, or `None` without git.
+    /// A fresh repository in a temporary folder; setting it up must succeed.
     struct Repo(PathBuf);
 
     impl Repo {
-        fn new() -> Option<Self> {
+        fn new() -> Self {
             Self::init(&["init", "-q"])
         }
 
         /// A repository made by `args` (`init`, `clone … .`) in a fresh temporary folder.
-        fn init(args: &[&str]) -> Option<Self> {
+        fn init(args: &[&str]) -> Self {
             static NEXT_ID: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
                 "compi-git-{}-{}",
                 std::process::id(),
                 NEXT_ID.fetch_add(1, Ordering::Relaxed)
             ));
-            fs::create_dir(&path).ok()?;
+            fs::create_dir(&path).unwrap();
             let repo = Self(path);
-            repo.git(args)?;
-            repo.git(&["config", "core.autocrlf", "false"])?;
-            Some(repo)
+            assert!(repo.git(args).is_some(), "git {args:?} failed");
+            let autocrlf = ["config", "core.autocrlf", "false"];
+            assert!(repo.git(&autocrlf).is_some(), "git {autocrlf:?} failed");
+            repo
         }
 
         /// An empty commit made at `time` (seconds since the epoch).
@@ -1334,9 +1388,7 @@ mod tests {
 
     #[test]
     fn unborn_repository_lists_staged_and_untracked_files() {
-        let Some(repo) = Repo::new() else {
-            return;
-        };
+        let repo = Repo::new();
         repo.write("added.txt", "one\ntwo\n");
         repo.write("loose.txt", "x\n");
         repo.git(&["add", "added.txt"]).unwrap();
@@ -1357,13 +1409,13 @@ mod tests {
         assert_eq!(
             summary,
             [
+                (GitScope::Staged, GitChangeKind::Added, "added.txt", Some(2)),
                 (
                     GitScope::Unstaged,
                     GitChangeKind::Untracked,
                     "loose.txt",
                     None
                 ),
-                (GitScope::Staged, GitChangeKind::Added, "added.txt", Some(2)),
             ]
         );
         assert_eq!(
@@ -1393,9 +1445,7 @@ mod tests {
 
     #[test]
     fn sides_and_stamps_follow_each_edit() {
-        let Some(repo) = Repo::new() else {
-            return;
-        };
+        let repo = Repo::new();
         repo.write("file.txt", "head\n");
         repo.git(&["add", "file.txt"]).unwrap();
         repo.git(&["commit", "-qm", "first"]).unwrap();
@@ -1406,7 +1456,7 @@ mod tests {
         let first = repo.changes();
         assert!(first.head.is_some());
         let scopes: Vec<_> = first.changes.iter().map(|change| &change.scope).collect();
-        assert_eq!(scopes, [&GitScope::Unstaged, &GitScope::Staged]);
+        assert_eq!(scopes, [&GitScope::Staged, &GitScope::Unstaged]);
         assert_eq!(repo.read("file.txt", GitRevision::Head), text("head\n"));
         assert_eq!(repo.read("file.txt", GitRevision::Index), text("index\n"));
         assert_eq!(
@@ -1437,8 +1487,8 @@ mod tests {
         // A second edit of an already modified file changes only the unstaged stamp.
         repo.write("file.txt", "work tree, edited again\n");
         let second = repo.changes();
-        assert_ne!(first.changes[0].stamp, second.changes[0].stamp);
-        assert_eq!(first.changes[1].stamp, second.changes[1].stamp);
+        assert_eq!(first.changes[0].stamp, second.changes[0].stamp);
+        assert_ne!(first.changes[1].stamp, second.changes[1].stamp);
     }
 
     #[test]
@@ -1487,9 +1537,7 @@ mod tests {
 
     #[test]
     fn crlf_noise_is_marked_and_restoring_cleans_it() {
-        let Some(repo) = Repo::new() else {
-            return;
-        };
+        let repo = Repo::new();
         repo.write("crlf only.txt", "one\ntwo\n");
         repo.write("edited.txt", "one\ntwo\n");
         repo.write("mixed.txt", "one\r\ntwo\n");
@@ -1518,10 +1566,10 @@ mod tests {
         assert_eq!(
             marked,
             [
+                (&GitScope::Staged, "staged.txt", false),
                 (&GitScope::Unstaged, "crlf only.txt", true),
                 (&GitScope::Unstaged, "edited.txt", false),
                 (&GitScope::Unstaged, "mixed.txt", true),
-                (&GitScope::Staged, "staged.txt", false),
             ]
         );
 
@@ -1536,15 +1584,13 @@ mod tests {
             .into_iter()
             .map(|change| change.path)
             .collect();
-        assert_eq!(left, ["edited.txt", "staged.txt"]);
+        assert_eq!(left, ["staged.txt", "edited.txt"]);
     }
 
     #[test]
     fn branches_list_the_current_first_and_count_ahead_and_behind() {
-        let Some(work) = Repo::new() else {
-            return;
-        };
-        let origin = Repo::init(&["init", "-q", "--bare"]).unwrap();
+        let work = Repo::new();
+        let origin = Repo::init(&["init", "-q", "--bare"]);
         origin
             .git(&["symbolic-ref", "HEAD", "refs/heads/main"])
             .unwrap();
@@ -1559,7 +1605,7 @@ mod tests {
         work.git(&["push", "-q", "origin", "feature"]).unwrap();
         work.git(&["switch", "-q", "main"]).unwrap();
 
-        let clone = Repo::init(&["clone", "-q", &origin.root(), "."]).unwrap();
+        let clone = Repo::init(&["clone", "-q", &origin.root(), "."]);
         clone
             .git(&["branch", "-q", "--no-track", "recent", "origin/feature"])
             .unwrap();
@@ -1647,9 +1693,7 @@ mod tests {
 
     #[test]
     fn a_commit_lists_its_changes_against_its_parent() {
-        let Some(repo) = Repo::new() else {
-            return;
-        };
+        let repo = Repo::new();
         // Unborn, `HEAD` names no commit yet.
         assert_eq!(
             read_commit(&ContentEnvironment::Host, &repo.root(), "HEAD").unwrap(),
@@ -1795,9 +1839,7 @@ mod tests {
 
     #[test]
     fn a_merge_lists_its_changes_against_its_first_parent() {
-        let Some(repo) = Repo::new() else {
-            return;
-        };
+        let repo = Repo::new();
         repo.git(&["symbolic-ref", "HEAD", "refs/heads/main"])
             .unwrap();
         repo.write("base.txt", "base\n");

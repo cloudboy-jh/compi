@@ -442,20 +442,21 @@ mod tests {
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// A fresh repository with a pinned identity in a temporary folder, or `None` without git.
+    /// A fresh repository with a pinned identity in a temporary folder; setting it up must
+    /// succeed.
     struct Scratch(PathBuf);
 
     impl Scratch {
-        fn new() -> Option<Self> {
+        fn new() -> Self {
             static NEXT_ID: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
                 "compi-git-write-{}-{}",
                 std::process::id(),
                 NEXT_ID.fetch_add(1, Ordering::Relaxed)
             ));
-            fs::create_dir(&path).ok()?;
+            fs::create_dir(&path).unwrap();
             let repo = Self(path);
-            repo.try_git(&["init", "-q"])?;
+            repo.git(&["init", "-q"]);
             for (key, value) in [
                 ("core.autocrlf", "false"),
                 ("user.name", "Compi"),
@@ -464,7 +465,7 @@ mod tests {
             ] {
                 repo.git(&["config", key, value]);
             }
-            Some(repo)
+            repo
         }
 
         fn try_git(&self, args: &[&str]) -> Option<String> {
@@ -574,9 +575,7 @@ mod tests {
 
     #[test]
     fn stages_and_unstages_paths_before_and_after_the_first_commit() {
-        let Some(repo) = Scratch::new() else {
-            return;
-        };
+        let repo = Scratch::new();
         repo.write("a.txt", "a\n");
         repo.write("b.txt", "b\n");
         repo.write("c[1].txt", "bracket\n");
@@ -666,9 +665,7 @@ mod tests {
 
     #[test]
     fn stages_and_unstages_one_hunk_of_two() {
-        let Some(repo) = Scratch::new() else {
-            return;
-        };
+        let repo = Scratch::new();
         let head: String = (1..=10).map(|ix| format!("{ix}\n")).collect();
         repo.write("file.txt", &head);
         repo.git(&["add", "file.txt"]);
@@ -733,9 +730,7 @@ mod tests {
 
     #[test]
     fn hunk_staging_keeps_lf_in_the_index_of_a_crlf_checkout() {
-        let Some(repo) = Scratch::new() else {
-            return;
-        };
+        let repo = Scratch::new();
         repo.write(".gitattributes", "*.txt text eol=crlf\n");
         repo.write("file.txt", "a\nb\nc\n");
         repo.git(&["add", "."]);
@@ -763,9 +758,7 @@ mod tests {
 
     #[test]
     fn hunk_staging_refuses_a_conflicted_path() {
-        let Some(repo) = Scratch::new() else {
-            return;
-        };
+        let repo = Scratch::new();
         repo.write("file.txt", "base\n");
         repo.git(&["add", "file.txt"]);
         repo.git(&["commit", "-qm", "base"]);
@@ -795,9 +788,7 @@ mod tests {
 
     #[test]
     fn commits_amends_and_reports_git_refusing() {
-        let Some(repo) = Scratch::new() else {
-            return;
-        };
+        let repo = Scratch::new();
         let nothing = repo
             .act(GitAction::Commit {
                 message: "empty".into(),
@@ -862,9 +853,7 @@ mod tests {
 
     #[test]
     fn discards_tracked_changes_and_deletes_untracked_files() {
-        let Some(repo) = Scratch::new() else {
-            return;
-        };
+        let repo = Scratch::new();
         repo.write("edited.txt", "head\n");
         repo.write("gone.txt", "gone\n");
         repo.write("staged.txt", "head\n");
@@ -899,13 +888,13 @@ mod tests {
         }
 
         /// A repository on `main` with `file.txt` committed.
-        fn on_main() -> Option<Self> {
-            let repo = Self::new()?;
+        fn on_main() -> Self {
+            let repo = Self::new();
             repo.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
             repo.write("file.txt", "base\n");
             repo.git(&["add", "file.txt"]);
             repo.git(&["commit", "-qm", "base"]);
-            Some(repo)
+            repo
         }
     }
 
@@ -919,9 +908,7 @@ mod tests {
 
     #[test]
     fn creates_and_switches_branches_without_forcing() {
-        let Some(repo) = Scratch::on_main() else {
-            return;
-        };
+        let repo = Scratch::on_main();
         repo.done(create("topic"));
         assert_eq!(repo.current(), "topic");
         repo.write("file.txt", "topic\n");
@@ -955,18 +942,14 @@ mod tests {
 
     #[test]
     fn creates_a_branch_before_the_first_commit() {
-        let Some(repo) = Scratch::new() else {
-            return;
-        };
+        let repo = Scratch::new();
         repo.done(create("fresh"));
         assert_eq!(repo.current(), "fresh");
     }
 
     #[test]
     fn switching_to_a_remote_branch_creates_a_tracking_branch() {
-        let Some(repo) = Scratch::on_main() else {
-            return;
-        };
+        let repo = Scratch::on_main();
         // A remote-tracking branch as a fetch would leave it; nothing is fetched.
         repo.git(&["remote", "add", "origin", "../nowhere.git"]);
         repo.git(&["update-ref", "refs/remotes/origin/feature", "HEAD"]);
@@ -997,9 +980,7 @@ mod tests {
 
     #[test]
     fn rejects_names_git_would_not_take_as_given() {
-        let Some(repo) = Scratch::on_main() else {
-            return;
-        };
+        let repo = Scratch::on_main();
         // `@{-1}` names the previous branch, which exists: it is still not taken.
         repo.git(&["switch", "-q", "-c", "previous"]);
         repo.git(&["switch", "-q", "main"]);

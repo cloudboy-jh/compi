@@ -40,6 +40,9 @@ pub(crate) struct Root {
 struct ScannedEntry {
     name: String,
     is_directory: bool,
+    /// A symbolic link or junction: listed as what it points at, never searched through,
+    /// so a link to an ancestor cannot loop a walk.
+    linked: bool,
     online_only: bool,
 }
 
@@ -180,7 +183,7 @@ fn search_root(root: Root, query: &str) -> Result<Vec<SearchEntry>> {
                     return Ok(matches);
                 }
             }
-            if entry.is_directory && depth < MAX_SEARCH_DEPTH && !found {
+            if entry.is_directory && !entry.linked && depth < MAX_SEARCH_DEPTH && !found {
                 children.push((host.join(&entry.name), shell_path, relative_path, depth + 1));
             }
         }
@@ -226,7 +229,10 @@ pub(crate) fn walk_files(root: Root, skip: &[&str], found: &mut dyn FnMut(String
             };
             if !entry.is_directory {
                 found(relative_path);
-            } else if depth < MAX_SEARCH_DEPTH && !skip.contains(&entry.name.as_str()) {
+            } else if depth < MAX_SEARCH_DEPTH
+                && !entry.linked
+                && !skip.contains(&entry.name.as_str())
+            {
                 let shell_path = format!("{}/{}", shell.trim_end_matches('/'), entry.name);
                 children.push((host.join(&entry.name), shell_path, relative_path, depth + 1));
             }
@@ -286,14 +292,21 @@ fn scan_directory(
             // Names not representable in protocol UTF-8 cannot be opened by the client.
             continue;
         };
-        let is_directory = item
+        let file_type = item
             .file_type()
-            .map_err(|error| format!("cannot inspect {shell:?}/{name}: {error}"))?
-            .is_dir();
+            .map_err(|error| format!("cannot inspect {shell:?}/{name}: {error}"))?;
+        let linked = file_type.is_symlink();
+        // A link is the folder it points at; a broken one stays a file.
+        let is_directory = if linked {
+            fs::metadata(item.path()).is_ok_and(|metadata| metadata.is_dir())
+        } else {
+            file_type.is_dir()
+        };
         entries.push(ScannedEntry {
             online_only: online_only(&item),
             name,
             is_directory,
+            linked,
         });
     }
     entries.sort_unstable_by(|a, b| {
@@ -595,5 +608,46 @@ mod tests {
                 .contains("missing")
         );
         assert!(list_directory(path, Some("Ubuntu")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_folder_lists_as_a_folder_without_looping_a_search() {
+        let root = std::env::temp_dir().join(format!("compi-tree-links-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        fs::create_dir(root.join("real")).unwrap();
+        fs::write(root.join("real").join("inside.txt"), b"").unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("real").join("up")).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), root.join("broken")).unwrap();
+        let path = root.to_str().unwrap();
+        let listed: Vec<(String, bool)> = list_directory(path, None)
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.name, entry.is_directory))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (String::from("linked"), true),
+                (String::from("real"), true),
+                (String::from("broken"), false),
+            ]
+        );
+        // The link back up to the root is not followed, so each file is found once.
+        assert_eq!(
+            search_files(path, None, "inside").unwrap(),
+            vec![SearchEntry {
+                path: format!("{path}/real/inside.txt"),
+                is_directory: false,
+            }]
+        );
     }
 }
