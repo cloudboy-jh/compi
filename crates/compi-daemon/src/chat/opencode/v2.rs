@@ -319,7 +319,7 @@ fn call(
 }
 
 /// OpenCode asks permission to run a call.
-fn permission(inner: &mut Inner, asked: &Value) {
+pub(super) fn permission(inner: &mut Inner, asked: &Value) {
     let (Some(id), Some(session)) = (asked["id"].as_str(), asked["sessionID"].as_str()) else {
         return;
     };
@@ -363,7 +363,7 @@ fn permission(inner: &mut Inner, asked: &Value) {
 
 /// OpenCode asks the user (a form, its `question` tool's): a field each, answered by
 /// key in the field's type.
-fn form(inner: &mut Inner, form: &Value) {
+pub(super) fn form(inner: &mut Inner, form: &Value) {
     let (Some(id), Some(session)) = (form["id"].as_str(), form["sessionID"].as_str()) else {
         return;
     };

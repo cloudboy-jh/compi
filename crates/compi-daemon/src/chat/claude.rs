@@ -23,6 +23,7 @@ use compi_protocol::chat::{
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead as _, BufReader};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
@@ -312,7 +313,7 @@ pub(super) fn handle(chat: &Arc<Chat>, inner: &mut Inner, message: Value) {
     let parent = message["parent_tool_use_id"].as_str();
     match (message["type"].as_str().unwrap_or_default(), parent) {
         ("control_request", _) => control_request(inner, &message),
-        ("control_response", _) => control_response(inner, &message["response"]),
+        ("control_response", _) => control_response(chat, inner, &message["response"]),
         ("control_cancel_request", _) => {
             cancel_request(inner, message["request_id"].as_str().unwrap_or_default());
         }
@@ -345,7 +346,7 @@ fn control_request(inner: &mut Inner, message: &Value) {
     }
 }
 
-fn control_response(inner: &mut Inner, response: &Value) {
+fn control_response(chat: &Chat, inner: &mut Inner, response: &Value) {
     let Some(purpose) = response["request_id"]
         .as_str()
         .and_then(|id| inner.claude().pending.remove(id))
@@ -361,7 +362,7 @@ fn control_response(inner: &mut Inner, response: &Value) {
     };
     let harness = ChatHarness::Claude.name();
     match (purpose, result) {
-        (Control::Initialize, Ok(result)) => initialized(inner, result),
+        (Control::Initialize, Ok(result)) => initialized(chat, inner, result),
         (Control::Initialize, Err(error)) => inner.emit(ChatEvent::Status {
             status: ChatStatus::Failed {
                 message: format!("{harness} didn't start: {error}"),
@@ -404,9 +405,10 @@ fn control_response(inner: &mut Inner, response: &Value) {
     }
 }
 
-/// Claude Code answered `initialize`: its models, commands and permission mode. A new
+/// Claude Code answered `initialize`: its models, commands, permission mode and where it
+/// keeps its sessions. A resumed session's transcript is replayed from there; a new
 /// session gets the user's model; then the chat is ready.
-fn initialized(inner: &mut Inner, result: &Value) {
+fn initialized(chat: &Chat, inner: &mut Inner, result: &Value) {
     inner.initialized = true;
     let claude = inner.claude();
     claude.models = models(&result["models"]);
@@ -417,6 +419,12 @@ fn initialized(inner: &mut Inner, result: &Value) {
         .as_str()
         .and_then(parent_folder)
         .map(str::to_owned);
+    // A transcript Compi kept needs no replay.
+    if claude.resuming && !inner.skip_replay {
+        replay(chat, inner);
+    }
+    inner.skip_replay = false;
+    let claude = inner.claude();
     let current = claude.model.as_deref().unwrap_or(DEFAULT);
     let pick = claude.pick_model.take().filter(|model| {
         model != current && claude.models.iter().any(|offered| offered.value == *model)
@@ -445,6 +453,83 @@ fn ready(inner: &mut Inner) {
         status: ChatStatus::Ready,
     });
     inner.send_queued();
+}
+
+/// The resumed session's transcript, read from the file Claude Code saved it in: its
+/// prompts, replies, and tool calls with their results, as they showed when it ran.
+fn replay(chat: &Chat, inner: &mut Inner) {
+    let Some(session) = inner.state.session.clone().filter(|session| {
+        session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    }) else {
+        return;
+    };
+    let claude = inner.claude_state();
+    let Some(folder) = claude
+        .config
+        .as_deref()
+        .and_then(|config| store::sessions_folder(&chat.content, config, claude.cwd.as_deref()))
+    else {
+        return;
+    };
+    let path = folder.join(format!("{session}.jsonl"));
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!(
+                "compi-daemon: chat {} can't replay {}: {error}",
+                inner.chat_id,
+                path.display()
+            );
+            return;
+        }
+    };
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        if let Ok(entry) = serde_json::from_str::<Value>(&line) {
+            replay_entry(inner, &entry);
+        }
+    }
+    inner.end_turn();
+    inner.claude().stream = Stream::default();
+}
+
+/// One line of a saved session: a prompt, a reply, tool results, or an interruption.
+/// Sub-agents' lines and Claude Code's own notes show as they did: not at all.
+fn replay_entry(inner: &mut Inner, entry: &Value) {
+    if entry["isSidechain"].as_bool() == Some(true) {
+        return;
+    }
+    match entry["type"].as_str() {
+        Some("assistant") => assistant(inner, &entry["message"]),
+        Some("user") => {
+            if let Some(text) = (store::CLAUDE.prompt)(entry) {
+                inner.end_thought();
+                inner.emit(ChatEvent::Entry {
+                    entry: ChatEntry::User {
+                        text,
+                        files: Vec::new(),
+                        images: Vec::new(),
+                        sent_ms: None,
+                        ended_ms: None,
+                    },
+                });
+            } else if store::text(&entry["message"]["content"])
+                .is_some_and(|text| text.starts_with("[Request interrupted"))
+            {
+                inner.end_thought();
+                inner.emit(ChatEvent::Entry {
+                    entry: ChatEntry::Cancelled,
+                });
+            } else {
+                tool_results(inner, entry);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The folder holding `path`, a Windows or a Linux path.
@@ -1011,6 +1096,8 @@ pub(super) fn set_option(
             claude.relaunch = true;
             publish_options(inner);
             inner.stop();
+            // The transcript shown goes on: the session it resumes is not replayed.
+            inner.skip_replay = true;
             inner.emit(ChatEvent::Status {
                 status: ChatStatus::Starting,
             });
@@ -1895,17 +1982,26 @@ mod tests {
         json!({ "type": "stream_event", "event": event, "parent_tool_use_id": null })
     }
 
+    /// A chat to hand Claude Code's messages to: in `/work`, on session `s1`.
+    fn test_chat() -> Arc<Chat> {
+        Arc::new(Chat {
+            content: compi_protocol::chat::ChatContent {
+                id: "claude-test".into(),
+                harness: ChatHarness::Claude,
+                environment: compi_protocol::ContentEnvironment::Host,
+                folder: "/work".into(),
+                prefer: None,
+                session: Some("s1".into()),
+                worktree: None,
+                draft_location: None,
+            },
+            instance: None,
+            inner: std::sync::Mutex::new(Inner::default()),
+        })
+    }
+
     fn line(inner: &mut Inner, message: Value) {
-        // Only a `result` before initialize, or a thinking level change, needs the chat.
-        match message["type"].as_str() {
-            Some("stream_event") => stream_event(inner, &message["event"]),
-            Some("assistant") => assistant(inner, &message["message"]),
-            Some("user") => tool_results(inner, &message),
-            Some("system") => system(inner, &message),
-            Some("control_request") => control_request(inner, &message),
-            Some("control_response") => control_response(inner, &message["response"]),
-            _ => unreachable!("not used here"),
-        }
+        handle(&test_chat(), inner, message);
     }
 
     #[test]
@@ -2110,5 +2206,71 @@ mod tests {
         assert_eq!(inner.state.entries.last(), Some(&ChatEntry::Cancelled));
         assert_eq!(inner.state.usage.and_then(|usage| usage.cost), Some(0.75));
         assert!(inner.state.status == ChatStatus::Ready);
+    }
+
+    #[test]
+    fn a_resumed_session_replays_its_saved_transcript() {
+        let config =
+            std::env::temp_dir().join(format!("compi-claude-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&config);
+        let sessions = config.join("projects").join("-work");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let saved = [
+            json!({ "type": "summary", "summary": "Build fix" }),
+            json!({ "type": "user", "message": { "role": "user", "content": "Fix the build" } }),
+            json!({ "type": "user", "isMeta": true, "message": { "role": "user", "content": "<local-command-caveat>" } }),
+            json!({ "type": "assistant", "message": { "id": "m1", "role": "assistant",
+                "content": [{ "type": "text", "text": "Running make" }] } }),
+            json!({ "type": "assistant", "message": { "id": "m1", "role": "assistant",
+                "content": [{ "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": "make" } }] } }),
+            json!({ "type": "user", "isSidechain": true, "message": { "role": "user", "content": "A sub-agent's prompt" } }),
+            json!({ "type": "user", "message": { "role": "user",
+                "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "ok" }] } }),
+            json!({ "type": "assistant", "message": { "id": "m2", "role": "assistant",
+                "content": [{ "type": "text", "text": "Done" }] } }),
+        ];
+        let lines: Vec<String> = saved.iter().map(Value::to_string).collect();
+        std::fs::write(sessions.join("s1.jsonl"), lines.join("\n")).unwrap();
+
+        let mut inner = claude_chat();
+        inner.initialized = false;
+        inner.state.status = ChatStatus::Starting;
+        inner.state.session = Some("s1".into());
+        inner.claude().resuming = true;
+        start(&mut inner);
+        let styles = config.join("output-styles");
+        line(
+            &mut inner,
+            json!({ "type": "control_response", "response": { "subtype": "success",
+            "request_id": "compi-1", "response": {
+                "models": [], "commands": [],
+                "user_output_styles_dir": styles.display().to_string() } } }),
+        );
+        let _ = std::fs::remove_dir_all(&config);
+
+        let entries = &inner.state.entries;
+        assert_eq!(entries.len(), 4, "{entries:?}");
+        assert!(matches!(&entries[0], ChatEntry::User { text, .. } if text == "Fix the build"));
+        assert_eq!(
+            entries[1],
+            ChatEntry::Agent {
+                text: "Running make".into()
+            }
+        );
+        match &entries[2] {
+            ChatEntry::Tool(tool) => {
+                assert_eq!(tool.id, "t1");
+                assert_eq!(tool.status, ChatToolStatus::Completed);
+                assert_eq!(tool.output.as_deref(), Some("ok"));
+            }
+            other => panic!("not a tool call: {other:?}"),
+        }
+        assert_eq!(
+            entries[3],
+            ChatEntry::Agent {
+                text: "Done".into()
+            }
+        );
+        assert_eq!(inner.state.status, ChatStatus::Ready);
     }
 }

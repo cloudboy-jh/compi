@@ -1695,33 +1695,14 @@ impl Chat {
             return;
         };
         let code = child.wait().ok().and_then(|status| status.code());
-        let done = inner.state.login.as_ref().is_some_and(|login| {
-            matches!(login.step, ChatLoginStep::Done { .. })
-                // A sign-out says little more than that it ended well.
-                || (login.sign_out && code == Some(0))
-        });
+        let tail = lock(stderr).clone();
+        let ended = login::ended(
+            inner.state.login.as_ref().map(|login| &login.step),
+            code,
+            &tail,
+        );
         drop(inner);
-        if done {
-            self.sign_in_ended(None, Ok(None));
-            return;
-        }
-        let tail = lock(stderr).trim().to_owned();
-        let said = tail
-            .lines()
-            .rev()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .map(|line| {
-                ["Login failed: ", "Couldn't log in: ", "Error: "]
-                    .iter()
-                    .fold(line, |line, start| line.trim_start_matches(start))
-                    .to_owned()
-            });
-        let message = said.unwrap_or_else(|| match code {
-            Some(code) => format!("It stopped (exit code {code})."),
-            None => "It stopped.".to_owned(),
-        });
-        self.sign_in_ended(None, Err(message));
+        self.sign_in_ended(None, ended.map(|()| None));
     }
 
     /// Sign-in `run` ended (`None`: the one whose program just ended), signed in or out
@@ -3247,6 +3228,61 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_permissions_each_wait_their_turn_and_get_their_own_answer() {
+        let mut inner = Inner::default();
+        let ask = |inner: &mut Inner, id: u64, call: &str| {
+            inner.permission(
+                json!(id),
+                &json!({
+                    "toolCall": { "toolCallId": call, "title": call, "kind": "execute" },
+                    "options": [
+                        { "optionId": "allow", "name": "Allow once", "kind": "allow_once" },
+                        { "optionId": "reject", "name": "Reject", "kind": "reject_once" },
+                    ],
+                }),
+            );
+        };
+        let shown = |inner: &Inner| {
+            inner
+                .state
+                .permission
+                .as_ref()
+                .and_then(|permission| permission.tool.clone())
+        };
+        let reply = |id: u64, outcome: Value| json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } });
+        ask(&mut inner, 1, "first");
+        ask(&mut inner, 2, "second");
+        // The second waits behind the first, and neither is answered for the user.
+        assert_eq!(shown(&inner).as_deref(), Some("first"));
+        assert!(inner.acp().sent.is_empty());
+        acp::answer(&mut inner, Some("allow".into())).unwrap();
+        assert_eq!(shown(&inner).as_deref(), Some("second"));
+        acp::answer(&mut inner, Some("reject".into())).unwrap();
+        assert_eq!(shown(&inner), None);
+        assert_eq!(
+            std::mem::take(&mut inner.acp().sent),
+            [
+                reply(1, json!({ "outcome": "selected", "optionId": "allow" })),
+                reply(2, json!({ "outcome": "selected", "optionId": "reject" })),
+            ]
+        );
+        assert!(acp::answer(&mut inner, None).is_err());
+
+        // Stopping turns down every one still waiting.
+        ask(&mut inner, 3, "third");
+        ask(&mut inner, 4, "fourth");
+        inner.cancel_requests();
+        assert_eq!(shown(&inner), None);
+        assert_eq!(
+            inner.acp().sent,
+            [
+                reply(3, json!({ "outcome": "cancelled" })),
+                reply(4, json!({ "outcome": "cancelled" })),
+            ]
+        );
+    }
+
+    #[test]
     fn a_form_becomes_fields_and_answers_go_back_in_their_types() {
         let schema = json!({
             "type": "object",
@@ -3904,9 +3940,9 @@ mod tests {
                 Some(BlockedKind::Permission),
                 title.clone()
             )),
-            "a permission beats a question and a running turn"
+            "a permission shows before a later question and beats a running turn"
         );
-        inner.emit(ChatEvent::Permission { permission: None });
+        acp::answer(&mut inner, Some("a".into())).unwrap();
         assert_eq!(
             shown(&inner),
             Some((
@@ -4410,6 +4446,59 @@ mod tests {
         assert!(!ThreadStore::at(folder.clone()).contains("chat-1"));
         // A name that is not a chat ID never becomes a path.
         assert_eq!(reopened.load("../chat-1"), None);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn an_unreadable_or_newer_thread_file_survives_a_new_save() {
+        let folder =
+            std::env::temp_dir().join(format!("compi-threads-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let damaged = b"{\"format\": 1, \"chat\": {\"id\": \"chat-1\"".to_vec();
+        let mut newer = serde_json::to_value(ThreadRecord::new(
+            thread_chat("chat-2"),
+            None,
+            10,
+            20,
+            Vec::new(),
+        ))
+        .unwrap();
+        newer["format"] = json!(2);
+        let newer = serde_json::to_vec(&newer).unwrap();
+        std::fs::write(folder.join("chat-1.json"), &damaged).unwrap();
+        std::fs::write(folder.join("chat-2.json"), &newer).unwrap();
+
+        let store = Arc::new(ThreadStore::at(folder.clone()));
+        // One is found as the chat opens, the other as the list is read.
+        assert_eq!(store.load("chat-1"), None);
+        assert!(!store.contains("chat-2"));
+        for id in ["chat-1", "chat-2"] {
+            store.save(ThreadRecord::new(thread_chat(id), None, 30, 40, Vec::new()));
+        }
+        store.delete("chat-2");
+        store.flush();
+
+        // The damaged file is set aside; the newer one stays where a newer Compi looks.
+        let kept: Vec<Vec<u8>> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".json.unreadable-"))
+            })
+            .map(|path| std::fs::read(path).unwrap())
+            .collect();
+        assert_eq!(kept, vec![damaged]);
+        assert_eq!(std::fs::read(folder.join("chat-2.json")).unwrap(), newer);
+        assert_eq!(
+            ThreadStore::at(folder.clone())
+                .load("chat-1")
+                .map(|record| record.updated_ms),
+            Some(40)
+        );
+        assert_eq!(ThreadStore::at(folder.clone()).load("chat-2"), None);
         let _ = std::fs::remove_dir_all(&folder);
     }
 

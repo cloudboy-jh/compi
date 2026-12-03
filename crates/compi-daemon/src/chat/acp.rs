@@ -51,16 +51,43 @@ pub(super) struct Acp {
     model: Option<ModelSelection>,
     /// A model switch cannot steer a turn already running on the previous model.
     switched_during_turn: bool,
-    /// The JSON-RPC ID of the permission request `state.permission` shows.
-    permission_request: Option<Value>,
-    /// The JSON-RPC ID of the form `state.question` shows, and how to send its answers.
-    question_request: Option<(Value, Vec<FieldShape>)>,
+    /// Permissions and questions the harness waits on, oldest first: the first shows.
+    asks: VecDeque<Ask>,
+    /// Every response written, for tests to read.
+    #[cfg(test)]
+    pub(super) sent: Vec<Value>,
 }
 
 enum ModelSelection {
     Switching,
     Required(String),
     Rejected(String),
+}
+
+/// A permission or question the harness waits on.
+struct Ask {
+    /// Its JSON-RPC ID.
+    request: Value,
+    kind: AskKind,
+}
+
+enum AskKind {
+    Permission(ChatPermission),
+    /// A form, with how its answers go back.
+    Question(ChatQuestion, Vec<FieldShape>),
+}
+
+impl AskKind {
+    fn event(&self) -> ChatEvent {
+        match self {
+            Self::Permission(shown) => ChatEvent::Permission {
+                permission: Some(shown.clone()),
+            },
+            Self::Question(shown, _) => ChatEvent::Question {
+                question: Some(shown.clone()),
+            },
+        }
+    }
 }
 
 /// OMP's driver, as the chat core calls it.
@@ -545,11 +572,15 @@ impl Chat {
                 inner.end_thought();
                 inner.activity_ms = now_ms();
                 inner.push_prompt(&prompt);
-                // A steer turns down the permission the harness was waiting on.
-                inner.acp().permission_request = None;
+                // A steer turns down the permissions the harness was waiting on.
+                inner
+                    .acp()
+                    .asks
+                    .retain(|ask| !matches!(ask.kind, AskKind::Permission(_)));
                 if inner.state.permission.is_some() {
                     inner.emit(ChatEvent::Permission { permission: None });
                 }
+                show_ask(inner);
             }
             // The turn ended first, or the harness declined: the prompt waits its turn,
             // first in line.
@@ -684,10 +715,20 @@ pub(super) fn interrupt(inner: &mut Inner) {
     }
 }
 
-/// Answers the permission `state.permission` shows with `option`, or cancels it.
+/// Answers the permission that shows with `option`, or cancels it. The next ask waiting
+/// shows.
 pub(super) fn answer(inner: &mut Inner, option: Option<String>) -> Result<(), String> {
-    let Some(request) = inner.acp().permission_request.take() else {
+    if !matches!(
+        inner.acp().asks.front(),
+        Some(Ask {
+            kind: AskKind::Permission(_),
+            ..
+        })
+    ) {
         return Err("that permission was already answered".into());
+    }
+    let Some(Ask { request, .. }) = inner.acp().asks.pop_front() else {
+        unreachable!("the first ask is this permission");
     };
     let outcome = match option {
         Some(option) => json!({ "outcome": "selected", "optionId": option }),
@@ -695,16 +736,31 @@ pub(super) fn answer(inner: &mut Inner, option: Option<String>) -> Result<(), St
     };
     inner.respond(request, json!({ "outcome": outcome }));
     inner.emit(ChatEvent::Permission { permission: None });
+    show_ask(inner);
     Ok(())
 }
 
-/// Answers the form `state.question` shows with `answers`, or declines it.
+/// Answers the form that shows with `answers`, or declines it. The next ask waiting
+/// shows.
 pub(super) fn answer_question(
     inner: &mut Inner,
     answers: Option<ChatAnswers>,
 ) -> Result<(), String> {
-    let Some((request, shapes)) = inner.acp().question_request.take() else {
+    if !matches!(
+        inner.acp().asks.front(),
+        Some(Ask {
+            kind: AskKind::Question(..),
+            ..
+        })
+    ) {
         return Err("that question was already answered".into());
+    }
+    let Some(Ask {
+        request,
+        kind: AskKind::Question(_, shapes),
+    }) = inner.acp().asks.pop_front()
+    else {
+        unreachable!("the first ask is this question");
     };
     let result = match answers {
         Some(answers) => {
@@ -714,7 +770,23 @@ pub(super) fn answer_question(
     };
     inner.respond(request, result);
     inner.emit(ChatEvent::Question { question: None });
+    show_ask(inner);
     Ok(())
+}
+
+/// Shows the first permission or question the harness waits on, unless it shows.
+fn show_ask(inner: &mut Inner) {
+    let Some(event) = inner.acp().asks.front().map(|ask| ask.kind.event()) else {
+        return;
+    };
+    let shown = match &event {
+        ChatEvent::Permission { permission } => inner.state.permission == *permission,
+        ChatEvent::Question { question } => inner.state.question == *question,
+        _ => true,
+    };
+    if !shown {
+        inner.emit(event);
+    }
 }
 
 /// Sets the session's setting `option` to `value`, one of its choices.
@@ -754,21 +826,21 @@ pub(super) fn list_sessions(
     Ok(receiver)
 }
 
-/// Tells the harness nobody will answer its open permission or question.
+/// Tells the harness nobody will answer the permissions and questions it waits on.
 pub(super) fn cancel_asks(inner: &mut Inner) {
-    if let Some(request) = inner.acp().permission_request.take() {
-        inner.respond(request, json!({ "outcome": { "outcome": "cancelled" } }));
-    }
-    if let Some((request, _)) = inner.acp().question_request.take() {
-        inner.respond(request, json!({ "action": "cancel" }));
+    let asks: Vec<Ask> = inner.acp().asks.drain(..).collect();
+    for ask in asks {
+        let result = match ask.kind {
+            AskKind::Permission(_) => json!({ "outcome": { "outcome": "cancelled" } }),
+            AskKind::Question(..) => json!({ "action": "cancel" }),
+        };
+        inner.respond(ask.request, result);
     }
 }
 
-/// Forgets the open permission and question, which the harness no longer waits on.
+/// Forgets the open permissions and questions, which the harness no longer waits on.
 pub(super) fn forget_asks(inner: &mut Inner) {
-    let acp = inner.acp();
-    acp.permission_request = None;
-    acp.question_request = None;
+    inner.acp().asks.clear();
 }
 
 /// Windows waiting on a session listing hear the harness is gone; nothing it was asked is
@@ -932,7 +1004,10 @@ impl Inner {
     }
 
     fn respond(&mut self, id: Value, result: Value) {
-        self.write(&json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+        let message = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+        #[cfg(test)]
+        self.acp().sent.push(message.clone());
+        self.write(&message);
     }
 
     /// Remembers the folder each session in a listing page was saved under.
@@ -976,10 +1051,6 @@ impl Inner {
     }
 
     pub(super) fn permission(&mut self, id: Value, params: &Value) {
-        // A newer request replaces one nobody answered.
-        if let Some(previous) = self.acp().permission_request.take() {
-            self.respond(previous, json!({ "outcome": { "outcome": "cancelled" } }));
-        }
         let call = &params["toolCall"];
         // The card sits on its tool call, which the harness may not have reported yet.
         self.tool(call);
@@ -1002,33 +1073,32 @@ impl Inner {
             })
             .collect();
         self.next_permission += 1;
-        self.acp().permission_request = Some(id);
         let permission = ChatPermission {
             id: self.next_permission,
             tool: call["toolCallId"].as_str().map(str::to_owned),
             title,
             options,
         };
-        self.emit(ChatEvent::Permission {
-            permission: Some(permission),
+        self.acp().asks.push_back(Ask {
+            request: id,
+            kind: AskKind::Permission(permission),
         });
+        show_ask(self);
     }
 
     pub(super) fn question(&mut self, id: Value, params: &Value) {
-        if let Some((previous, _)) = self.acp().question_request.take() {
-            self.respond(previous, json!({ "action": "cancel" }));
-        }
         let (fields, shapes) = form_fields(&params["requestedSchema"]);
         self.next_question += 1;
-        self.acp().question_request = Some((id, shapes));
         let question = ChatQuestion {
             id: self.next_question,
             message: params["message"].as_str().unwrap_or_default().to_owned(),
             fields,
         };
-        self.emit(ChatEvent::Question {
-            question: Some(question),
+        self.acp().asks.push_back(Ask {
+            request: id,
+            kind: AskKind::Question(question, shapes),
         });
+        show_ask(self);
     }
 
     /// One `session/update` notification.

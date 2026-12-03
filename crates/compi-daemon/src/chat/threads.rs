@@ -6,7 +6,7 @@
 //! each is read from the folder once, then kept current as threads are saved.
 use compi_protocol::chat::{ChatChoice, ChatContent, ChatEntry};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -121,6 +121,8 @@ struct StoreState {
     writer: bool,
     /// The writer is writing changes it took from `pending`.
     writing: bool,
+    /// Threads whose files could be neither read nor set aside: never written over.
+    held: HashSet<String>,
 }
 
 /// The threads of one daemon instance.
@@ -186,7 +188,14 @@ impl ThreadStore {
                 }
             }
         }
-        read_record(&Self::path(folder, id)).filter(|record| record.chat.id == id)
+        match read_record(&Self::path(folder, id)) {
+            Read::Record(record) => Some(*record).filter(|record| record.chat.id == id),
+            Read::Missing => None,
+            Read::Held => {
+                self.state().held.insert(id.to_owned());
+                None
+            }
+        }
     }
 
     /// Saves `record` in the background, replacing what waits to be saved of it.
@@ -257,11 +266,13 @@ impl ThreadStore {
                 .unwrap_or_else(PoisonError::into_inner);
         }
         if state.index.is_none() {
+            let mut held = HashSet::new();
             let mut index = self
                 .folder
                 .get()
-                .map(|folder| read_index(folder))
+                .map(|folder| read_index(folder, &mut held))
                 .unwrap_or_default();
+            state.held.extend(held);
             for (id, job) in &state.pending {
                 match job {
                     Job::Save(record) => {
@@ -300,7 +311,16 @@ impl ThreadStore {
         };
         let mut state = self.state();
         loop {
-            let jobs: Vec<(String, Job)> = state.pending.drain().collect();
+            let jobs: Vec<(String, Job, bool)> = {
+                let StoreState { pending, held, .. } = &mut *state;
+                pending
+                    .drain()
+                    .map(|(id, job)| {
+                        let held = held.contains(&id);
+                        (id, job, held)
+                    })
+                    .collect()
+            };
             if jobs.is_empty() {
                 state.writer = false;
                 self.changed.notify_all();
@@ -308,7 +328,11 @@ impl ThreadStore {
             }
             state.writing = true;
             drop(state);
-            for (id, job) in jobs {
+            for (id, job, held) in jobs {
+                if held {
+                    eprintln!("compi-daemon: thread {id} stays as it was: its file is unreadable");
+                    continue;
+                }
                 let path = Self::path(folder, &id);
                 let result = match job {
                     Job::Save(record) => write_record(folder, &path, &record),
@@ -325,30 +349,71 @@ impl ThreadStore {
     }
 }
 
-fn read_record(path: &Path) -> Option<ThreadRecord> {
-    let bytes = fs::read(path).ok()?;
-    match serde_json::from_slice::<ThreadRecord>(&bytes) {
-        Ok(record) if record.format == FORMAT => Some(record),
-        Ok(record) => {
-            eprintln!(
-                "compi-daemon: thread {} is format {}, not {FORMAT}",
-                path.display(),
-                record.format
-            );
-            None
-        }
+/// What a thread's file holds.
+enum Read {
+    Record(Box<ThreadRecord>),
+    /// No file, or an unreadable one now set aside: a new thread may take its place.
+    Missing,
+    /// An unreadable file that stays where it is: it must not be written over.
+    Held,
+}
+
+/// The thread in `path`. A file of a newer format, a newer Compi's, is held where it is
+/// so that Compi finds it again; one this daemon can't read otherwise (damaged, or of an
+/// older format) is moved aside to `<id>.json.unreadable-<ms>` so no save replaces it,
+/// or held when it can't be moved.
+fn read_record(path: &Path) -> Read {
+    #[derive(Deserialize)]
+    struct Version {
+        format: u32,
+    }
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Read::Missing,
         Err(error) => {
             eprintln!(
                 "compi-daemon: couldn't read thread {}: {error}",
                 path.display()
             );
-            None
+            return Read::Held;
+        }
+    };
+    if let Ok(Version { format }) = serde_json::from_slice::<Version>(&bytes)
+        && format > FORMAT
+    {
+        eprintln!(
+            "compi-daemon: thread {} is format {format}, newer than {FORMAT}: it is left as it is",
+            path.display()
+        );
+        return Read::Held;
+    }
+    let problem = match serde_json::from_slice::<ThreadRecord>(&bytes) {
+        Ok(record) if record.format == FORMAT => return Read::Record(Box::new(record)),
+        Ok(record) => format!("is format {}, not {FORMAT}", record.format),
+        Err(error) => format!("couldn't be read: {error}"),
+    };
+    let aside = path.with_extension(format!("json.unreadable-{}", super::now_ms()));
+    match fs::rename(path, &aside) {
+        Ok(()) => {
+            eprintln!(
+                "compi-daemon: thread {} {problem}; it is kept as {}",
+                path.display(),
+                aside.display()
+            );
+            Read::Missing
+        }
+        Err(error) => {
+            eprintln!(
+                "compi-daemon: thread {} {problem}, and couldn't be set aside: {error}",
+                path.display()
+            );
+            Read::Held
         }
     }
 }
 
-/// Every thread file in `folder`, summed up.
-fn read_index(folder: &Path) -> HashMap<String, ThreadSummary> {
+/// Every thread file in `folder`, summed up; the IDs of those held go to `held`.
+fn read_index(folder: &Path, held: &mut HashSet<String>) -> HashMap<String, ThreadSummary> {
     let Ok(files) = fs::read_dir(folder) else {
         return HashMap::new();
     };
@@ -362,7 +427,15 @@ fn read_index(folder: &Path) -> HashMap<String, ThreadSummary> {
                 .strip_suffix(".json")
                 .filter(|id| valid_id(id))?
                 .to_owned();
-            let record = read_record(&path).filter(|record| record.chat.id == id)?;
+            let record = match read_record(&path) {
+                Read::Record(record) => record,
+                Read::Missing => return None,
+                Read::Held => {
+                    held.insert(id);
+                    return None;
+                }
+            };
+            let record = Some(record).filter(|record| record.chat.id == id)?;
             Some((id, ThreadSummary::of(&record)))
         })
         .collect()

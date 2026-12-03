@@ -18,8 +18,8 @@
 //! answer goes to its standard input.
 use super::launch::{self, Arg, LAUNCH_MARK};
 use compi_protocol::chat::{
-    API_KEY_METHOD, ChatAccount, ChatContent, ChatHarness, ChatProvider, ChatSignInMethod,
-    valid_provider,
+    API_KEY_METHOD, ChatAccount, ChatContent, ChatHarness, ChatLoginStep, ChatProvider,
+    ChatSignInMethod, valid_provider,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -104,10 +104,7 @@ impl Output {
             || line.starts_with("Successfully logged out")
         {
             signals.push(Signal::Done(None));
-        } else if let Some(reason) = ["Login failed: ", "Couldn't log in: ", "Error: "]
-            .iter()
-            .find_map(|start| line.strip_prefix(start))
-        {
+        } else if let Some(reason) = failure(line) {
             signals.push(Signal::Failed(reason.to_owned()));
         } else if line.starts_with("No credentials were stored") {
             signals.push(Signal::Failed(line.to_owned()));
@@ -115,6 +112,44 @@ impl Output {
             signals.push(Signal::Note(line.to_owned()));
         }
     }
+}
+
+/// What a line says went wrong, when it says a login failed.
+fn failure(line: &str) -> Option<&str> {
+    ["Login failed: ", "Couldn't log in: ", "Error: "]
+        .iter()
+        .find_map(|start| line.strip_prefix(start))
+}
+
+/// How a sign-in program that ended went, by the `step` its output got to, its exit
+/// `code` and the tail of its error output. It worked once it said so, or once it exited
+/// with 0 without saying it failed: what else it wrote to its error output, a warning or
+/// a profile's note, is only the reason given when it did fail.
+pub(super) fn ended(
+    step: Option<&ChatLoginStep>,
+    code: Option<i32>,
+    stderr: &str,
+) -> Result<(), String> {
+    let said_failed = match step {
+        Some(ChatLoginStep::Done { .. }) => return Ok(()),
+        Some(ChatLoginStep::Failed { message }) => Some(message.as_str()),
+        _ if code == Some(0) => return Ok(()),
+        _ => None,
+    };
+    let lines = || {
+        stderr
+            .lines()
+            .rev()
+            .map(|line| plain(line).trim().to_owned())
+    };
+    let said = lines()
+        .find_map(|line| failure(&line).map(str::to_owned))
+        .or_else(|| said_failed.map(str::to_owned))
+        .or_else(|| lines().find(|line| !line.is_empty()));
+    Err(said.unwrap_or_else(|| match code {
+        Some(code) => format!("It stopped (exit code {code})."),
+        None => "It stopped.".to_owned(),
+    }))
 }
 
 /// `text` without terminal colour codes, links' markup and carriage returns.
@@ -827,5 +862,35 @@ mod tests {
             Ok(Way::Program { key: Some(_), .. })
         ));
         assert!(sign_in_way(ChatHarness::Omp, "bad provider", None).is_err());
+    }
+
+    #[test]
+    fn a_sign_in_fails_by_its_exit_or_its_error_not_by_other_error_output() {
+        let waiting = ChatLoginStep::Waiting { note: None };
+        let noise = "Warning: Node 18 is deprecated\n(node:4242) ExperimentalWarning: fetch\n";
+        assert_eq!(ended(Some(&waiting), Some(0), noise), Ok(()));
+        assert_eq!(
+            ended(Some(&ChatLoginStep::Done { account: None }), Some(1), noise),
+            Ok(())
+        );
+        assert_eq!(
+            ended(
+                Some(&waiting),
+                Some(1),
+                "Error: token exchange failed\nWarning: still deprecated\n"
+            ),
+            Err("token exchange failed".into())
+        );
+        let failed = ChatLoginStep::Failed {
+            message: "No credentials were stored".into(),
+        };
+        assert_eq!(
+            ended(Some(&failed), Some(0), noise),
+            Err("No credentials were stored".into())
+        );
+        assert_eq!(
+            ended(Some(&waiting), Some(2), ""),
+            Err("It stopped (exit code 2).".into())
+        );
     }
 }

@@ -325,7 +325,7 @@ fn part(inner: &mut Inner, part: &Value, replay: bool) {
 }
 
 /// OpenCode asks permission to run a call.
-fn permission(inner: &mut Inner, asked: &Value) {
+pub(super) fn permission(inner: &mut Inner, asked: &Value) {
     let (Some(id), Some(session)) = (asked["id"].as_str(), asked["sessionID"].as_str()) else {
         return;
     };
@@ -363,7 +363,7 @@ fn permission(inner: &mut Inner, asked: &Value) {
 
 /// OpenCode asks the user questions (its `question` tool): a field each, its options as
 /// choices, answered in order.
-fn question(inner: &mut Inner, asked: &Value) {
+pub(super) fn question(inner: &mut Inner, asked: &Value) {
     let (Some(id), Some(session)) = (asked["id"].as_str(), asked["sessionID"].as_str()) else {
         return;
     };

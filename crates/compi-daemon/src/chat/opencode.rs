@@ -35,7 +35,7 @@ use compi_protocol::chat::{
 };
 use serde_json::{Value, json};
 use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher as _;
 use std::sync::{Arc, Weak, mpsc};
 use std::thread;
@@ -45,8 +45,8 @@ use std::time::{Duration, UNIX_EPOCH};
 const ONCE: &str = "once";
 const ALWAYS: &str = "always";
 const REJECT: &str = "reject";
-/// How often the event stream is opened again after it broke off while the server
-/// runs, a second apart.
+/// How often in a row the event stream is opened again, a second apart, when it brings
+/// no events; one that brought events starts the count over.
 const EVENT_RETRIES: usize = 5;
 /// The most pages of a session's messages read.
 const MAX_MESSAGE_PAGES: usize = 40;
@@ -155,6 +155,9 @@ pub(super) struct OpenCode {
     failure: Option<String>,
     /// Permissions and questions OpenCode waits on, oldest first: the first shows.
     asks: VecDeque<Ask>,
+    /// The ID of every permission and question it asked, so a listing after its event
+    /// stream opened again shows only the ones it missed.
+    asked: HashSet<String>,
     /// Replies and reasoning being streamed, by part.
     streams: HashMap<String, tools::Stream>,
     /// Message roles by ID (1.x tells them apart only so).
@@ -241,6 +244,17 @@ enum Pending {
     Prompt,
     /// A prompt into the running turn: shown once taken, else queued first.
     Steer(Prompt),
+    /// 2.x: the session's model or agent, switched before a prompt; a failure shows,
+    /// and the next prompt switches again.
+    SwitchModel,
+    SwitchAgent,
+    /// An answer to a permission or question; a failure shows.
+    Reply,
+    /// After the event stream opened again: whether `session` still runs, and what
+    /// OpenCode waits on, with the asks of that kind shown before (`resync`).
+    Status(String),
+    Permissions(Vec<String>),
+    Questions(Vec<String>),
     /// Requests whose answer changes nothing.
     Quiet,
     List(mpsc::Sender<Result<Vec<ChatSessionInfo>, String>>),
@@ -398,7 +412,9 @@ fn listen(chat: &Weak<Chat>, generation: u64, server: &http::Server, folder: &st
         Dialect::V2 => "/api/event".to_owned(),
     };
     let mut failure = String::new();
-    for _ in 0..=EVENT_RETRIES {
+    let mut retries = Retries::default();
+    loop {
+        let mut delivered = false;
         let result = http::subscribe(server, &path, |event| {
             let Some(chat) = chat.upgrade() else {
                 return false;
@@ -407,6 +423,7 @@ fn listen(chat: &Weak<Chat>, generation: u64, server: &http::Server, folder: &st
             if inner.closed || inner.generation != generation {
                 return false;
             }
+            delivered = true;
             self::event(&mut inner, &event);
             true
         });
@@ -418,6 +435,9 @@ fn listen(chat: &Weak<Chat>, generation: u64, server: &http::Server, folder: &st
         }
         if let Err(error) = result {
             failure = error;
+        }
+        if !retries.again(delivered) {
+            break;
         }
         thread::sleep(Duration::from_secs(1));
     }
@@ -433,6 +453,25 @@ fn listen(chat: &Weak<Chat>, generation: u64, server: &http::Server, folder: &st
             message: format!("Lost {}'s events: {failure}", ChatHarness::OpenCode.name()),
         },
     });
+}
+
+/// The event stream's openings in a row that brought no events.
+#[derive(Debug, Default)]
+struct Retries(usize);
+
+impl Retries {
+    /// The stream ended; `delivered` says it brought events. Whether to open it again:
+    /// at most `EVENT_RETRIES` times since it last brought any.
+    fn again(&mut self, delivered: bool) -> bool {
+        if delivered {
+            self.0 = 0;
+        }
+        if self.0 == EVENT_RETRIES {
+            return false;
+        }
+        self.0 += 1;
+        true
+    }
 }
 
 /// Sends a request; `pending` says what its answer is for.
@@ -487,10 +526,11 @@ fn event(inner: &mut Inner, event: &Value) {
 }
 
 /// The event stream is open: the models, agents and defaults load, then the session
-/// opens. A stream opened again changes nothing.
+/// opens. A stream opened again catches up on what it missed (`resync`).
 fn connected(inner: &mut Inner) {
     let opencode = inner.opencode();
     if std::mem::replace(&mut opencode.loading, true) {
+        resync(inner);
         return;
     }
     let path = match dialect(inner) {
@@ -498,6 +538,121 @@ fn connected(inner: &mut Inner) {
         Dialect::V2 => format!("/api/model{}", location(inner)),
     };
     request(inner, "GET", path, None, Pending::Models);
+}
+
+/// The event stream opened again after it broke off: asks whether the session still
+/// runs and what OpenCode waits on, which it may have said while the stream was down.
+fn resync(inner: &mut Inner) {
+    let Some(session) = inner.state.session.clone() else {
+        return;
+    };
+    let (status, permissions, questions) = match dialect(inner) {
+        Dialect::V1 => {
+            let directory = directory(inner);
+            (
+                format!("/session/status{directory}"),
+                format!("/permission{directory}"),
+                format!("/question{directory}"),
+            )
+        }
+        Dialect::V2 => {
+            let location = location(inner);
+            (
+                "/api/session/active".to_owned(),
+                format!("/api/permission/request{location}"),
+                format!("/api/form{location}"),
+            )
+        }
+    };
+    request(inner, "GET", status, None, Pending::Status(session));
+    let before = waiting(inner.opencode_state(), false);
+    request(
+        inner,
+        "GET",
+        permissions,
+        None,
+        Pending::Permissions(before),
+    );
+    let before = waiting(inner.opencode_state(), true);
+    request(inner, "GET", questions, None, Pending::Questions(before));
+}
+
+/// The IDs of the questions OpenCode waits on, or of its permissions.
+fn waiting(opencode: &OpenCode, questions: bool) -> Vec<String> {
+    opencode
+        .asks
+        .iter()
+        .filter(|ask| matches!(ask.kind, AskKind::Question(..)) == questions)
+        .map(|ask| ask.id.clone())
+        .collect()
+}
+
+/// The session's status, asked after the event stream opened again: a turn that began
+/// and is no longer running ended while the stream was down.
+fn resynced_status(inner: &mut Inner, session: &str, answer: &Value) {
+    if inner.state.session.as_deref() != Some(session) {
+        return;
+    }
+    let running = match dialect(inner) {
+        Dialect::V1 => matches!(answer[session]["type"].as_str(), Some("busy" | "retry")),
+        // 2.x lists the sessions running; the rest are idle.
+        Dialect::V2 => answer["data"][session].is_object(),
+    };
+    if !running {
+        turn_ended(inner, None);
+    } else if inner.state.working() {
+        turn_began(inner);
+    }
+}
+
+/// The permissions, or `questions`, OpenCode waits on, listed after the event stream
+/// opened again: those of `before` it no longer lists were settled meanwhile and go;
+/// ones it asked meanwhile show.
+fn resynced_list(
+    inner: &mut Inner,
+    result: Result<Value, String>,
+    before: &[String],
+    questions: bool,
+) {
+    let answer = match result {
+        Ok(answer) => answer,
+        Err(error) => {
+            eprintln!(
+                "compi-daemon: chat {} has no list of what {} waits on: {error}",
+                inner.chat_id,
+                ChatHarness::OpenCode.name()
+            );
+            return;
+        }
+    };
+    let dialect = dialect(inner);
+    let listed = match dialect {
+        Dialect::V1 => &answer,
+        Dialect::V2 => &answer["data"],
+    };
+    let listed = listed.as_array().map(Vec::as_slice).unwrap_or_default();
+    for id in before {
+        if !listed
+            .iter()
+            .any(|ask| ask["id"].as_str() == Some(id.as_str()))
+        {
+            resolved(inner, id);
+        }
+    }
+    for ask in listed {
+        let (Some(id), Some(session)) = (ask["id"].as_str(), ask["sessionID"].as_str()) else {
+            continue;
+        };
+        if inner.opencode_state().asked.contains(id) || !ours(inner, session) {
+            continue;
+        }
+        match (dialect, questions) {
+            (Dialect::V1, false) => v1::permission(inner, ask),
+            (Dialect::V1, true) => v1::question(inner, ask),
+            (Dialect::V2, false) => v2::permission(inner, ask),
+            (Dialect::V2, true) => v2::form(inner, ask),
+        }
+    }
 }
 
 /// An answer from the server.
@@ -665,6 +820,32 @@ fn answered(inner: &mut Inner, id: u64, result: Result<Value, String>) {
                 inner.send_queued();
             }
         },
+        Pending::SwitchModel => {
+            if let Err(error) = result {
+                inner.opencode().session_model = None;
+                show_error(inner, format!("{harness} didn't switch the model: {error}"));
+            }
+        }
+        Pending::SwitchAgent => {
+            if let Err(error) = result {
+                inner.opencode().session_agent = None;
+                show_error(inner, format!("{harness} didn't switch the mode: {error}"));
+            }
+        }
+        Pending::Reply => {
+            if let Err(error) = result {
+                show_error(inner, format!("{harness} didn't take the answer: {error}"));
+            }
+        }
+        Pending::Status(session) => match result {
+            Ok(answer) => resynced_status(inner, &session, &answer),
+            Err(error) => eprintln!(
+                "compi-daemon: chat {} has no session status from {harness}: {error}",
+                inner.chat_id
+            ),
+        },
+        Pending::Permissions(before) => resynced_list(inner, result, &before, false),
+        Pending::Questions(before) => resynced_list(inner, result, &before, true),
         Pending::Quiet => {}
         Pending::List(reply) => {
             let _ = reply.send(result.map(|answer| match dialect {
@@ -1144,7 +1325,7 @@ fn switch_settings(inner: &mut Inner, session: &str) {
             "POST",
             format!("/api/session/{session}/model"),
             Some(json!({ "model": model })),
-            Pending::Quiet,
+            Pending::SwitchModel,
         );
     }
     if let Some(agent) = agent {
@@ -1154,7 +1335,7 @@ fn switch_settings(inner: &mut Inner, session: &str) {
             "POST",
             format!("/api/session/{session}/agent"),
             Some(json!({ "agent": agent })),
-            Pending::Quiet,
+            Pending::SwitchAgent,
         );
     }
 }
@@ -1283,6 +1464,13 @@ fn session_error(inner: &mut Inner, message: String, aborted: bool) {
     }
 }
 
+/// A request that failed, as the chat shows it.
+fn show_error(inner: &mut Inner, message: String) {
+    inner.emit(ChatEvent::Entry {
+        entry: ChatEntry::Error { message },
+    });
+}
+
 /// Context use from the last step's tokens, of the model's window, and the session's
 /// cost when it has one.
 fn step_tokens(inner: &mut Inner, tokens: &Value) {
@@ -1384,7 +1572,9 @@ fn ask_permission(
             option(REJECT, "Reject", "reject_once"),
         ],
     };
-    inner.opencode().asks.push_back(Ask {
+    let opencode = inner.opencode();
+    opencode.asked.insert(id.to_owned());
+    opencode.asks.push_back(Ask {
         id: id.to_owned(),
         session: session.to_owned(),
         kind: AskKind::Permission(shown),
@@ -1414,7 +1604,9 @@ fn ask_question(
         message,
         fields,
     };
-    inner.opencode().asks.push_back(Ask {
+    let opencode = inner.opencode();
+    opencode.asked.insert(id.to_owned());
+    opencode.asks.push_back(Ask {
         id: id.to_owned(),
         session: session.to_owned(),
         kind: AskKind::Question(shown, kinds),
@@ -1504,7 +1696,7 @@ fn reply_permission(inner: &mut Inner, id: &str, session: &str, reply: &str) {
             json!({ "decision": reply }),
         ),
     };
-    request(inner, "POST", path, Some(body), Pending::Quiet);
+    request(inner, "POST", path, Some(body), Pending::Reply);
 }
 
 /// Answers the questions that show; `None` turns them down. The next ask waiting
@@ -1550,7 +1742,7 @@ fn answer_question(inner: &mut Inner, answers: Option<ChatAnswers>) -> Result<()
                     json!({ "answer": v2::form_answer(values) }),
                 ),
             };
-            request(inner, "POST", path, Some(body), Pending::Quiet);
+            request(inner, "POST", path, Some(body), Pending::Reply);
         }
         None => turn_down_question(inner, &id, &session),
     }
@@ -1564,7 +1756,7 @@ fn turn_down_question(inner: &mut Inner, id: &str, session: &str) {
         Dialect::V1 => ("POST", format!("/question/{id}/reject{}", directory(inner))),
         Dialect::V2 => ("DELETE", format!("/api/session/{session}/form/{id}")),
     };
-    request(inner, method, path, None, Pending::Quiet);
+    request(inner, method, path, None, Pending::Reply);
 }
 
 /// Turns down every permission and question OpenCode waits on.

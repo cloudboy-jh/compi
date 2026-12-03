@@ -653,3 +653,132 @@ fn v1_without_a_configured_model_starts_on_the_one_last_picked_in_it() {
         "openai/gpt-6.1-sol"
     );
 }
+
+#[test]
+fn the_event_stream_opens_again_until_it_brings_nothing_five_times_in_a_row() {
+    let mut retries = Retries::default();
+    for _ in 0..EVENT_RETRIES {
+        assert!(retries.again(false));
+    }
+    assert!(!retries.again(false));
+
+    // A stream that brought events starts the count over, however often it breaks.
+    let mut retries = Retries::default();
+    for _ in 0..EVENT_RETRIES {
+        assert!(retries.again(false));
+    }
+    for _ in 0..100 {
+        assert!(retries.again(true));
+    }
+    for _ in 1..EVENT_RETRIES {
+        assert!(retries.again(false));
+    }
+    assert!(!retries.again(false));
+}
+
+#[test]
+fn a_v2_stream_opened_again_catches_up_on_the_asks_and_the_end_it_missed() {
+    let mut inner = chat(Dialect::V2, None);
+    start_v2(&mut inner);
+    inner.start_prompt(text_prompt("go"));
+    reply(
+        &mut inner,
+        "/api/session",
+        json!({ "data": { "id": "ses_1" } }),
+    );
+    sent(&mut inner);
+    super::event(
+        &mut inner,
+        &json!({ "type": "session.execution.started", "data": { "sessionID": "ses_1" } }),
+    );
+    let asked = |id: &str, session: &str, action: &str, resource: &str| json!({ "id": id, "sessionID": session, "action": action, "resources": [resource] });
+    super::event(
+        &mut inner,
+        &json!({ "type": "permission.asked", "data": asked("per_1", "ses_1", "read", "a.txt") }),
+    );
+    assert_eq!(inner.state.permission.as_ref().unwrap().title, "Read a.txt");
+
+    // The stream broke off and opened again: OpenCode settled the first permission and
+    // asked another meanwhile.
+    super::event(
+        &mut inner,
+        &json!({ "type": "server.connected", "data": {} }),
+    );
+    let jobs = sent(&mut inner);
+    let paths: Vec<&str> = jobs.iter().map(|job| job.path.as_str()).collect();
+    assert_eq!(paths.len(), 3, "{paths:?}");
+    assert_eq!(paths[0], "/api/session/active");
+    assert!(paths[1].starts_with("/api/permission/request"), "{paths:?}");
+    assert!(paths[2].starts_with("/api/form"), "{paths:?}");
+    answered(
+        &mut inner,
+        jobs[0].id,
+        Ok(json!({ "data": { "ses_1": { "type": "running" } } })),
+    );
+    assert!(inner.state.working());
+    answered(
+        &mut inner,
+        jobs[1].id,
+        Ok(json!({ "data": [
+            asked("per_2", "ses_1", "edit", "b.txt"),
+            asked("per_9", "ses_other", "edit", "c.txt"),
+        ] })),
+    );
+    answered(&mut inner, jobs[2].id, Ok(json!({ "data": [] })));
+    assert_eq!(inner.state.permission.as_ref().unwrap().title, "Edit b.txt");
+    assert_eq!(waiting(inner.opencode_state(), false), ["per_2"]);
+
+    // Opened again after the turn ended: it ends here too.
+    super::event(
+        &mut inner,
+        &json!({ "type": "server.connected", "data": {} }),
+    );
+    let jobs = sent(&mut inner);
+    answered(&mut inner, jobs[0].id, Ok(json!({ "data": {} })));
+    assert_eq!(inner.state.status, ChatStatus::Ready);
+}
+
+#[test]
+fn a_failed_answer_or_model_switch_shows_and_the_switch_goes_again() {
+    let failed = |inner: &Inner, text: &str| {
+        matches!(
+            inner.state.entries.last(),
+            Some(ChatEntry::Error { message }) if message.contains(text)
+        )
+    };
+    let mut inner = chat(Dialect::V2, None);
+    start_v2(&mut inner);
+    inner.start_prompt(text_prompt("hi"));
+    reply(
+        &mut inner,
+        "/api/session",
+        json!({ "data": { "id": "ses_1" } }),
+    );
+    sent(&mut inner);
+    super::event(
+        &mut inner,
+        &json!({ "type": "permission.asked", "data": {
+            "id": "per_1", "sessionID": "ses_1", "action": "read", "resources": ["a.txt"] } }),
+    );
+    answer(&mut inner, Some(ONCE.into())).unwrap();
+    let job = sent(&mut inner).pop().unwrap();
+    answered(&mut inner, job.id, Err("no such permission".into()));
+    assert!(
+        failed(&inner, "no such permission"),
+        "{:?}",
+        inner.state.entries
+    );
+
+    inner.prompt_ended(Ok(json!({ "stopReason": "end_turn" })));
+    set_option(&mut inner, "model".into(), "openai/gpt-5.5".into()).unwrap();
+    inner.start_prompt(text_prompt("again"));
+    let jobs = sent(&mut inner);
+    assert_eq!(jobs[0].path, "/api/session/ses_1/model");
+    answered(&mut inner, jobs[0].id, Err("unknown model".into()));
+    assert!(failed(&inner, "unknown model"), "{:?}", inner.state.entries);
+
+    inner.prompt_ended(Ok(json!({ "stopReason": "end_turn" })));
+    inner.start_prompt(text_prompt("once more"));
+    let jobs = sent(&mut inner);
+    assert_eq!(jobs[0].path, "/api/session/ses_1/model");
+}
