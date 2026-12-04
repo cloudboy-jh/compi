@@ -299,8 +299,8 @@ impl CompiCommand {
     fn description(self) -> &'static str {
         match self {
             Self::New => "Start a new session",
-            Self::Resume => "Pick an earlier session in this folder to continue",
-            Self::Sessions => "List the sessions in this folder",
+            Self::Resume => "Pick an earlier session in this project to continue",
+            Self::Sessions => "List the sessions in this project",
             Self::Model => "Pick the model and thinking level",
             Self::Providers => "See the model providers and accounts this agent uses",
             Self::Login => "Sign in to a model provider",

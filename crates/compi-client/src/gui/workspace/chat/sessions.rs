@@ -1,9 +1,12 @@
 //! The header's ⋯ menu (New session, Resume…, Restart) and the session picker Resume…
-//! and `/resume` open over the pane: the harness's sessions in the chat's folder, newest
-//! first under the day they last changed, kept to every word of the search, the current
-//! one checked, with a preview of the highlighted one. Enter, a double click or a click
-//! on the highlighted one resumes it.
+//! and `/resume` open over the pane: the harness's sessions in the chat's folder, and
+//! the sessions of the project's threads in its other checkouts (its worktrees, or the
+//! main checkout from a worktree), which the harness lists only by their own folders;
+//! newest first under the day they last changed, kept to every word of the search, the
+//! current one checked, with a preview of the highlighted one. Enter, a double click or a
+//! click on the highlighted one resumes it; another checkout's session opens its thread.
 use super::*;
+use compi_protocol::chat::ThreadInfo;
 
 /// The sheet's size at the default text size; it shrinks to the pane.
 const SHEET_WIDTH: f32 = 880.0;
@@ -57,16 +60,24 @@ fn rfc3339_seconds(text: &str) -> Option<i64> {
 /// How long before `now` (seconds since the epoch) `updated` was, as the list shows it;
 /// a time it cannot read shows as given.
 fn updated_label(updated: &str, now: i64) -> String {
-    let Some(at) = rfc3339_seconds(updated) else {
-        return updated.to_owned();
-    };
+    match rfc3339_seconds(updated) {
+        Some(at) => {
+            recent_age(at, now).unwrap_or_else(|| updated.get(..10).unwrap_or(updated).to_owned())
+        }
+        None => updated.to_owned(),
+    }
+}
+
+/// How long before `now` `at` was (both seconds since the epoch), as the list shows it;
+/// `None` past 30 days, which show as a date.
+fn recent_age(at: i64, now: i64) -> Option<String> {
     let ago = (now - at).max(0);
     match ago {
-        0..60 => "just now".to_owned(),
-        60..3600 => format!("{}m ago", ago / 60),
-        3600..86_400 => format!("{}h ago", ago / 3600),
-        86_400..2_592_000 => format!("{}d ago", ago / 86_400),
-        _ => updated.get(..10).unwrap_or(updated).to_owned(),
+        0..60 => Some("just now".to_owned()),
+        60..3600 => Some(format!("{}m ago", ago / 60)),
+        3600..86_400 => Some(format!("{}h ago", ago / 3600)),
+        86_400..2_592_000 => Some(format!("{}d ago", ago / 86_400)),
+        _ => None,
     }
 }
 
@@ -164,6 +175,10 @@ struct SessionItem {
     updated: Option<i64>,
     /// What a search looks in.
     text: String,
+    /// The thread holding it in another checkout of the project, which picking it opens.
+    thread: Option<ChatContent>,
+    /// That checkout: its worktree's branch, else its folder's name.
+    place: Option<SharedString>,
 }
 
 impl SessionItem {
@@ -190,8 +205,90 @@ impl SessionItem {
             updated: info.updated.as_deref().and_then(rfc3339_seconds),
             text: search_text(&info),
             info,
+            thread: None,
+            place: None,
         }
     }
+
+    /// Thread `thread`'s session, `session`, held in another checkout of the project.
+    fn of_thread(thread: ThreadInfo, session: String) -> Self {
+        let place = match &thread.chat.worktree {
+            Some(worktree) => worktree.branch.clone(),
+            None => thread
+                .chat
+                .folder
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        let mut item = Self::new(ChatSessionInfo {
+            id: session,
+            title: thread.title,
+            updated: None,
+            folder: Some(thread.chat.folder.clone()),
+            size: None,
+            first_prompt: None,
+            last_reply: None,
+        });
+        item.updated = i64::try_from(thread.updated_ms / 1000).ok();
+        item.text.push('\n');
+        item.text.push_str(&place.to_lowercase());
+        item.place = Some(place.into());
+        item.thread = Some(thread.chat);
+        item
+    }
+
+    /// How long ago it last changed, as the list shows it.
+    fn age(&self, now: i64) -> Option<String> {
+        match (&self.info.updated, self.updated) {
+            (Some(updated), _) => Some(updated_label(updated, now)),
+            (None, Some(at)) => Some(recent_age(at, now).unwrap_or_else(|| {
+                let date = crate::monitor::format_local_time(u64::try_from(at).unwrap_or(0));
+                date.get(..10).unwrap_or(&date).to_owned()
+            })),
+            (None, None) => None,
+        }
+    }
+}
+
+/// The sessions of chat `chat`'s project that threads in its other checkouts hold, the
+/// ones `listed` leaves out: the harness lists a folder's sessions only, so a worktree
+/// thread's never shows from the main checkout, nor the main checkout's from a worktree.
+/// Only threads of the same harness and environment count. A chat not kept as a thread
+/// yet, or without a project, finds none.
+fn other_checkouts(
+    threads: Vec<ThreadInfo>,
+    chat: &str,
+    listed: &[ChatSessionInfo],
+) -> Vec<SessionItem> {
+    let Some(own) = threads.iter().find(|thread| thread.chat.id == chat) else {
+        return Vec::new();
+    };
+    let Some(project) = own.project.clone() else {
+        return Vec::new();
+    };
+    let (harness, environment, folder) = (
+        own.chat.harness,
+        own.chat.environment.clone(),
+        own.chat.folder.clone(),
+    );
+    threads
+        .into_iter()
+        .filter(|thread| {
+            thread.chat.id != chat
+                && thread.chat.harness == harness
+                && thread.chat.environment == environment
+                && thread.chat.folder != folder
+                && thread.project.as_ref() == Some(&project)
+        })
+        .filter_map(|thread| {
+            let session = thread.chat.session.clone()?;
+            (!listed.iter().any(|info| info.id == session))
+                .then(|| SessionItem::of_thread(thread, session))
+        })
+        .collect()
 }
 
 /// The harness's sessions in the chat's folder, read as the picker opens.
@@ -345,8 +442,9 @@ impl CompiApp {
         self.read_chat_sessions(chat, cx);
     }
 
-    /// Reads the harness's sessions into chat `chat`'s picker, highlighting the newest
-    /// that is not the chat's own.
+    /// Reads the harness's sessions into chat `chat`'s picker, with the sessions of the
+    /// project's threads in other checkouts, highlighting the newest that is not the
+    /// chat's own.
     fn read_chat_sessions(&mut self, chat: &str, cx: &mut Context<Self>) {
         let Some(sheet) = self
             .chat
@@ -365,14 +463,18 @@ impl CompiApp {
             let listed = cx
                 .background_executor()
                 .spawn(async move {
-                    (|| -> crate::Result<_> { target.connect()?.chat_sessions(&asked) })()
-                        .map(|sessions| {
-                            sessions
-                                .into_iter()
-                                .map(SessionItem::new)
-                                .collect::<Vec<_>>()
-                        })
-                        .map_err(|error| error.to_string())
+                    let sessions =
+                        (|| -> crate::Result<_> { target.connect()?.chat_sessions(&asked) })()
+                            .map_err(|error| error.to_string())?;
+                    // Without the threads the harness's own listing still stands.
+                    let others = crate::gui::workspace::palette::fetch_threads(&target)
+                        .map(|threads| other_checkouts(threads, &asked, &sessions))
+                        .unwrap_or_default();
+                    let mut items: Vec<SessionItem> =
+                        sessions.into_iter().map(SessionItem::new).collect();
+                    items.extend(others);
+                    items.sort_by_key(|item| std::cmp::Reverse(item.updated));
+                    Ok::<_, String>(items)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -416,7 +518,7 @@ impl CompiApp {
     }
 
     /// Resumes the highlighted session of chat `chat`'s picker and closes it; the chat's
-    /// own session only closes it.
+    /// own session only closes it, and another checkout's opens the thread holding it.
     fn resume_highlighted_session(
         &mut self,
         chat: &str,
@@ -426,11 +528,11 @@ impl CompiApp {
         let Some(model) = self.chat.chats.get(chat) else {
             return;
         };
-        let Some(session) = model
+        let Some((session, thread)) = model
             .sessions
             .as_ref()
             .and_then(SessionSheet::highlighted)
-            .map(|item| item.info.id.clone())
+            .map(|item| (item.info.id.clone(), item.thread.clone()))
         else {
             return;
         };
@@ -440,8 +542,10 @@ impl CompiApp {
             .and_then(|state| state.session.as_ref());
         let resume = current != Some(&session);
         self.close_chat_sessions(chat, window, cx);
-        if resume {
-            self.resume_chat(chat, Some(session), window, cx);
+        match thread {
+            Some(thread) => self.open_thread(thread, window, cx),
+            None if resume => self.resume_chat(chat, Some(session), window, cx),
+            None => {}
         }
     }
 
@@ -860,7 +964,7 @@ impl CompiApp {
                 return note(error.clone(), Some(retry.into_any_element()));
             }
             Listing::Listed(items) if items.is_empty() => {
-                return note("No earlier sessions in this folder".to_owned(), None);
+                return note("No earlier sessions in this project".to_owned(), None);
             }
             Listing::Listed(_) if sheet.matches.is_empty() => {
                 let id = chat.id.clone();
@@ -920,11 +1024,7 @@ impl CompiApp {
                                 text.text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                                     .when(!lit, |text| text.text_color(muted))
                             };
-                            let age = item
-                                .info
-                                .updated
-                                .as_deref()
-                                .map(|updated| updated_label(updated, now));
+                            let age = item.age(now);
                             let id = id.clone();
                             controls::menu_row(("chat-session", row), lit, false, cx)
                                 .w_full()
@@ -945,6 +1045,18 @@ impl CompiApp {
                                 .when(here, |line| {
                                     line.child(dim(div().flex_none()).child("current"))
                                 })
+                                .children(item.place.clone().map(|place| {
+                                    dim(div().flex_none().max_w(ui_rems(160.0)))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            gpui_component::Icon::new(IconName::GitBranch)
+                                                .with_size(Size::XSmall)
+                                                .when(!lit, |icon| icon.text_color(muted)),
+                                        )
+                                        .child(div().min_w_0().truncate().child(place))
+                                }))
                                 .children(age.map(|age| dim(div().flex_none()).child(age)))
                                 .children(item.info.size.map(|size| {
                                     dim(div().flex_none().w(ui_rems(56.0)).text_right())
@@ -1001,8 +1113,7 @@ impl CompiApp {
             })
         };
         let info = &item.info;
-        let updated = info.updated.as_deref().map(|updated| {
-            let age = updated_label(updated, now_seconds());
+        let updated = item.age(now_seconds()).map(|age| {
             match item
                 .updated
                 .and_then(|at| u64::try_from(at).ok())
@@ -1040,6 +1151,11 @@ impl CompiApp {
                     .gap_1()
                     .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                     .children(info.folder.clone().map(|folder| fact("Folder", folder)))
+                    .children(
+                        item.place
+                            .clone()
+                            .map(|place| fact("Checkout", place.to_string())),
+                    )
                     .children(updated.map(|updated| fact("Updated", updated)))
                     .children(info.size.map(|size| fact("Size", size_label(size)))),
             )
@@ -1052,6 +1168,8 @@ impl CompiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use compi_protocol::chat::{ChatHarness, ChatWorktree, ThreadActivity};
+    use compi_protocol::{ContentEnvironment, Project};
 
     #[test]
     fn session_times_read_as_ages() {
@@ -1112,5 +1230,98 @@ mod tests {
         assert!(text_matches(&text, "work abc"));
         assert!(text_matches(&text, "page hangs"));
         assert!(!text_matches(&text, "login logout"));
+    }
+
+    const REPO: &str = "/work/app";
+
+    fn thread(id: &str, folder: &str, session: Option<&str>, branch: Option<&str>) -> ThreadInfo {
+        let mut chat = crate::chat::new_chat(
+            ChatHarness::Omp,
+            ContentEnvironment::Host,
+            folder.to_owned(),
+            None,
+        );
+        chat.id = id.to_owned();
+        chat.session = session.map(str::to_owned);
+        chat.worktree = branch.map(|branch| ChatWorktree {
+            repo: REPO.to_owned(),
+            branch: branch.to_owned(),
+        });
+        ThreadInfo {
+            chat,
+            title: Some(format!("{id} title")),
+            model: None,
+            created_ms: 0,
+            updated_ms: 1_000_000,
+            activity: ThreadActivity::Idle,
+            open: false,
+            project: Some(Project {
+                environment: ContentEnvironment::Host,
+                root: REPO.to_owned(),
+            }),
+        }
+    }
+
+    fn listed(id: &str) -> ChatSessionInfo {
+        ChatSessionInfo {
+            id: id.to_owned(),
+            title: None,
+            updated: None,
+            folder: Some(REPO.to_owned()),
+            size: None,
+            first_prompt: None,
+            last_reply: None,
+        }
+    }
+
+    fn ids(items: &[SessionItem]) -> Vec<&str> {
+        items.iter().map(|item| item.info.id.as_str()).collect()
+    }
+
+    #[test]
+    fn the_main_checkout_finds_its_worktree_threads_sessions() {
+        let mut other_harness = thread("claude", "/wt/c", Some("s-claude"), Some("compi/c"));
+        other_harness.chat.harness = ChatHarness::Claude;
+        let mut other_project = thread("elsewhere", "/wt/x", Some("s-x"), Some("compi/x"));
+        other_project.project.as_mut().unwrap().root = "/work/other".to_owned();
+        let threads = vec![
+            thread("main", REPO, Some("s-main"), None),
+            thread("worktree", "/wt/a", Some("s-a"), Some("compi/rubbery")),
+            // Not started yet: no session to open.
+            thread("draft", "/wt/b", None, Some("compi/b")),
+            // The harness listed it already.
+            thread("sibling", REPO, Some("s-listed"), None),
+            other_harness,
+            other_project,
+        ];
+        let found = other_checkouts(threads, "main", &[listed("s-listed")]);
+        assert_eq!(ids(&found), ["s-a"]);
+        let item = &found[0];
+        assert_eq!(item.place.as_deref(), Some("compi/rubbery"));
+        assert_eq!(
+            item.thread.as_ref().map(|chat| chat.id.as_str()),
+            Some("worktree")
+        );
+        assert_eq!(item.label.as_ref(), "worktree title");
+        assert_eq!(item.updated, Some(1000));
+        assert!(text_matches(&item.text, "rubbery"));
+    }
+
+    #[test]
+    fn a_worktree_finds_the_main_checkouts_and_other_worktrees_threads() {
+        let threads = vec![
+            thread("main", REPO, Some("s-main"), None),
+            thread("a", "/wt/a", Some("s-a"), Some("compi/a")),
+            thread("a-too", "/wt/a", Some("s-a2"), Some("compi/a")),
+            thread("b", "/wt/b", Some("s-b"), Some("compi/b")),
+        ];
+        // Its own folder's other thread is the harness's to list.
+        assert_eq!(ids(&other_checkouts(threads, "a", &[])), ["s-main", "s-b"]);
+    }
+
+    #[test]
+    fn a_chat_not_kept_as_a_thread_finds_none() {
+        let threads = vec![thread("a", "/wt/a", Some("s-a"), Some("compi/a"))];
+        assert!(other_checkouts(threads, "unsaved", &[]).is_empty());
     }
 }
