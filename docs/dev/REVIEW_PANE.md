@@ -1,6 +1,6 @@
 # Review view (design draft)
 
-Status: step 1 built on `main`'s next batch (2026-12-02, protocol 47, workspace format 12): the commit list per project, chat and trailer credit, Mark reviewed, palette and Ctrl+Shift+Alt+R (Cmd+Alt+R), the project heading's menu, `compi review` and `compi review list`, and Review in a new thread's Open here list. Still to build: terminal credit and **you**, task cards (Goal · Result · Checks), the project line's one diff across commits, reflog events, and the range picker. Product order lives in the vault's `feat and bugs.md`.
+Status: step 1 shipped in 0.9.8 (2026-12-03; protocol 47, workspace format 12): the commit list per project with merge, tag and revert icons, chat and trailer credit, Mark reviewed, the **All projects** switch, palette and Ctrl+Shift+Alt+R (Cmd+Alt+R), the project heading's menu, `compi review` and `compi review list`, and Review in a new thread's Open here list. Still to build: terminal credit and **you**, task cards (Goal · Result · Checks), the project line's one diff across commits, reflog events (branch created or switched, rewritten history), and the range picker. The rest of this note is the design. Product order lives in the vault's `feat and bugs.md`.
 
 ## Problem
 

@@ -29,13 +29,11 @@ Not taken: Lua config, Tailscale and phone apps, glass materials, cursor shaders
 
 ## Release follow-through
 
-- Not seen natively: the macOS app, the Agents card's **Installed …** line off Windows.
+- Not seen natively: the macOS app, the Agents card's **Installed …** line off Windows, providers, project dragging and sidebar dragging on macOS.
 - Installed Windows 0.9.6: the healthy Background service case was checked; the stale-service Restart/Repair buttons still need a disposable installation with an older service. See [installed results](COMPLETED.md).
-- Not seen natively: the macOS app, providers and project dragging on macOS.
-- Not seen natively: the macOS app, sidebar dragging on macOS.
 - 0.9.5, not seen yet: the `/login` and `/logout` provider lists in a live chat; the return arrow on Windows; returning from Changes and Browser picks (Files, Terminal and Monitor were checked through a hook on macOS).
-- 0.9.6, not seen yet: two agents working at once in worktree threads of one repository; Remove worktree with the chat open on Windows; worktrees of a WSL-native repository; a spinner during a live chat turn.
-- 0.9.7, not seen yet: a worktree thread of a `/mnt/c` repository with `git status` from WSL, its branch renamed from `compi/<id>` after the title, and Remove deleting the renamed branch; pinning a running window and an existing pin repointed by the update; an agent using Cua Driver in a Windows app while you type; the provider list and sign-in card in narrow and wide panes.
+- 0.9.6, not seen yet: a spinner during a live chat turn. Two agents at once in worktree threads, Remove worktree with the chat open and a WSL-only repository were checked live on the installed build.
+- 0.9.7, not seen yet: pinning a running window; the provider list and sign-in card in narrow and wide panes. The `/mnt/c` worktree thread (git from WSL, branch renamed after the title, Remove deleting it), the pin after the update and Cua Driver while you type were checked live on the installed build.
 - 0.9.8, not seen yet: **Import…** from the theme list's ⋯ menu end to end; **System** following a Windows light/dark switch while Compi runs; Interface size above 14 on the new Settings rows and previews; any of the Settings redesign on macOS.
 
 ## 0.7.4: not seen yet
@@ -54,7 +52,7 @@ Not taken: Lua config, Tailscale and phone apps, glass materials, cursor shaders
 ## Planned, later
 
 - **Remote:** attach to another machine's sessions over Tailscale when wanted; no cloud component or phone app.
-- **More Windows shells:** PowerShell 7 and cmd.
+- **More Windows shells:** cmd. PowerShell tabs run PowerShell 7 when installed (0.9.7).
 
 - **Updates that keep shells.** Release metadata qualifies only the release's own daemon (`qualified_daemons = [version]` in the smoke scripts), so every update restarts the daemon, even with the protocol unchanged. Qualify the previous daemon when protocol and workspace format did not change.
 - **Updater upkeep.** A repair from Settings → Apps after Setup removed its run folder is untested. Root `Compi-Setup.exe` still changes only through Setup. Setup and the in-app updater keep two journals and two scheduled-task guards. The 0.1.x–0.3.0 migration paths and `INSTALLER_UPDATES_PLAN.md` (a 0.1.3-era plan) are out of date. macOS activation has never run natively.
@@ -62,6 +60,8 @@ Not taken: Lua config, Tailscale and phone apps, glass materials, cursor shaders
 ## Open bugs
 
 - Chat text overlap after resizing a window (reported 2026-11-09). One cause fixed for 0.7.3: tool rows whose title has line breaks drew over the rows below. Not confirmed to be the reported case; needs a screenshot or steps if it comes back.
+- The Local vs worktree picker for a new thread is partly broken (reported in the vault backlog; no steps recorded yet).
+- The Settings pane always opens in a split, and Settings is not listed in **Open here** in chat mode (reported in the vault backlog).
 - A PowerShell tab in a `\\wsl.localhost` folder does not report it, so splits start in the last Windows folder.
 - `cargo dev` restart often said "did not exit after acknowledged shutdown" and kept the old daemon. The runner now ends its own daemon when that happens; why the daemon outlives its acknowledged shutdown is still unknown.
 - Probe daemon launches from a supervised Compi shell inherit `COMPI_SUPERVISOR_PID` (`cargo dev` now drops it).

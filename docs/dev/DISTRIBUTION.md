@@ -6,13 +6,16 @@ The **Release** workflow builds Windows x64 and Apple Silicon macOS 14+ artifact
 
 - `Compi-<version>-Setup.exe`: per-user Windows installer, including repair and uninstall.
 - `Compi-Setup.exe`: the same Setup under a stable name, so `releases/latest/download/Compi-Setup.exe` always gets the newest one. In-app **Repair Compi** downloads it.
-- `Compi-<version>-Windows-x64.zip`: portable Windows launcher, versioned client/daemon payload, updater, and bundled ConPTY runtime/license. Extract the entire archive together; do not copy individual executables. WSL2 is optional for either Windows package: without it, Compi runs Windows PowerShell.
+- `Compi-<version>-Windows-x64.zip`: portable Windows launcher, versioned client/daemon payload, updater, and bundled ConPTY runtime/license. Extract the entire archive together; do not copy individual executables. WSL2 is optional for either Windows package: without it, Compi runs PowerShell (PowerShell 7 when installed, else Windows PowerShell).
 - `Compi-<version>-macOS-arm64.dmg`: open the disk image and drag `Compi.app` into Applications.
 - `Compi-<version>-macOS-arm64.app.zip`: alternative Mac app archive. Move the entire extracted bundle, not just its executable.
 - `Compi-<version>-Windows-x64-update.zip`: complete Windows payload consumed by the updater, not a standalone installer.
 - `compi-update-<platform>.json`: Ed25519-signed release metadata covering the exact package size/hash, release notes, platform, and qualified daemon versions.
 - `compi-setup-<platform>.json`: signed size/hash of `Compi-Setup.exe`, kept apart from the update metadata so clients up to 0.1.5 can still read theirs.
-- `SHA256SUMS.txt`: checksums for the release assets.
+- `qualification-<platform>.json`: each native job's smoke receipt (artifact hash, daemon protocol, qualified daemon versions), which metadata signing checks before it signs.
+- `SHA256SUMS.txt`: checksums for the packages and the signed metadata files.
+
+That is 12 assets per release.
 
 Both Windows packages include Microsoft's matching `conpty.dll` and `OpenConsole.exe` from pinned [`Microsoft.Windows.Console.ConPTY` 1.24.260710001](https://www.nuget.org/packages/Microsoft.Windows.Console.ConPTY/1.24.260710001), plus `ConPTY-LICENSE.txt` (MIT), beside `compi-daemon.exe`. Keep these files together: the daemon does not search PATH/current-directory or fall back to the Windows system ConPTY, which can strip Kitty graphics. Microsoft's binaries retain their original Microsoft signatures; optional Compi signing does not re-sign them.
 

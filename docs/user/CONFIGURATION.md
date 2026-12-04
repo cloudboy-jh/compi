@@ -35,6 +35,7 @@ density = "comfy" # comfy (rounded panes with gaps) or compact (edge to edge)
 theme = "compi-neutral"
 terminal_theme = "dark-glass" # remembered optional override
 terminal_theme_override = false # Follow theme; true enables the override
+favorites = ["catppuccin-mocha"] # theme IDs starred in the theme list
 transparent_background = true
 background_effect = "clear" # clear or blurred; legacy opaque still migrates
 terminal_opacity = 0.7 # remembered background opacity, not text opacity
@@ -81,6 +82,7 @@ text_size = 14 # 11 through 20
 - **Settings → Appearance → Fonts → Chat text size** sizes agent chats with −, + and **Reset**. The messages and everything around them (header, tool cards, menus, the message box) grow together; the rest of the window keeps its size. With a chat focused, Ctrl+=, Ctrl+- and Ctrl+0 (Cmd on macOS) change the chat text size instead of the terminal font. Reset removes the key, returning to the default of 14.
 - **Settings → Chat → Enter while the agent works**: **Steer** (the default) sends the message into the running turn and Ctrl+Enter (Cmd+Enter on macOS) queues it for after; **Queue** swaps the two.
 - **Settings → Chat → Opening a chat**: **In place of the shell** (the default) shows the chat over the terminal it starts from; **Beside it** opens it in a new pane next to that terminal.
+- **Settings → Chat → New threads in Git repos**: **Local** (the default) works in the repository's main checkout; **Worktree** creates a linked worktree under `~/.compi/worktrees` on the first send. A project's **New threads' checkout** overrides it, and a choice made in the draft overrides both.
 
 The model picker remembers, per agent, the model and thinking level you last picked, which new sessions start on, your favorite models and your five latest picks, under `[chat.<program>]`: `[chat.omp]`, `[chat.claude]`, `[chat.codex]`, `[chat.opencode]` and `[chat.pi]`. Values are the agent's own names for its choices (Claude Code's and Codex's are bare, such as `opus` or `gpt-5.5`; OpenCode's and Pi's name their provider, such as `openai/gpt-5.5`; OpenCode's thinking levels are the model's variants, Pi's its levels from `off` to `max`); one it no longer lists is skipped. On Windows, `side` picks which of an agent's programs new chats use in every folder, `linux` (in WSL, the default) or `windows`, as the **Ubuntu | Windows** switch in **Settings → Agents** does; an agent with only one uses that one.
 
@@ -91,6 +93,7 @@ text_size = 14 # 10 through 32
 approval = "harness" # harness (Same as the agent), always_ask, write or yolo
 enter_while_working = "steer" # steer or queue
 open = "in_place" # in_place or beside
+worktree = "local" # local or worktree
 new_tab = "chat" # chat or terminal; unset, Compi asks on launch
 agents_bar = true
 
@@ -153,7 +156,7 @@ This shares OMP provider authentication, not sessions, other agents' credential 
 
 A project is a saved folder in a particular environment. In a Git repository it is the repository root. **Settings → Projects** and the sidebar show the same saved projects, including projects with no open tabs. Use **Add project…** to open an existing folder or clone a Git URL. Existing project customizations are kept; folders only visited by a shell are not saved as projects. Choose a project row to edit its settings, or open **Project settings…** from its sidebar menu.
 
-**Home** is always listed: your Start folder (**Settings → General**), else your home folder. Every tab outside a saved project sits under it. It has a name, icon, pin, and new-thread agent and model like any project, but it can't be archived or removed.
+**Home** is always listed: your Starting folder (**Settings → Terminal → Starting folder**), else your home folder. Every tab outside a saved project sits under it. It has a name, icon, pin, and new-thread agent, model and checkout like any project, but it can't be archived or removed.
 
 - **Name** is what tabs' tooltips, the sidebar's project headers and cards, the palette's project list and a new thread's draft call the project; typing it in the palette finds the project, as its folder does. Type it in the Name field: Enter saves (so does leaving the field), Escape puts back the saved name. **Reset** (or its folder's name, or nothing) goes back to the folder's.
 - **Icon** shows the icon every place uses. **Change icon…** opens a dialog with five tabs: **Automatic** (the project's favicon or logo, else its first letter on a coloured tile), **Icons** (any Lucide icon, searched by name), **Emoji**, **Monogram** (one or two letters or numbers; icons and monograms take a colour of the terminal palette) and **Image file** (**Choose file…** takes a PNG, SVG or ICO, which Compi copies into its data folder, `project-icons/`). **Save icon** saves it; **Reset** goes back to Automatic.
@@ -161,10 +164,11 @@ A project is a saved folder in a particular environment. In a Git repository it 
 - **Group** is the sidebar heading the project stands under: **Change group…** types its group's name (an existing name joins that group; a new one makes one), and **Reset** leaves its group. Its heading folds the whole group, and **Rename group…** under the heading renames it for every project in it.
 - **New threads' agent** is the agent new threads in the project start with (New thread here, New thread, a new tab, New chat, `compi chat` without `--agent`): **Default** follows **Settings → General → Default agent**, or pick **OMP**, **Claude Code**, **Codex**, **OpenCode** or **Pi**. Changing it clears the model.
 - **New threads' model** is a button with the model's mark and name; it opens the model picker chats use (providers on the left, a search, favourites and recent picks; Ctrl+D stars). No agent runs here, so it lists the models that agent listed last in any chat (Compi keeps them in its data folder, `listed-models.json`), plus your favourite and recent models of it; until a chat of that agent has listed them it says so ("Open a chat with OMP once to list its models"). **OMP's default** (and so on) goes back to what the agent starts on elsewhere. Picking a model while the agent is Default keeps the agent it belongs to as the project's.
+- **New threads' checkout** is where new threads in a Git repository start: **Default** follows **Settings → Chat → New threads in Git repos**, or pick **Local** or **Worktree**.
 - **Archive** hides the project from the sidebar and the main Settings list. Open tabs move under **Home**; threads, settings and files are kept. Use **Restore** under **Archived** to bring it back.
 - **Remove from Compi…** forgets the project's settings and its place among recent projects and deletes its threads, after asking with how many ("Deletes 12 threads. Files on disk are untouched."). It is refused while a tab is open in the project, naming the tabs.
 
-Projects are kept under `[projects]`, each under its key: `host:<folder>`, or `wsl:<distribution>:<folder>` for a project in WSL. `saved = true` keeps a project listed even with no custom settings. `order` is the project's place in the sidebar and the Settings list, saved when you drag a project's heading; projects without one come after the others of their group (pinned, then the rest), by key. `group` is the sidebar heading it stands under, together with the projects that name the same one; unset lists it ungrouped.
+Projects are kept under `[projects]`, each under its key: `host:<folder>`, or `wsl:<distribution>:<folder>` for a project in WSL. `saved = true` keeps a project listed even with no custom settings, and `archived = true` is set by **Archive**. `order` is the project's place in the sidebar and the Settings list, saved when you drag a project's heading; projects without one come after the others of their group (pinned, then the rest), by key. `group` is the sidebar heading it stands under, together with the projects that name the same one; unset lists it ungrouped.
 
 ```toml
 [projects."wsl:Ubuntu:/home/me/compi"]
@@ -175,6 +179,7 @@ order = 0 # set by dragging the project's heading in the sidebar
 group = "Work" # the sidebar heading it stands under; unset lists it ungrouped
 agent = "claude" # omp, claude, codex, opencode or pi; unset follows [chat] agent
 model = "opus" # the agent's own name for the model; unset starts on the agent's default
+worktree = "worktree" # local or worktree; unset follows [chat] worktree
 
 [projects.'host:C:\Users\me\site']
 saved = true
@@ -261,6 +266,15 @@ focus_indicator = "marker" # marker, outline, dim, or none
 
 Floating panes keep their **Keyboard** label with every option. When the system asks for reduced motion (Windows Animation effects off, or macOS Reduce motion), the arrival outline shows for the same time without fading; this is read when Compi starts.
 
+## Spinner
+
+**Settings → Appearance → Spinner** chooses how running work shows in chats, tool calls and busy buttons: **Spokes** (default), **Arc**, **Grid** or **Braille**.
+
+```toml
+[workspace]
+spinner = "spokes" # spokes, arc, grid, or braille
+```
+
 ## Shell (Windows)
 
 Compi picks the shell each new tab or split starts: WSL in a folder only Linux has, PowerShell anywhere else (PowerShell 7 when installed, else Windows PowerShell). **Settings → General → Shell** overrides it. Open tabs keep their shell. Configurations from before the choice existed stay on WSL. See [Usage](USAGE.md) for what each shell gets.
@@ -269,6 +283,7 @@ Compi picks the shell each new tab or split starts: WSL in a folder only Linux h
 [shell]
 windows = "automatic" # automatic, powershell, or wsl
 working_directory = 'C:\Projects' # where a tab opened from no other pane starts; absent: your Windows home, /mnt/c/Users/<you> in WSL
+other_shell_commands = true # Settings → Terminal → Commands from the other shell
 ```
 
 ## Dev servers
