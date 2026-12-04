@@ -11,6 +11,22 @@ Latest public release: [0.9.8](https://github.com/cloudboy-jh/compi/releases/tag
 - **Audit fixes on screen** (built 2026-12-03, no protocol change; see [Completed work](COMPLETED.md)): paste text holding `ESC[201~` into a shell; switch a draft's agent after picking a stricter approval; keep typing while the close prompt's Save runs; leave a window idle and confirm the daemon stays stopped and no `ssh` is respawned on an SSH target; resume a Claude Code session and see its history; two OMP permission asks in one turn; an OpenCode chat across a dropped event stream; macOS quit leaving no `update-gui-hosts-v1` entry.
 - **Audit, remaining mediums:** Retry drops attached images; daemon shutdown doesn't flush threads or stop `opencode serve` on Unix; Codex `turn/steer` disabled; `uploaded-images` has no cleanup (4,096 files / 512 MiB cap); git status polls every 2 s in inactive windows; launching Compi fails during a background update download or startup prune; `compi-setup` tests don't run in CI; `journal_cannot_redirect_recovery_into_unowned_stage` errors before its check; `git/worktree.rs` `TempRepo::new` still skips silently when setup fails; installed-update CI is `continue-on-error`.
 
+## From Rex 1.0
+
+Compared on 2026-12-03 against Superlogical's Rex 1.0 launch, checked in Compi's source. Full notes and evidence: the vault's `References/Rex 1.0 takeaways.md`. In order:
+
+1. **Nothing lost on restart.** Save each terminal's scrollback so a daemon restart brings back the screen, not an empty shell in the last folder (`workspace_store.rs` stores no screen contents). Keep the old daemon when the protocol and workspace format didn't change (see Updates that keep shells below). Support the Program Resume Protocol (OSC 7577) so agents run in a terminal come back too.
+2. **Find in a terminal.** Find in scrollback, keyboard copy mode, and jump to previous/next prompt. OSC 133 prompt marks are parsed but not kept (`terminal/mod.rs`).
+3. **Settings with a left sidebar.** Move the 11 sections from the top icon strip into a left list, put rarely used options on their own sub-pages instead of under Advanced, and make every setting a palette command.
+4. **Fewer dialogs.** Rename tabs, threads, workspaces and groups in place instead of the 9 text-entry dialogs. Make closing a pane undoable (reopen with its programs running) instead of confirming first. Turn Diagnostics into a Settings page with Copy.
+5. **Activity view.** A sidebar filter grouping tabs by needs you, working and done; a count badge on the taskbar icon; Mark as unread; Mute tab; notification and sound choices for each status.
+6. **One-click agent setup.** "Teach agents to use Compi" under Settings → Agents, installing a skill and hooks for Claude Code, Codex, OpenCode, Pi and OMP. Add `compi wait` (exit code of a pane's command), `run --label` and an event stream.
+7. **Back and forward** across panes, tabs and projects.
+8. **Windows touches:** shells in the taskbar's right-click menu, shell icons in the new-tab menu, new windows offset from existing ones, a global quick-terminal hotkey.
+9. **Smaller:** Copy debug info, a preview update channel, listening-port detection instead of reading `localhost:` from the screen, OSC 9/777 notifications.
+
+Not taken: Lua config, Tailscale and phone apps, glass materials, cursor shaders.
+
 ## Release follow-through
 
 - Not seen natively: the macOS app, the Agents card's **Installed …** line off Windows.
