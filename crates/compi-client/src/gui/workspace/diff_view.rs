@@ -33,7 +33,6 @@ const TAB_CELLS: usize = 4;
 /// Row tint of added and removed lines, and the stronger tint of their changed words.
 const ROW_TINT: f32 = 0.12;
 const WORD_TINT: f32 = 0.32;
-const WORD_RADIUS: f32 = 3.0;
 /// The bar at the left edge of added and removed lines.
 const BAR_WIDTH: f32 = 2.0;
 const FIND_FIELD_WIDTH: f32 = 180.0;
@@ -1868,7 +1867,7 @@ fn paint_line(layout: &TextLayout, paint: &LinePaint, window: &mut Window) {
             );
             window.paint_quad(quad(
                 bounds,
-                px(WORD_RADIUS),
+                px(RADIUS_CONTROL),
                 mark.color,
                 px(if mark.border.is_some() { 1.0 } else { 0.0 }),
                 mark.border.unwrap_or(mark.color),
@@ -1953,7 +1952,7 @@ fn fold_row(
         .h(px(frame.line + 6.0))
         .text_color(palette.muted)
         .cursor_pointer()
-        .hover(move |style| style.bg(palette.hover.opacity(0.5)))
+        .hover(move |style| style.bg(palette.hover))
         .on_click(click(default))
         .child(
             div()
@@ -2010,17 +2009,8 @@ fn fold_row(
         .into_any_element()
 }
 
-fn message(text: SharedString, palette: &Palette) -> AnyElement {
-    div()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .p_4()
-        .text_size(px(UI_SMALL_TEXT_SIZE))
-        .text_color(palette.muted)
-        .child(text)
-        .into_any_element()
+fn message(text: SharedString, cx: &App) -> AnyElement {
+    controls::empty_state(text, None, cx).into_any_element()
 }
 
 /// A subtle checkerboard over `bounds`, behind transparent image pixels.
@@ -2166,7 +2156,7 @@ impl DiffView {
             .pl_2()
             .pr_1()
             .py(px(2.0))
-            .rounded(px(controls::CONTROL_RADIUS))
+            .rounded(px(RADIUS_CONTROL))
             .border_1()
             .border_color(palette.border)
             .bg(palette.surface)
@@ -2240,7 +2230,7 @@ fn image_panel(
             .flex()
             .items_center()
             .justify_center()
-            .rounded_md()
+            .rounded(px(RADIUS_CARD))
             .border_1()
             .border_color(palette.border)
             .bg(palette.shade)
@@ -2345,10 +2335,10 @@ impl Render for DiffView {
         .inset_0();
         let body = match &self.body {
             Body::Loading => div().into_any_element(),
-            Body::Message(text) => message(text.clone(), &palette),
+            Body::Message(text) => message(text.clone(), cx),
             Body::Images { old, new } => self.render_images(old, new, palette, window, cx),
             Body::Text(text) if text.rows.is_empty() => {
-                message(text.note.unwrap_or("No changes").into(), &palette)
+                message(text.note.unwrap_or("No changes").into(), cx)
             }
             Body::Text(text) => self.render_rows(text, &style, palette, cx),
         };

@@ -84,15 +84,15 @@ impl TranscriptScroll {
     /// The list with its scrollbar, `row` drawing each row, and Latest while scrolled up.
     pub(super) fn render(
         &self,
-        mut row: impl FnMut(usize) -> AnyElement + 'static,
+        mut row: impl FnMut(usize, &App) -> AnyElement + 'static,
         cx: &Context<CompiApp>,
     ) -> AnyElement {
-        let rows = list(self.list.clone(), move |index, _, _| {
+        let rows = list(self.list.clone(), move |index, _, cx| {
             div()
                 .w_full()
                 .min_w_0()
                 .px_3()
-                .child(row(index))
+                .child(row(index, cx))
                 .into_any_element()
         })
         .size_full()

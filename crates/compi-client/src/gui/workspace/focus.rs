@@ -1,67 +1,58 @@
 //! How the focused pane is marked when several are visible (`FocusIndicator`):
-//! a short accent bar with an outline that fades as focus arrives (Marker), a
-//! permanent outline, dimmed unfocused panes, or nothing beyond the cursor.
+//! a 1 px accent line along the top edge of the focused island that grows in from
+//! the centre as focus arrives (Marker), a permanent 1 px accent outline, unfocused
+//! panes veiled with the app background (Dim), or nothing beyond the cursor.
 use super::*;
-use gpui::{Animation, AnimationExt as _};
+use gpui::{Animation, AnimationExt as _, ease_out_quint, relative};
 
-const MARKER_WIDTH: f32 = 28.0;
-const MARKER_HEIGHT: f32 = 3.0;
-/// How long the arrival outline stays before it is gone.
-const FLASH_DURATION: Duration = Duration::from_millis(800);
-/// Unfocused panes are darkened by this much with the Dim indicator.
-const DIM_ALPHA: f32 = 0.12;
+/// The Marker line's thickness: one border width.
+const MARKER_THICKNESS: f32 = 1.0;
+/// Unfocused panes are veiled with the app background this much with the Dim indicator.
+const DIM_OPACITY: f32 = 0.35;
 
 /// The platform asks for reduced motion; read once at launch.
 pub(super) static REDUCED_MOTION: LazyLock<bool> = LazyLock::new(reduced_motion);
 
 impl CompiApp {
-    /// Marker: a short accent bar centred on the pane's bottom edge, inside the
-    /// padding band, so it never covers a cell or meets the grip at the top.
-    pub(super) fn render_focus_marker(&self, width: f32) -> AnyElement {
-        div()
-            .absolute()
-            .bottom(px(2.0))
-            .left(px(((width - MARKER_WIDTH) / 2.0).max(0.0)))
-            .w(px(MARKER_WIDTH))
-            .h(px(MARKER_HEIGHT))
-            .rounded_full()
-            .bg(color(self.colors().accent))
-            .into_any_element()
-    }
-
-    /// Marker: an accent outline that fades out over `FLASH_DURATION`. It is keyed
-    /// by pane, so it plays whenever focus arrives at a pane (or the pane appears);
-    /// with reduced motion it shows for the same time without fading.
-    pub(super) fn render_focus_flash(&self, pane_id: &PaneId, radius: f32) -> AnyElement {
-        let reduced = *REDUCED_MOTION;
-        div()
-            .absolute()
-            .inset_0()
-            .rounded(px(radius))
-            .border_1()
-            .border_color(color(self.colors().accent))
-            .with_animation(
-                SharedString::from(format!("focus-flash-{pane_id}")),
-                Animation::new(FLASH_DURATION),
-                move |outline, progress| {
-                    outline.opacity(match (reduced, progress < 1.0) {
-                        (_, false) => 0.0,
-                        (true, true) => 1.0,
-                        (false, true) => 1.0 - progress,
-                    })
-                },
+    /// Marker: a 1 px accent line on the pane's top edge, inset by the island's corner
+    /// `radius` so it stays on the straight part of the edge. It is keyed by pane, so it
+    /// grows in from the centre over `motion::TRANSITION` whenever focus arrives at a
+    /// pane (or the pane appears); with reduced motion it is simply there. Drawn over
+    /// the island's edge.
+    pub(super) fn render_focus_marker(&self, pane_id: &PaneId, radius: f32) -> AnyElement {
+        let line = div()
+            .h(px(MARKER_THICKNESS))
+            .w_full()
+            .bg(color(self.colors().accent));
+        let line = if super::motion::reduced() {
+            line.into_any_element()
+        } else {
+            line.with_animation(
+                SharedString::from(format!("focus-line-{pane_id}")),
+                Animation::new(super::motion::TRANSITION).with_easing(ease_out_quint()),
+                |line, progress| line.w(relative(progress)),
             )
             .into_any_element()
+        };
+        div()
+            .absolute()
+            .top_0()
+            .left(px(radius))
+            .right(px(radius))
+            .flex()
+            .justify_center()
+            .child(line)
+            .into_any_element()
     }
 
-    /// Dim: a veil over an unfocused pane. It has no hitbox, so the pane stays
-    /// fully interactive.
+    /// Dim: a veil of the app background over an unfocused pane. It has no hitbox, so
+    /// the pane stays fully interactive.
     pub(super) fn render_focus_dim(&self, radius: f32) -> AnyElement {
         div()
             .absolute()
             .inset_0()
             .rounded(px(radius))
-            .bg(gpui::hsla(0.0, 0.0, 0.0, DIM_ALPHA))
+            .bg(color(self.colors().background).opacity(DIM_OPACITY))
             .into_any_element()
     }
 }

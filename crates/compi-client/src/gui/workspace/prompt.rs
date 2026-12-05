@@ -14,6 +14,8 @@ use gpui::{AnyElement, HighlightStyle, ListAlignment, ListState, StyledText, lis
 
 static NEXT_PROMPT_REQUEST: AtomicU64 = AtomicU64::new(1);
 const UNEXPECTED_RESPONSE: &str = "The daemon returned an unexpected prompt response.";
+/// How tall the list of prompt styles is; it scrolls inside.
+const STYLE_LIST_HEIGHT: f32 = 360.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gui) enum PromptJob {
@@ -1337,13 +1339,9 @@ impl CompiApp {
             .into_any_element()
     }
 
-    fn prompt_error(&self, text: impl Into<SharedString>) -> AnyElement {
-        let colors = *self.colors();
-        let text: SharedString = text.into();
-        div()
+    fn prompt_error(&self, text: impl Into<SharedString>, cx: &App) -> AnyElement {
+        controls::inline_error(text, self.colors().surface, cx)
             .min_w_0()
-            .text_color(color(modal_text_color(colors.error, &colors)))
-            .child(text)
             .into_any_element()
     }
 
@@ -1505,8 +1503,9 @@ impl CompiApp {
                 compact,
             ));
         if let Some(Err(error)) = &state.environment {
-            column = column
-                .child(self.prompt_error(format!("Cannot inspect the shell prompt: {error}")));
+            column = column.child(
+                self.prompt_error(format!("Could not inspect the shell prompt: {error}"), cx),
+            );
         }
         if let Some(environment) = environment
             && state.details
@@ -1519,7 +1518,7 @@ impl CompiApp {
         if let Some(environment) = environment {
             column = column.child(self.render_prompt_form(group, environment, compact, cx));
         } else if let Some(error) = &state.error {
-            column = column.child(self.prompt_error(error.clone()));
+            column = column.child(self.prompt_error(error.clone(), cx));
         }
         column.into_any_element()
     }
@@ -1570,8 +1569,8 @@ impl CompiApp {
             .flex()
             .flex_col()
             .gap_1()
-            .rounded_sm()
-            .bg(color(blend_rgb(colors.surface, colors.foreground, 0.03)))
+            .rounded(ui_rems(RADIUS_CARD))
+            .bg(color(colors.surface_hover))
             .child(self.prompt_note(shell("Compi shell", &environment.compi_shell)))
             .child(self.prompt_note(shell(
                 "Login shell (outside Compi)",
@@ -1698,7 +1697,7 @@ impl CompiApp {
                 "Add it to your login shell's startup file, so other terminals show it too.".into(),
                 div()
                     .when(environment.login_shell.shell.is_none(), |toggle| {
-                        toggle.opacity(0.5)
+                        toggle.opacity(OPACITY_DISABLED)
                     })
                     .child(self.settings_switch(
                         group,
@@ -1732,7 +1731,7 @@ impl CompiApp {
         ));
         form = form.child(buttons);
         if let Some(error) = &state.error {
-            form = form.child(self.prompt_error(error.clone()));
+            form = form.child(self.prompt_error(error.clone(), cx));
         }
         if state.history {
             form = form.child(self.render_prompt_history(group, environment, cx));
@@ -1748,9 +1747,9 @@ impl CompiApp {
         div()
             .relative()
             .min_w_0()
-            .h(ui_rems(360.0))
+            .h(ui_rems(STYLE_LIST_HEIGHT))
             .overflow_hidden()
-            .rounded_sm()
+            .rounded(ui_rems(RADIUS_CARD))
             .border_1()
             .border_color(color(if focused {
                 colors.accent
@@ -1793,13 +1792,13 @@ impl CompiApp {
         let render = state.renders.get(&key);
         let active = row.style == selected.style;
         let background = if active {
-            blend_rgb(colors.surface, colors.accent, 0.10)
+            colors.selected
         } else {
             colors.surface
         };
         let success = match render {
             Some(render) if render.error.is_some() => {
-                self.prompt_error(render.error.clone().unwrap_or_default())
+                self.prompt_error(render.error.clone().unwrap_or_default(), cx)
             }
             Some(render) => self.render_prompt_block(&render.success, &palette),
             None => self.prompt_placeholder(&palette),
@@ -1839,24 +1838,14 @@ impl CompiApp {
                             .text_ellipsis()
                             .whitespace_nowrap()
                             .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
                                 FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
                             })
                             .child(row.label.clone()),
                     )
                     .when(row.current, |header| {
-                        header.child(
-                            div()
-                                .flex_none()
-                                .px_1()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(color(colors.accent))
-                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Current"),
-                        )
+                        header.child(controls::chip("Current", controls::ChipTone::Neutral))
                     }),
             )
             .child(success)
@@ -1876,7 +1865,7 @@ impl CompiApp {
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .rounded_sm()
+            .rounded(ui_rems(RADIUS_CONTROL))
             .bg(material_color(palette.background, 1.0))
             .px_2()
             .py_1()
@@ -1892,7 +1881,7 @@ impl CompiApp {
         self.prompt_block_frame(palette)
             .child(
                 div()
-                    .opacity(0.5)
+                    .opacity(OPACITY_DISABLED)
                     .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                     .child("Rendering…"),
             )
@@ -1989,13 +1978,13 @@ impl CompiApp {
     fn render_prompt_diff(&self, change: &PromptFileChange) -> AnyElement {
         let colors = *self.colors();
         let palette = self.terminal_theme.terminal();
-        let background = blend_rgb(colors.surface, colors.foreground, 0.06);
+        let background = colors.surface_hover;
         div()
             .min_w_0()
             .p_2()
             .flex()
             .flex_col()
-            .rounded_sm()
+            .rounded(ui_rems(RADIUS_CARD))
             .bg(color(background))
             .font(self.typography.font.clone())
             .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
@@ -2003,7 +1992,7 @@ impl CompiApp {
                 div()
                     .min_w_0()
                     .pb_1()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .child(change.path.clone()),
             )
             .children(
@@ -2079,7 +2068,7 @@ impl CompiApp {
             panel = panel.child(self.prompt_note("Applying…"));
         }
         if let Some(error) = &dropdown.error {
-            panel = panel.child(self.prompt_error(error.clone()));
+            panel = panel.child(self.prompt_error(error.clone(), cx));
         }
         panel
             .child(
@@ -2090,7 +2079,7 @@ impl CompiApp {
                     .child(
                         div()
                             .flex_none()
-                            .when(!ready, |button| button.opacity(0.5))
+                            .when(!ready, |button| button.opacity(OPACITY_DISABLED))
                             .child(controls::highlight(
                                 confirm_focused,
                                 {

@@ -24,8 +24,8 @@
 //! The list has a keyboard selection (`changes_list_key`) kept by what a row shows, so it
 //! survives a new listing; it follows the diff that opens.
 use super::content::{
-    CHECK_INTERVAL, FILE_TAB_HEIGHT, LanguageHint, PaneUi, TREE_INDENT, TREE_INSET, file_name,
-    find_content, language_icon, reusable_content, same_folder,
+    CHECK_INTERVAL, LanguageHint, PaneUi, TREE_INDENT, TREE_INSET, file_name, find_content,
+    language_icon, reusable_content, same_folder,
 };
 use super::diff_view::{DiffSettings, DiffStyle, DiffView, HunkButton, HunkClicked, LayoutMode};
 use super::files::FileScope;
@@ -1357,7 +1357,7 @@ fn row_controls(
                 .flex()
                 .items_center()
                 .gap(px(2.0))
-                .rounded_sm()
+                .rounded(px(RADIUS_CONTROL))
                 .bg(color(colors.surface_hover))
                 .children(controls),
         )
@@ -1672,7 +1672,7 @@ impl CompiApp {
                         .size(px(5.0))
                         .rounded_full()
                         .bg(color(colors.modified))
-                        .opacity(0.6),
+                        .opacity(OPACITY_DISABLED),
                 )
                 .into_any_element();
         };
@@ -1702,7 +1702,7 @@ impl CompiApp {
             )
             .child(
                 slot.text_size(self.file_ui_size(UI_MICRO_TEXT_SIZE))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(color(kind_color(*kind, &colors)))
                     .child(status_letter(*kind)),
             )
@@ -3490,6 +3490,7 @@ impl CompiApp {
             .flex_none()
             .pl_3()
             .pr_1()
+            .min_h(px(HEIGHT_TOOLBAR))
             .py(px(2.0))
             .flex()
             .flex_wrap()
@@ -3714,45 +3715,39 @@ impl CompiApp {
         retry: Option<&PaneId>,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let colors = *self.colors();
         let retry = retry.cloned();
-        div()
+        let actions =
+            (detail.is_some() || retry.is_some()).then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .when_some(detail, |actions, (detail, tint)| {
+                        actions.child(
+                            div()
+                                .max_w(px(480.0))
+                                .text_center()
+                                .text_size(self.file_ui_size(UI_MICRO_TEXT_SIZE))
+                                .text_color(color(tint))
+                                .child(detail),
+                        )
+                    })
+                    .when_some(retry, |actions, pane_id| {
+                        actions.child(div().mt_1().child(
+                            text_button("changes-retry", "Try again").header().on_click(
+                                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.retry_repo(&pane_id, window, cx);
+                                    cx.notify();
+                                }),
+                            ),
+                        ))
+                    })
+                    .into_any_element()
+            });
+        controls::empty_state(title, actions, cx)
             .flex_1()
             .min_h_0()
-            .p_4()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_1()
-            .text_color(color(colors.muted))
-            .child(
-                div()
-                    .text_size(self.file_ui_size(UI_BODY_TEXT_SIZE))
-                    .child(title),
-            )
-            .when_some(detail, |message, (detail, tint)| {
-                message.child(
-                    div()
-                        .max_w(px(480.0))
-                        .text_center()
-                        .text_size(self.file_ui_size(UI_MICRO_TEXT_SIZE))
-                        .text_color(color(tint))
-                        .child(detail),
-                )
-            })
-            .when_some(retry, |message, pane_id| {
-                message.child(
-                    div().mt_1().child(
-                        text_button("changes-retry", "Try again")
-                            .header()
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.retry_repo(&pane_id, window, cx);
-                                cx.notify();
-                            })),
-                    ),
-                )
-            })
             .into_any_element()
     }
 
@@ -3848,7 +3843,7 @@ impl CompiApp {
                     .px_1()
                     .flex()
                     .items_center()
-                    .rounded_sm()
+                    .rounded(px(RADIUS_CONTROL))
                     .border_1()
                     .border_color(outline)
                     .whitespace_nowrap();
@@ -3905,7 +3900,11 @@ impl CompiApp {
                         base.pl(px(TREE_INSET))
                             .text_size(micro)
                             .text_color(color(colors.muted))
-                            .hover(move |style| style.text_color(color(colors.foreground)))
+                            .hover(move |style| {
+                                style
+                                    .bg(color(colors.surface_hover))
+                                    .text_color(color(colors.foreground))
+                            })
                             .when_some(tooltip, |row, tooltip| row.tooltip(tooltip))
                             .child(
                                 item.child(fold_chevron(*collapsed, color(colors.muted)))
@@ -3913,7 +3912,7 @@ impl CompiApp {
                                         div()
                                             .flex_none()
                                             .font_family(mono.clone())
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .font_weight(FontWeight::MEDIUM)
                                             .child(short.to_owned()),
                                     )
                                     .child(
@@ -3961,7 +3960,7 @@ impl CompiApp {
                             .hover(move |style| style.text_color(color(colors.foreground)))
                             .child(
                                 item.child(fold_chevron(*collapsed, color(colors.muted)))
-                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                                    .child(div().font_weight(FontWeight::MEDIUM).child(label))
                                     .child(div().ml_2().child(count.to_string())),
                             )
                             .child(row_controls(chosen || moving, &colors, [move_all]))
@@ -4004,7 +4003,7 @@ impl CompiApp {
                                             .min_w_0()
                                             .overflow_hidden()
                                             .text_ellipsis()
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .font_weight(FontWeight::MEDIUM)
                                             .child("Line endings only"),
                                     )
                                     .child(div().ml_2().child(count.to_string())),
@@ -4027,7 +4026,7 @@ impl CompiApp {
                                 style.bg(color(colors.surface_hover))
                             })
                             .child(fold_chevron(*collapsed, color(colors.muted)))
-                            .child(tree_entry_icon(true, !collapsed, color(colors.accent)))
+                            .child(tree_entry_icon(true, !collapsed, color(colors.muted)))
                             .child(
                                 div()
                                     .ml_1()
@@ -4040,12 +4039,7 @@ impl CompiApp {
                             .child(div().flex_1())
                             .children(
                                 aligned_counts(*added, *removed, &colors, micro_glyph).map(
-                                    |counts| {
-                                        counts
-                                            .font_family(mono.clone())
-                                            .text_size(micro)
-                                            .opacity(0.8)
-                                    },
+                                    |counts| counts.font_family(mono.clone()).text_size(micro),
                                 ),
                             ),
                         )
@@ -4167,7 +4161,7 @@ impl CompiApp {
                             })
                             .child(
                                 item.gap_1()
-                                    .when(open, |item| item.bg(color(colors.selection)))
+                                    .when(open, |item| item.bg(color(colors.selected)))
                                     .when(!open, |item| {
                                         item.group_hover("changes-row", move |style| {
                                             style.bg(color(colors.surface_hover))
@@ -4277,15 +4271,9 @@ impl CompiApp {
         let state = ui.diffs.get(tab);
         let body = div().flex_1().min_h_0().relative().flex().flex_col();
         let muted_line = |text: String| {
-            div()
+            controls::empty_state(text, None, cx)
                 .flex_1()
                 .min_h_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(UI_SMALL_TEXT_SIZE))
-                .text_color(color(colors.muted))
-                .child(text)
                 .into_any_element()
         };
         let unread = match scope {
@@ -4349,7 +4337,7 @@ impl CompiApp {
                             .gap_1()
                             .text_size(px(UI_SMALL_TEXT_SIZE))
                             .child(format!("Cannot read {}", split_path(path).1))
-                            .child(div().text_color(color(colors.error)).child(error.clone()))
+                            .child(controls::inline_error(error.clone(), colors.background, cx))
                             .child(div().mt_1().flex().child(
                                 text_button("diff-retry", "Try again").header().on_click(
                                     cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -4360,12 +4348,9 @@ impl CompiApp {
                             ))
                             .into_any_element()
                     }
-                    Some(state) if state.loading() => body
-                        .p_3()
-                        .text_size(px(UI_SMALL_TEXT_SIZE))
-                        .text_color(color(colors.muted))
-                        .child(format!("Loading {}…", split_path(path).1))
-                        .into_any_element(),
+                    Some(state) if state.loading() => {
+                        muted_line(format!("Loading {}…", split_path(path).1))
+                    }
                     Some(DiffTab {
                         shown: Some(shown), ..
                     }) => body.child(shown.view.clone()).into_any_element(),
@@ -4635,8 +4620,8 @@ impl CompiApp {
             });
         let header = div()
             .flex_none()
-            .min_h(ui_rems(FILE_TAB_HEIGHT))
-            .py(ui_rems(3.0))
+            .min_h(ui_rems(HEIGHT_TOOLBAR))
+            .py(ui_rems(2.0))
             .pl_3()
             .pr_1()
             .flex()

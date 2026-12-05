@@ -15,7 +15,7 @@ const LABEL_MAX_WIDTH: f32 = 160.0;
 const LABEL_PADDING: f32 = 8.0;
 const LABEL_GAP: f32 = 6.0;
 /// The dot before a group's name, and the pill an unnamed group shows instead.
-const LABEL_DOT: f32 = 8.0;
+const LABEL_DOT: f32 = DOT;
 const LABEL_PILL: f32 = 18.0;
 /// The line under a group's label and tabs.
 const GROUP_LINE: f32 = 2.0;
@@ -939,16 +939,13 @@ impl CompiApp {
                     .right(px(2.0))
                     .top(px(4.0))
                     .bottom(px(4.0))
-                    .rounded(px(4.0))
+                    .rounded(px(RADIUS_CONTROL))
                     .group_hover("tab-group", move |style| {
-                        style
-                            .bg(color(blend_rgb(colors.background, colors.foreground, 0.04)))
-                            .opacity(header_alpha)
+                        style.bg(color(colors.surface_hover)).opacity(header_alpha)
                     })
+                    // A tab dragged over the label joins the group: the drop target.
                     .when(lit, |chip| {
-                        chip.border_1()
-                            .border_color(color(colors.accent))
-                            .bg(color(colors.accent).opacity(0.18))
+                        chip.border_1().border_color(color(colors.accent))
                     }),
             )
             .child(marker.flex_none().rounded_full().bg(tint))

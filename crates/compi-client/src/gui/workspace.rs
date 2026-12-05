@@ -639,22 +639,33 @@ pub(super) struct DividerDrag {
 }
 
 /// Height of a floating pane's title strip, above its terminal body.
-const FLOAT_TITLE_HEIGHT: f32 = 28.0;
+const FLOAT_TITLE_HEIGHT: f32 = HEIGHT_ROW;
 const FLOAT_RESIZE_HANDLE: f32 = 6.0;
 /// Transparent drag zone around a one-device-pixel seam (split or sidebar).
 const SEAM_GRAB: f32 = 8.0;
 /// Comfy density: the gutter around and between tiled panes, and the corner radius
 /// of every terminal surface. Compact keeps edge-to-edge panes and hairline seams.
-const PANE_GUTTER: f32 = 6.0;
-const PANE_RADIUS: f32 = 8.0;
-/// Floating panes' corner radius in Compact (GPUI `rounded_md`).
-const FLOAT_RADIUS_COMPACT: f32 = 6.0;
-/// The keyboard owner float's accent border.
-const FLOAT_FOCUS_BORDER: f32 = 1.5;
+const PANE_GUTTER: f32 = 4.0;
+const PANE_RADIUS: f32 = RADIUS_CARD;
 /// A float held over a dock target is see-through, so the zone under it shows.
 const FLOAT_DOCKING_OPACITY: f32 = 0.55;
+/// Islands' shadow at rest, and the deeper one of a pane or float being dragged:
+/// y offset and blur in pixels, then the black's alpha. Shadows are the one place
+/// chrome draws black.
+const SHADOW_REST: [f32; 3] = [1.0, 2.0, 0.06];
+const SHADOW_LIFTED: [f32; 3] = [4.0, 12.0, 0.12];
 // Text starts `TERMINAL_PADDING` inside every edge, so rounding never reaches a cell.
 const _: () = assert!(PANE_RADIUS <= TERMINAL_PADDING);
+
+/// The one shadow of an island or float: short at rest, deeper while it is `lifted`
+/// (being dragged).
+fn island_shadow(lifted: bool) -> Vec<gpui::BoxShadow> {
+    let [offset, blur, alpha] = if lifted { SHADOW_LIFTED } else { SHADOW_REST };
+    vec![
+        gpui::BoxShadow::new(px(0.0), px(offset), gpui::hsla(0.0, 0.0, 0.0, alpha))
+            .blur_radius(px(blur)),
+    ]
+}
 
 /// A floating pane's frame (title strip included) and terminal body, in
 /// terminal-area coordinates. Floats are outside the scrolled split canvas.
@@ -1452,7 +1463,8 @@ impl CompiApp {
         match result {
             Ok(()) => self.restore_ready = true,
             Err(error) => {
-                self.global_error = Some(format!("Cannot acknowledge update restore: {error}"))
+                self.global_error =
+                    Some(format!("Could not acknowledge the update restore: {error}"))
             }
         }
     }
@@ -2360,7 +2372,8 @@ impl CompiApp {
                     );
                 }
                 Err(error) => {
-                    self.global_error = Some(format!("Cannot safely restart daemon: {error}"))
+                    self.global_error =
+                        Some(format!("Could not safely restart the daemon: {error}"))
                 }
             },
             UiEvent::SurfacesLoaded(_) if self.update_quiesced.load(Ordering::Acquire) => {}
@@ -2501,7 +2514,7 @@ impl CompiApp {
                     }
                     Err(error) => {
                         self.connection_error = Some(format!(
-                            "Daemon restart failed: {error}. Use Reconnect to retry."
+                            "Could not restart the daemon: {error}. Use Reconnect to retry."
                         ));
                     }
                 }
@@ -3309,16 +3322,6 @@ impl CompiApp {
     /// One device pixel, so split and sidebar seams stay crisp at every display scale.
     fn seam_width(&self) -> f32 {
         1.0 / positive_scale(self.typography_scale)
-    }
-
-    /// Theme border pulled 40% toward the terminal background: a hairline that
-    /// separates without drawing the eye. Hover and drag still use the full accent.
-    fn seam_color(&self) -> u32 {
-        blend_rgb(
-            self.terminal_theme.terminal().background & 0x00ff_ffff,
-            self.colors().border & 0x00ff_ffff,
-            0.6,
-        )
     }
 
     /// The surface behind panes and tabs: the app background, or in Comfy the terminal
@@ -5557,6 +5560,7 @@ impl CompiApp {
         }
         self.sync_editor_theme(cx);
         controls::set_spinner_style(self.config.spinner);
+        motion::set_motion(self.config.motion);
         self.prepare_views(window, cx);
         self.prepare_content(window, cx);
         self.prepare_settings(window, cx);
@@ -5698,7 +5702,7 @@ impl CompiApp {
             .flex_col()
             .font_family(self.ui_font.family())
             .text_size(px(UI_BODY_TEXT_SIZE))
-            .font_weight(FontWeight::MEDIUM)
+            .font_weight(FontWeight::NORMAL)
             .text_color(color(colors.foreground))
             .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, _| {
                 this.notifications.input_seen();
@@ -5744,6 +5748,7 @@ impl CompiApp {
                             div()
                                 .px_3()
                                 .py_2()
+                                .rounded(px(RADIUS_CARD))
                                 .bg(color(colors.surface))
                                 .border_1()
                                 .border_color(color(colors.error))
@@ -5769,20 +5774,20 @@ impl CompiApp {
                                             })
                                             .when(dismissible, |actions| {
                                                 actions.child(
-                                                    div()
-                                                        .id("dismiss-error")
-                                                        .cursor_pointer()
-                                                        .child("Dismiss")
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                if can_reconnect {
-                                                                    this.connection_error = None;
-                                                                } else {
-                                                                    this.global_error = None;
-                                                                }
-                                                                cx.notify();
-                                                            },
-                                                        )),
+                                                    controls::text_button(
+                                                        "dismiss-error",
+                                                        "Dismiss",
+                                                    )
+                                                    .ghost()
+                                                    .header()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if can_reconnect {
+                                                            this.connection_error = None;
+                                                        } else {
+                                                            this.global_error = None;
+                                                        }
+                                                        cx.notify();
+                                                    })),
                                                 )
                                             }),
                                     )
@@ -5815,9 +5820,12 @@ impl CompiApp {
                             .top(position.y + px(12.0))
                             .px_3()
                             .py_2()
+                            .rounded(px(RADIUS_CARD))
+                            .shadow(island_shadow(true))
                             .bg(color(colors.surface))
                             .border_1()
-                            .border_color(color(colors.accent))
+                            .border_color(color(colors.border))
+                            .text_size(px(UI_SMALL_TEXT_SIZE))
                             .child(if self.dragging_group.is_some() {
                                 "Move tab group"
                             } else {
@@ -5831,6 +5839,8 @@ impl CompiApp {
         root.into_any_element()
     }
 
+    /// A labeled button that runs `command`, disabled (with the reason as its tooltip)
+    /// while the command cannot run.
     fn command_button(
         &self,
         id: impl Into<gpui::ElementId>,
@@ -5838,22 +5848,12 @@ impl CompiApp {
         command: Command,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let colors = *self.colors();
-        let reason = command.disabled_reason(&self.command_context(cx));
-        div()
-            .id(id)
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .text_size(px(UI_SMALL_TEXT_SIZE))
-            .text_color(color(if reason.is_some() {
-                colors.muted
-            } else {
-                colors.foreground
-            }))
-            .hover(move |style| style.bg(color(colors.surface_hover)).cursor_pointer())
-            .child(label)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        let reason = command
+            .disabled_reason(&self.command_context(cx))
+            .map(str::to_owned);
+        controls::text_button(id, label)
+            .header()
+            .disabled_because(reason)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.execute(command, window, cx);
                 cx.stop_propagation();
@@ -5879,24 +5879,21 @@ impl CompiApp {
             Some(shortcut) => format!("{label} · {shortcut}"),
             None => label.to_owned(),
         };
+        // A toggle that is on (the sidebar shown, a zoomed pane) has the selected fill.
         div()
             .id(id)
-            .size(px(32.0))
-            .rounded_sm()
+            .size(px(HEIGHT_TOOLBAR))
+            .rounded(px(RADIUS_CONTROL))
             .flex()
             .items_center()
             .justify_center()
-            .text_color(color(if disabled {
-                colors.muted
-            } else if active {
-                colors.accent
-            } else {
-                colors.muted
-            }))
-            .when(active, |button| button.bg(color(colors.surface_hover)))
+            .when(disabled, |button| button.opacity(OPACITY_DISABLED))
+            .when(active, |button| button.bg(color(colors.selected)))
             .hover(move |style| {
                 if disabled {
                     style
+                } else if active {
+                    style.cursor_pointer()
                 } else {
                     style.bg(color(colors.surface_hover)).cursor_pointer()
                 }
@@ -5911,7 +5908,11 @@ impl CompiApp {
             .tooltip(controls::tooltip(title, reason.map(Into::into), None))
             .child(chrome_icon(
                 icon,
-                color(if active { colors.accent } else { colors.muted }),
+                color(if active {
+                    colors.foreground
+                } else {
+                    colors.muted
+                }),
             ))
             .into_any_element()
     }
@@ -5920,8 +5921,8 @@ impl CompiApp {
         let colors = *self.colors();
         div()
             .id("pane-actions-menu")
-            .size(px(32.0))
-            .rounded_sm()
+            .size(px(HEIGHT_TOOLBAR))
+            .rounded(px(RADIUS_CONTROL))
             .flex()
             .items_center()
             .justify_center()
@@ -5965,6 +5966,8 @@ impl CompiApp {
         let new_tab_drop = matches!(pane_drop, Some(None));
         let drop_mark = self.strip_drop_mark(window);
         let chips = &self.tab_strip.chips;
+        // Tab chips (and the new-tab drop space) are toolbar-high, centred in the bar.
+        let chip_inset = (CHROME_HEIGHT - HEIGHT_TOOLBAR) / 2.0;
         // `line`: the tab's group colour, and whether it is the group's last chip.
         let render_tab = |index: usize,
                           tab: &WorkspaceTab,
@@ -6037,25 +6040,22 @@ impl CompiApp {
                         .absolute()
                         .left(px(2.0))
                         .right(px(2.0))
-                        .top(px(4.0))
-                        .bottom(px(4.0))
-                        .rounded(px(4.0))
-                        .when(selected, |tab| {
-                            tab.bg(color(blend_rgb(colors.background, colors.foreground, 0.08))
-                                .opacity(header_alpha))
+                        .top(px(chip_inset))
+                        .bottom(px(chip_inset))
+                        .rounded(px(RADIUS_CONTROL))
+                        .when(selected || picked, |tab| {
+                            tab.bg(color(colors.selected).opacity(header_alpha))
                         })
-                        .group_hover("terminal-tab", move |style| {
-                            style.bg(color(blend_rgb(
-                                colors.background,
-                                colors.foreground,
-                                if selected { 0.11 } else { 0.04 },
-                            ))
-                            .opacity(header_alpha))
+                        .when(!selected && !picked, |tab| {
+                            tab.group_hover("terminal-tab", move |style| {
+                                style.bg(color(colors.surface_hover).opacity(header_alpha))
+                            })
                         })
-                        .when(drop_here || picked, |tab| {
+                        // A pane dragged over the tab: the active drop target.
+                        .when(drop_here, |tab| {
                             tab.border_1()
                                 .border_color(color(colors.accent))
-                                .bg(color(colors.accent).opacity(0.18))
+                                .bg(color(colors.accent).opacity(pane_drag::ZONE_FILL_ALPHA))
                         }),
                 )
                 .on_mouse_down(
@@ -6123,10 +6123,11 @@ impl CompiApp {
                                 .child(
                                     div()
                                         .min_w_0()
-                                        .flex_1()
+                                        .flex_initial()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
+                                        .font_weight(FontWeight::MEDIUM)
                                         .child(primary),
                                 )
                                 .when_some(secondary, |label, secondary| {
@@ -6148,17 +6149,16 @@ impl CompiApp {
                 .child(
                     div()
                         .id(("close-tab", index))
-                        .size(px(20.0))
+                        .size(px(HEIGHT_INLINE))
                         .flex_none()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(3.0))
+                        .rounded(px(RADIUS_CONTROL))
                         .invisible()
                         .group_hover("terminal-tab", |style| style.visible())
-                        .hover(move |style| {
-                            style.bg(color(blend_rgb(colors.background, colors.foreground, 0.12)))
-                        })
+                        // Over the tab's own hover or selected fill, so one step stronger.
+                        .hover(move |style| style.bg(color(colors.pressed)))
                         .cursor_pointer()
                         .text_color(color(colors.muted))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -6229,6 +6229,7 @@ impl CompiApp {
             .w_full()
             .flex_none()
             .relative()
+            .text_size(px(UI_SMALL_TEXT_SIZE))
             .bg(material_color(self.canvas_color(), header_alpha))
             .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
                 if this.tab_bar_hovered != *hovered {
@@ -6276,23 +6277,23 @@ impl CompiApp {
                 div()
                     .id("app-mark-slot")
                     .absolute()
-                    .left(px(leading_width - 80.0))
+                    .left(px(leading_width - TITLEBAR_BRAND_WIDTH))
                     .top_0()
                     .h_full()
-                    .w(px(40.0))
+                    .w(px(HEADER_BUTTON_SLOT_WIDTH))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(chrome_icon(ChromeIcon::Mark, color(colors.accent))),
+                    .child(chrome_icon(ChromeIcon::Mark, color(colors.muted))),
             )
             .child(
                 div()
                     .id("sidebar-toggle-slot")
                     .absolute()
-                    .left(px(leading_width - 40.0))
+                    .left(px(leading_width - HEADER_BUTTON_SLOT_WIDTH))
                     .top_0()
                     .h_full()
-                    .w(px(40.0))
+                    .w(px(HEADER_BUTTON_SLOT_WIDTH))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -6324,7 +6325,7 @@ impl CompiApp {
                                 .absolute()
                                 .top(px(9.0))
                                 .right(px(9.0))
-                                .size(px(6.0))
+                                .size(px(DOT))
                                 .rounded_full()
                                 .bg(color(colors.accent)),
                         )
@@ -6343,8 +6344,8 @@ impl CompiApp {
                         div()
                             .absolute()
                             .left(px(insertion))
-                            .top(px(5.0))
-                            .bottom(px(5.0))
+                            .top(px(chip_inset))
+                            .bottom(px(chip_inset))
                             .w(px(2.0))
                             .bg(color(colors.accent)),
                     )
@@ -6373,18 +6374,19 @@ impl CompiApp {
                                     .px_3()
                                     .flex()
                                     .items_center()
-                                    .text_color(color(colors.accent))
+                                    .text_color(color(colors.foreground))
                                     .child(
                                         div()
                                             .absolute()
                                             .left(px(2.0))
                                             .right(px(2.0))
-                                            .top(px(4.0))
-                                            .bottom(px(4.0))
-                                            .rounded(px(4.0))
+                                            .top(px(chip_inset))
+                                            .bottom(px(chip_inset))
+                                            .rounded(px(RADIUS_CONTROL))
                                             .border_1()
                                             .border_color(color(colors.accent))
-                                            .bg(color(colors.accent).opacity(0.12)),
+                                            .bg(color(colors.accent)
+                                                .opacity(pane_drag::ZONE_FILL_ALPHA)),
                                     )
                                     .child("New tab"),
                             )
@@ -6517,17 +6519,18 @@ impl CompiApp {
     }
 
     /// Comfy's sidebar resize handle: the gap between the sidebar island and the panes,
-    /// which is the pane canvas's left gutter. A thin line shows on hover or drag.
+    /// which is the pane canvas's left gutter, widened to `SEAM_GRAB` around its centre.
+    /// A thin line shows on hover or drag.
     fn render_sidebar_gap_handle(&self, cx: &Context<Self>) -> impl IntoElement {
-        let accent = self.colors().accent;
+        let tint = self.colors().muted;
         let line = 2.0 * self.seam_width();
         div()
             .id("sidebar-divider")
             .absolute()
             .top_0()
             .bottom_0()
-            .left_0()
-            .w(px(PANE_GUTTER))
+            .left(px((PANE_GUTTER - SEAM_GRAB) / 2.0))
+            .w(px(SEAM_GRAB))
             .group("sidebar-seam")
             .cursor(gpui::CursorStyle::ResizeLeftRight)
             .child(
@@ -6535,10 +6538,10 @@ impl CompiApp {
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(px((PANE_GUTTER - line) / 2.0))
+                    .left(px((SEAM_GRAB - line) / 2.0))
                     .w(px(line))
-                    .when(self.sidebar_drag, |line| line.bg(color(accent)))
-                    .group_hover("sidebar-seam", move |style| style.bg(color(accent))),
+                    .when(self.sidebar_drag, |line| line.bg(color(tint)))
+                    .group_hover("sidebar-seam", move |style| style.bg(color(tint))),
             )
             .on_mouse_down(
                 MouseButton::Left,
@@ -6580,82 +6583,38 @@ impl CompiApp {
                 return element;
             }
             let hidden = !self.state.hidden_tabs.is_empty();
-            let mark_tint = color(colors.muted);
-            return self.render_empty_island(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(680.0))
-                            .px_4()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap_3()
-                            .text_center()
-                            .child(
-                                canvas(
-                                    |_, _, _| (),
-                                    move |bounds, _, window, _| {
-                                        brand::paint(bounds, mark_tint, window)
-                                    },
-                                )
-                                .size(px(36.0)),
-                            )
-                            .child(div().text_size(px(18.0)).child("No open tabs"))
-                            .child(div().w_full().text_color(color(colors.muted)).child(
-                                if hidden {
-                                    "Start a shell, or bring back a hidden tab. Hidden tabs keep running."
-                                } else {
-                                    "Start a shell to get going."
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .justify_center()
-                                    .gap_2()
-                                    .child(self.command_button(
-                                        "empty-new-terminal",
-                                        "New tab",
-                                        Command::NewTab,
-                                        cx,
-                                    ))
-                                    .child(self.command_button(
-                                        "empty-new-workspace",
-                                        "New workspace",
-                                        Command::CreateWorkspace,
-                                        cx,
-                                    ))
-                                    .when(hidden, |actions| {
-                                        actions.child(self.command_button(
-                                            "empty-restore",
-                                            "Restore hidden tab",
-                                            Command::RestoreHiddenTab,
-                                            cx,
-                                        ))
-                                    })
-                                    .child(self.command_button(
-                                        "empty-settings",
-                                        "Settings",
-                                        Command::OpenSettings,
-                                        cx,
-                                    ))
-                                    .child(self.command_button(
-                                        "empty-monitor",
-                                        "Monitor",
-                                        Command::OpenMonitor,
-                                        cx,
-                                    )),
-                            ),
-                    ),
-            );
+            let actions = div()
+                .flex()
+                .flex_wrap()
+                .justify_center()
+                .gap_2()
+                .child(self.command_button("empty-new-terminal", "New tab", Command::NewTab, cx))
+                .child(self.command_button(
+                    "empty-new-workspace",
+                    "New workspace",
+                    Command::CreateWorkspace,
+                    cx,
+                ))
+                .when(hidden, |actions| {
+                    actions.child(self.command_button(
+                        "empty-restore",
+                        "Restore hidden tab",
+                        Command::RestoreHiddenTab,
+                        cx,
+                    ))
+                });
+            let actions = actions
+                .child(self.command_button("empty-settings", "Settings", Command::OpenSettings, cx))
+                .child(self.command_button("empty-monitor", "Monitor", Command::OpenMonitor, cx));
+            return self.render_empty_island(controls::empty_state(
+                if hidden {
+                    "No open tabs. Hidden tabs keep running."
+                } else {
+                    "No open tabs"
+                },
+                Some(actions.into_any_element()),
+                cx,
+            ));
         };
         let comfy = self.comfy();
         // Focus needs marking only when there is another pane to tell it apart from.
@@ -6664,29 +6623,28 @@ impl CompiApp {
         let marking = mark_focus && !self.pane_drag_moving();
         let indicator = self.config.focus_indicator;
         let radius = if comfy { PANE_RADIUS } else { 0.0 };
+        // Comfy islands rest on a short shadow; a translucent pane would show it through.
+        let shadow = comfy && self.effective_background_opacity() >= 1.0;
         let panes = layout.panes.iter().enumerate().map(|(index, geometry)| {
             let focused = self.focused_pane() == Some(&geometry.pane_id);
-            // Comfy islands keep a hairline edge so they read against any canvas colour;
+            // Comfy islands keep the theme's edge so they read against any canvas colour;
             // Compact panes are separated by seams.
             let edge = if marking && focused && indicator == FocusIndicator::Outline {
                 Some(colors.accent)
             } else {
-                comfy.then(|| self.seam_color())
+                comfy.then_some(colors.border)
             };
             let group = SharedString::from(format!("pane-{index}"));
             let rect = self.drawn_rect(&geometry.pane_id, geometry.rect);
             let pane = self
                 .render_pane(("pane", index), geometry, rect, cx)
                 .group(group.clone())
-                .when(comfy, |pane| pane.rounded(px(PANE_RADIUS)));
+                .when(comfy, |pane| pane.rounded(px(PANE_RADIUS)))
+                .when(shadow, |pane| pane.shadow(island_shadow(false)));
             self.decorate_dragged_pane(pane, &geometry.pane_id)
                 .when(
                     marking && !focused && indicator == FocusIndicator::Dim,
                     |pane| pane.child(self.render_focus_dim(radius)),
-                )
-                .when(
-                    marking && focused && indicator == FocusIndicator::Marker,
-                    |pane| pane.child(self.render_focus_marker(rect.width)),
                 )
                 .when(self.pane_drag.is_none(), |pane| {
                     pane.child(self.render_pane_grip(
@@ -6705,7 +6663,7 @@ impl CompiApp {
                     pane.children(self.render_draft_return(&geometry.pane_id, true, cx))
                 })
                 .when_some(edge, |pane, edge| {
-                    // Drawn last so the outline is never covered; it has no hitbox.
+                    // Drawn late so the outline is never covered; it has no hitbox.
                     pane.child(
                         div()
                             .absolute()
@@ -6715,10 +6673,10 @@ impl CompiApp {
                             .border_color(color(edge)),
                     )
                 })
-                // Over the seam outline, which would otherwise hide the arrival outline.
+                // Over the edge, which would otherwise cover the line on the top edge.
                 .when(
                     marking && focused && indicator == FocusIndicator::Marker,
-                    |pane| pane.child(self.render_focus_flash(&geometry.pane_id, radius)),
+                    |pane| pane.child(self.render_focus_marker(&geometry.pane_id, radius)),
                 )
         });
         let dividers = layout.dividers.iter().enumerate().map(|(index, divider)| {
@@ -6771,10 +6729,11 @@ impl CompiApp {
                     },
                 )
             };
+            // Hover and drag show the resize line in `muted`; at rest only Compact has one.
             let line_color = if dragging {
-                Some(colors.accent)
+                Some(colors.muted)
             } else {
-                (!comfy).then(|| self.seam_color())
+                (!comfy).then_some(colors.border)
             };
             div()
                 .id(("split-divider", index))
@@ -6797,7 +6756,7 @@ impl CompiApp {
                         .w(px(line.width))
                         .h(px(line.height))
                         .when_some(line_color, |line, fill| line.bg(color(fill)))
-                        .group_hover("split-seam", move |style| style.bg(color(colors.accent))),
+                        .group_hover("split-seam", move |style| style.bg(color(colors.muted))),
                 )
                 .on_mouse_down(
                     MouseButton::Left,
@@ -6877,9 +6836,9 @@ impl CompiApp {
                     .rounded(px(PANE_RADIUS))
                     .group_drag_over::<sidebar::CardDrag>("card-drop", move |style| {
                         style
-                            .border_2()
+                            .border_1()
                             .border_color(color(colors.accent))
-                            .bg(color(colors.accent).opacity(0.08))
+                            .bg(color(colors.accent).opacity(pane_drag::ZONE_FILL_ALPHA))
                     })
                     // Drag styles apply only to elements with a hitbox.
                     .drag_over::<sidebar::CardDrag>(|style, _, _, _| style),
@@ -7076,7 +7035,7 @@ impl CompiApp {
                         .when(ended, |body| {
                             body.child(div().absolute().inset_0().bg(material_color(
                                 self.terminal_theme.terminal().background,
-                                0.55,
+                                OPACITY_DISABLED,
                             )))
                         }),
                 )
@@ -7092,8 +7051,8 @@ impl CompiApp {
                             .top(px(thumb_inset + position))
                             .w(px(2.0))
                             .h(px(length))
-                            .rounded_sm()
-                            .bg(color(colors.muted).opacity(0.32)),
+                            .rounded_full()
+                            .bg(color(colors.border)),
                     )
                 },
             )
@@ -7137,11 +7096,8 @@ impl CompiApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let colors = *self.colors();
-        let radius = if self.comfy() {
-            PANE_RADIUS
-        } else {
-            FLOAT_RADIUS_COMPACT
-        };
+        // A float is a card in both densities.
+        let radius = RADIUS_CARD;
         let pane_id = float.pane.pane_id.clone();
         let frame = self.drawn_rect(&pane_id, float.frame);
         let focused = self.focused_pane() == Some(&pane_id);
@@ -7212,11 +7168,7 @@ impl CompiApp {
             // float; drags (move/resize, selections) must still see every event.
             .on_mouse_move(cx.listener(Self::on_workspace_mouse_move))
             .rounded(px(radius))
-            .map(|frame| match (moving, focused) {
-                (true, _) => frame.shadow_2xl(),
-                (false, true) => frame.shadow_xl(),
-                (false, false) => frame.shadow_lg(),
-            })
+            .shadow(island_shadow(moving))
             .when(docking, |frame| frame.opacity(FLOAT_DOCKING_OPACITY))
             .bg(color(colors.surface))
             .on_mouse_down(
@@ -7379,14 +7331,12 @@ impl CompiApp {
                     .absolute()
                     .inset_0()
                     .rounded(px(radius))
-                    .when(focused, |outline| {
-                        outline
-                            .border(px(FLOAT_FOCUS_BORDER))
-                            .border_color(color(colors.accent))
-                    })
-                    .when(!focused, |outline| {
-                        outline.border_1().border_color(color(colors.border))
-                    }),
+                    .border_1()
+                    .border_color(color(if focused {
+                        colors.accent
+                    } else {
+                        colors.border
+                    })),
             )
             .children(self.record_browser_float(index))
             .into_any_element()
@@ -7446,7 +7396,12 @@ impl CompiApp {
                     // Top-left stays clear of floats, which open on the right by default.
                     .items_start()
                     .gap_3()
-                    .child(div().text_color(color(colors.muted)).child(notice))
+                    .child(
+                        div()
+                            .text_size(px(UI_SMALL_TEXT_SIZE))
+                            .text_color(color(colors.muted))
+                            .child(notice),
+                    )
                     .children(
                         leaves
                             .iter()
@@ -7467,7 +7422,7 @@ impl CompiApp {
     }
 
     /// The pane area when no tiled pane shows. In Comfy it is an island like a pane:
-    /// inset by the gutter on the canvas, rounded, with the same hairline edge.
+    /// inset by the gutter on the canvas, rounded, with the same edge and shadow.
     fn render_empty_island(&self, content: impl IntoElement) -> AnyElement {
         let comfy = self.comfy();
         let island = div()
@@ -7503,14 +7458,19 @@ impl CompiApp {
                 )]
             }))
             .child(
-                island.rounded(px(PANE_RADIUS)).child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(px(PANE_RADIUS))
-                        .border_1()
-                        .border_color(color(self.seam_color())),
-                ),
+                island
+                    .rounded(px(PANE_RADIUS))
+                    .when(self.effective_background_opacity() >= 1.0, |island| {
+                        island.shadow(island_shadow(false))
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(PANE_RADIUS))
+                            .border_1()
+                            .border_color(color(self.colors().border)),
+                    ),
             )
             .into_any_element()
     }
@@ -7616,7 +7576,6 @@ impl CompiApp {
                 "workspace-vertical-scrollbar"
             })
             .absolute()
-            .bg(color(colors.muted).opacity(0.04))
             .when(horizontal, |bar| {
                 bar.left_0().bottom_0().w(px(viewport)).h(px(8.0))
             })
@@ -7635,8 +7594,8 @@ impl CompiApp {
             .child(
                 div()
                     .absolute()
-                    .rounded_sm()
-                    .bg(color(colors.muted).opacity(0.38))
+                    .rounded_full()
+                    .bg(color(colors.border))
                     .when(horizontal, |thumb| {
                         thumb
                             .left(px(position))
@@ -8093,7 +8052,7 @@ impl CompiApp {
                 }
             }
             self.global_error = Some(format!(
-                "Transfer failed; source ownership restored: {error}"
+                "Could not transfer the terminal; source ownership restored: {error}"
             ));
             self.report_focus(window.is_window_active() && self.overlay.is_none());
             if is_new {
@@ -8165,19 +8124,16 @@ impl CompiApp {
         let colors = *self.colors();
         let editor_focused =
             !matches!(self.overlay, Some(Overlay::Text { .. })) || self.overlay_focus == 0;
+        // The caret shows where typing goes; the field's edge stays the plain border.
         div()
             .relative()
             .mx_3()
             .mb_2()
             .px_3()
-            .py_2()
-            .h(px(44.0))
+            .h(px(HEIGHT_TOOLBAR))
+            .rounded(px(RADIUS_CONTROL))
             .border_1()
-            .border_color(color(if editor_focused {
-                colors.accent
-            } else {
-                colors.border
-            }))
+            .border_color(color(colors.border))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -8230,9 +8186,13 @@ impl CompiApp {
                     underline: None,
                     strikethrough: None,
                 };
-                let line = window
-                    .text_system()
-                    .shape_line(displayed, px(13.0), &[run], None);
+                let line_height = px(UI_SMALL_LINE_HEIGHT);
+                let line = window.text_system().shape_line(
+                    displayed,
+                    px(UI_SMALL_TEXT_SIZE),
+                    &[run],
+                    None,
+                );
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
                     let start = utf16_byte_index(&text, selection.start);
                     let end = utf16_byte_index(&text, selection.end);
@@ -8242,20 +8202,26 @@ impl CompiApp {
                         line.x_for_index(end)
                     };
                     let scroll = (caret - bounds.size.width + px(4.0)).max(px(0.0));
-                    let origin = point(bounds.left() - scroll, bounds.top());
+                    // One line, centred in the field.
+                    let top =
+                        bounds.top() + ((bounds.size.height - line_height) / 2.0).max(px(0.0));
+                    let origin = point(bounds.left() - scroll, top);
                     if start != end {
                         window.paint_quad(fill(
                             Bounds::new(
                                 point(origin.x + line.x_for_index(start), origin.y),
-                                size(line.x_for_index(end) - line.x_for_index(start), px(20.0)),
+                                size(line.x_for_index(end) - line.x_for_index(start), line_height),
                             ),
                             color(colors.selection),
                         ));
                     }
-                    let _ = line.paint(origin, px(20.0), TextAlign::Left, None, window, cx);
+                    let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
                     if editor_focused {
                         window.paint_quad(fill(
-                            Bounds::new(point(origin.x + caret, origin.y), size(px(1.0), px(20.0))),
+                            Bounds::new(
+                                point(origin.x + caret, origin.y),
+                                size(px(1.0), line_height),
+                            ),
                             color(colors.foreground),
                         ));
                     }
@@ -8264,7 +8230,7 @@ impl CompiApp {
                         let end = line.x_for_index(utf16_byte_index(&text, marked.end));
                         window.paint_quad(fill(
                             Bounds::new(
-                                point(origin.x + start, origin.y + px(19.0)),
+                                point(origin.x + start, origin.y + line_height - px(1.0)),
                                 size(end - start, px(1.0)),
                             ),
                             color(colors.accent),
@@ -8287,23 +8253,14 @@ impl CompiApp {
         pane: &PaneId,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let colors = *self.colors();
         let pane = pane.clone();
-        div()
-            .id(id)
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .text_size(px(UI_SMALL_TEXT_SIZE))
-            .text_color(color(colors.foreground))
-            .hover(move |style| style.bg(color(colors.surface_hover)).cursor_pointer())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        controls::text_button(id, label)
+            .header()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.focus_pane(pane.clone());
                 this.execute(command, window, cx);
                 cx.stop_propagation();
             }))
-            .child(label)
             .into_any_element()
     }
 }

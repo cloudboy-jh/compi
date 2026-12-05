@@ -20,7 +20,7 @@ use crate::monitor::{
 use compi_protocol::system_metrics::{MemoryPressure, NetworkInterface, TotalsDetail, Volume};
 
 /// A row of the interfaces table; the volumes' rows are taller, figures over a bar.
-const ROW_HEIGHT: f32 = 24.0;
+const ROW_HEIGHT: f32 = HEIGHT_ROW;
 const VOLUME_ROW_HEIGHT: f32 = 38.0;
 /// The thickness of a usage bar: a core's, a volume's, the GPU's memory.
 const BAR_HEIGHT: f32 = 6.0;
@@ -56,7 +56,7 @@ impl CompiApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let feed = &self.monitor.feeds(&pane.source).totals;
-        if let Some(message) = self.totals_message(feed) {
+        if let Some(message) = self.totals_message(feed, cx) {
             return message;
         }
         let colors = *self.colors();
@@ -100,7 +100,7 @@ impl CompiApp {
                     .child(
                         div()
                             .flex_none()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .child(page.label),
                     )
                     .when_some(page.caption, |line, caption| {
@@ -117,8 +117,14 @@ impl CompiApp {
                         )
                     }),
             )
-            .child(self.big_reading(data.value, layout::resource_value_size(content_width)))
-            .child(self.figure_grid(&page.figures, figure_columns, inner, gap, 18.0))
+            .child(self.big_reading(data.value))
+            .child(self.figure_grid(
+                &page.figures,
+                figure_columns,
+                inner,
+                gap,
+                UI_TITLE_TEXT_SIZE,
+            ))
             .children(page.under_figures);
         let graph_height = layout::graph_height(content_width);
         let graphs_card = self
@@ -145,7 +151,7 @@ impl CompiApp {
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .child(div().size(px(8.0)).rounded_full().bg(tint))
+                                    .child(div().size(px(DOT)).rounded_full().bg(tint))
                                     .child(label)
                             })),
                     )
@@ -444,7 +450,7 @@ impl CompiApp {
                     .child(
                         div()
                             .flex_none()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .child("Unavailable"),
                     ),
             )
@@ -471,7 +477,7 @@ impl CompiApp {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .child(title),
                 )
                 .children(detail.map(|detail| {
@@ -575,7 +581,7 @@ impl CompiApp {
         let colors = *self.colors();
         div()
             .flex_none()
-            .h(px(ROW_HEIGHT + 4.0))
+            .h(px(HEIGHT_TOOLBAR))
             .flex()
             .items_center()
             .border_b_1()

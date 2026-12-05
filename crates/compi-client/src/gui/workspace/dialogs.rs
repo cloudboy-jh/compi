@@ -6,7 +6,6 @@ use gpui::{Animation, AnimationExt, ease_out_quint};
 use gpui_component::ThemeStyled as _;
 
 const OVERLAY_CLOSE_DURATION: Duration = Duration::from_millis(120);
-const OVERLAY_OPEN_DURATION: Duration = Duration::from_millis(180);
 /// How far a drop-down list slides down as it opens.
 const DROP_DOWN_SLIDE: f32 = 8.0;
 /// Widest a drop-down list grows.
@@ -16,7 +15,7 @@ const DROP_DOWN_LIST_HEIGHT: f32 = 420.0;
 
 /// How long a closing overlay fades out: not at all with reduced motion.
 pub(in crate::gui) fn overlay_close_duration() -> Duration {
-    if *super::focus::REDUCED_MOTION {
+    if super::motion::reduced() {
         Duration::ZERO
     } else {
         OVERLAY_CLOSE_DURATION
@@ -39,13 +38,13 @@ impl CompiApp {
                 .opacity((1.0 - progress).clamp(0.0, 1.0))
                 .into_any_element();
         }
-        if *super::focus::REDUCED_MOTION {
+        if super::motion::reduced() {
             return wrapper.into_any_element();
         }
         wrapper
             .with_animation(
                 ("overlay-open", self.overlay_generation as usize),
-                Animation::new(OVERLAY_OPEN_DURATION).with_easing(ease_out_quint()),
+                Animation::new(super::motion::TRANSITION).with_easing(ease_out_quint()),
                 move |element, progress| {
                     let element = element.opacity(progress);
                     if drop_down {
@@ -77,7 +76,7 @@ impl CompiApp {
                 .pt_2()
                 .pb_1()
                 .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(muted)
                 .child(group)
         };
@@ -91,7 +90,6 @@ impl CompiApp {
                 None
             };
             let selected = index == self.overlay_index;
-            let selected_background = blend_rgb(colors.surface, colors.foreground, 0.06);
             let description = if palette {
                 match &choice.action {
                     ChoiceAction::Command(command) => command.description(),
@@ -116,7 +114,7 @@ impl CompiApp {
             let leading: Option<AnyElement> = if !palette {
                 None
             } else if let Some(project) = self.palette_row_project(&choice.action) {
-                Some(self.project_icon(Some(&project), 14.0))
+                Some(self.project_icon(Some(&project), ICON_MARK))
             } else {
                 let glyph = |icon| controls::glyph(icon, muted).into_any_element();
                 Some(match &choice.action {
@@ -130,7 +128,7 @@ impl CompiApp {
                     ChoiceAction::Thread(_) => match thread {
                         Some(thread) => gpui::img(super::chat::harness_mark(thread.chat.harness))
                             .flex_none()
-                            .size(ui_rems(14.0))
+                            .size(ui_rems(ICON_MARK))
                             .into_any_element(),
                         None => glyph(IconName::MessageSquare),
                     },
@@ -156,20 +154,15 @@ impl CompiApp {
             let row = div()
                 .id(("command-choice", index))
                 .mx_1()
-                .min_h(ui_rems(36.0))
+                .min_h(ui_rems(HEIGHT_ROW))
                 .px_2()
                 .py_1p5()
                 .flex()
                 .items_start()
                 .gap_2()
-                .rounded_sm()
-                .border_1()
-                .border_color(if selected {
-                    color(colors.accent)
-                } else {
-                    gpui::transparent_black()
-                })
-                .when(selected, |row| row.bg(color(selected_background)))
+                .rounded(ui_rems(RADIUS_CONTROL))
+                // The keyboard's row is the list's pick: filled, as a menu's is.
+                .when(selected, |row| row.bg(color(colors.selected)))
                 .text_color(color(modal_text_color(
                     if choice.reason.is_some() {
                         colors.muted
@@ -178,7 +171,10 @@ impl CompiApp {
                     },
                     &colors,
                 )))
-                .hover(move |style| style.bg(color(colors.surface_hover)).cursor_pointer())
+                .cursor_pointer()
+                .when(!selected, |row| {
+                    row.hover(move |style| style.bg(color(colors.surface_hover)))
+                })
                 .on_click(
                     cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                         let _ = event;
@@ -240,7 +236,7 @@ impl CompiApp {
                                             .when_some(dot, |trailing, dot| {
                                                 trailing.child(
                                                     div()
-                                                        .size(ui_rems(6.0))
+                                                        .size(ui_rems(DOT))
                                                         .rounded_full()
                                                         .bg(color(dot)),
                                                 )
@@ -250,10 +246,12 @@ impl CompiApp {
                                                     div()
                                                         .id(("thread-delete", index))
                                                         .p_0p5()
-                                                        .rounded_sm()
+                                                        .rounded(ui_rems(RADIUS_CONTROL))
                                                         .cursor_pointer()
+                                                        // Over the row's fill, a step
+                                                        // stronger.
                                                         .hover(move |style| {
-                                                            style.bg(color(colors.surface_hover))
+                                                            style.bg(color(colors.pressed))
                                                         })
                                                         .tooltip(controls::tooltip(
                                                             "Delete thread",
@@ -374,7 +372,7 @@ impl CompiApp {
                 .max_w(ui_rems(460.0))
                 .flex()
                 .flex_col()
-                .rounded_md()
+                .rounded(ui_rems(RADIUS_CARD))
                 .border_1()
                 .border_color(color(colors.border))
                 .bg(color(colors.surface))
@@ -390,7 +388,7 @@ impl CompiApp {
                 )
                 .child(
                     div()
-                        .min_h(ui_rems(48.0))
+                        .min_h(ui_rems(HEIGHT_TOOLBAR))
                         .flex_none()
                         .px_4()
                         .py_2()
@@ -455,7 +453,7 @@ impl CompiApp {
                     .flex()
                     .flex_col()
                     .gap_1p5()
-                    .rounded_md()
+                    .rounded(ui_rems(RADIUS_CARD))
                     .border_1()
                     .border_color(color(if selected {
                         colors.accent
@@ -473,7 +471,7 @@ impl CompiApp {
                             .items_center()
                             .gap_2()
                             .text_size(ui_rems(UI_BODY_TEXT_SIZE))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .child(controls::glyph(icon, color(colors.foreground)))
                             .child(new_tab.label()),
                     )
@@ -490,7 +488,7 @@ impl CompiApp {
                 .max_w(ui_rems(500.0))
                 .flex()
                 .flex_col()
-                .rounded_md()
+                .rounded(ui_rems(RADIUS_CARD))
                 .border_1()
                 .border_color(color(colors.border))
                 .bg(color(colors.surface))
@@ -576,7 +574,7 @@ impl CompiApp {
                 .max_w(ui_rems(460.0))
                 .flex()
                 .flex_col()
-                .rounded_md()
+                .rounded(ui_rems(RADIUS_CARD))
                 .border_1()
                 .border_color(color(colors.border))
                 .bg(color(colors.surface))
@@ -601,7 +599,7 @@ impl CompiApp {
                 )
                 .child(
                     div()
-                        .min_h(ui_rems(48.0))
+                        .min_h(ui_rems(HEIGHT_TOOLBAR))
                         .flex_none()
                         .px_4()
                         .py_2()
@@ -680,16 +678,7 @@ impl CompiApp {
                         }),
                 )
                 .when(delete, |row| {
-                    row.child(
-                        div()
-                            .flex_none()
-                            .px_1()
-                            .rounded_sm()
-                            .bg(color(colors.surface_hover))
-                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                            .text_color(color(colors.error))
-                            .child("delete"),
-                    )
+                    row.child(controls::chip("delete", controls::ChipTone::Danger))
                 })
         });
         self.render_centered_scrim(
@@ -698,7 +687,7 @@ impl CompiApp {
                 .max_w(ui_rems(460.0))
                 .flex()
                 .flex_col()
-                .rounded_md()
+                .rounded(ui_rems(RADIUS_CARD))
                 .border_1()
                 .border_color(color(colors.border))
                 .bg(color(colors.surface))
@@ -723,7 +712,7 @@ impl CompiApp {
                 )
                 .child(
                     div()
-                        .min_h(ui_rems(48.0))
+                        .min_h(ui_rems(HEIGHT_TOOLBAR))
                         .flex_none()
                         .px_4()
                         .py_2()
@@ -773,7 +762,7 @@ impl CompiApp {
                 .max_w(ui_rems(460.0))
                 .flex()
                 .flex_col()
-                .rounded_md()
+                .rounded(ui_rems(RADIUS_CARD))
                 .border_1()
                 .border_color(color(colors.border))
                 .bg(color(colors.surface))
@@ -794,12 +783,11 @@ impl CompiApp {
                         )
                         .child(self.render_editor(cx))
                         .when(!valid, |body| {
-                            body.child(
-                                div()
-                                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                                    .text_color(color(modal_text_color(colors.error, &colors)))
-                                    .child("Enter a non-empty name."),
-                            )
+                            body.child(controls::inline_error(
+                                "Enter a non-empty name.",
+                                colors.surface,
+                                cx,
+                            ))
                         })
                         .when(allows_empty && self.ime_text.trim().is_empty(), |body| {
                             body.child(
@@ -812,7 +800,7 @@ impl CompiApp {
                 )
                 .child(
                     div()
-                        .min_h(ui_rems(48.0))
+                        .min_h(ui_rems(HEIGHT_TOOLBAR))
                         .px_4()
                         .py_2()
                         .flex()
@@ -859,7 +847,8 @@ impl CompiApp {
         let panel_height = (overlay_height - 48.0).clamp(1.0, 560.0 * scale);
         let row = |label: &'static str, value: String| {
             div()
-                .min_h(ui_rems(40.0))
+                .min_h(ui_rems(HEIGHT_ROW))
+                .py_1()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -880,7 +869,7 @@ impl CompiApp {
                 .h(px(panel_height))
                 .flex()
                 .flex_col()
-                .rounded_md()
+                .rounded(ui_rems(RADIUS_CARD))
                 .border_1()
                 .border_color(color(colors.border))
                 .bg(color(colors.surface))
@@ -932,20 +921,10 @@ impl CompiApp {
                             )
                         })
                         .when_some(self.global_error.clone(), |body, error| {
-                            body.child(
-                                div()
-                                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                                    .text_color(color(modal_text_color(colors.error, &colors)))
-                                    .child(error),
-                            )
+                            body.child(controls::inline_error(error, colors.surface, cx))
                         })
                         .when_some(self.connection_error.clone(), |body, error| {
-                            body.child(
-                                div()
-                                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                                    .text_color(color(modal_text_color(colors.error, &colors)))
-                                    .child(error),
-                            )
+                            body.child(controls::inline_error(error, colors.surface, cx))
                         })
                         .children(self.surface_views.iter().filter_map(|view| {
                             let details = self.pane_diagnostics(view);
@@ -963,15 +942,11 @@ impl CompiApp {
                                         &colors,
                                     ))
                                     .when(!details.is_empty(), |pane| {
-                                        pane.child(
-                                            div()
-                                                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                                                .text_color(color(modal_text_color(
-                                                    colors.error,
-                                                    &colors,
-                                                )))
-                                                .child(details),
-                                        )
+                                        pane.child(controls::inline_error(
+                                            details,
+                                            colors.surface,
+                                            cx,
+                                        ))
                                     })
                                     .when_some(metadata, |pane, metadata| {
                                         pane.child(
@@ -989,7 +964,7 @@ impl CompiApp {
                 )
                 .child(
                     div()
-                        .min_h(ui_rems(48.0))
+                        .min_h(ui_rems(HEIGHT_TOOLBAR))
                         .px_4()
                         .py_2()
                         .flex()
@@ -1020,7 +995,7 @@ impl CompiApp {
     ) -> AnyElement {
         let colors = *self.colors();
         div()
-            .min_h(ui_rems(44.0))
+            .min_h(ui_rems(HEIGHT_TOOLBAR))
             .px_4()
             .py_2()
             .flex()
@@ -1032,8 +1007,8 @@ impl CompiApp {
             .child(
                 div()
                     .min_w_0()
-                    .text_size(ui_rems(18.0))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(ui_rems(UI_TITLE_TEXT_SIZE))
+                    .font_weight(FontWeight::MEDIUM)
                     .child(title),
             )
             .child(
@@ -1149,6 +1124,8 @@ impl CompiApp {
                     .flex()
                     .flex_col()
                     .popover_style(cx)
+                    // A panel, not a menu: the card radius over Kit's control one.
+                    .rounded(ui_rems(RADIUS_CARD))
                     .text_color(color(modal_text_color(colors.foreground, &colors)))
                     .overflow_hidden()
                     .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
@@ -1170,7 +1147,8 @@ impl CompiApp {
         let muted = color(modal_text_color(colors.muted, &colors));
         div()
             .flex_none()
-            .h(ui_rems(44.0))
+            .min_h(ui_rems(HEIGHT_TOOLBAR))
+            .py_2()
             .px_3()
             .flex()
             .items_center()
@@ -1199,7 +1177,7 @@ impl CompiApp {
                                 div()
                                     .id("palette-scope-clear")
                                     .p_0p5()
-                                    .rounded_sm()
+                                    .rounded(ui_rems(RADIUS_CONTROL))
                                     .cursor_pointer()
                                     .hover(move |style| style.bg(color(colors.surface_hover)))
                                     .tooltip(controls::tooltip(
@@ -1221,7 +1199,7 @@ impl CompiApp {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h(ui_rems(20.0))
+                    .h(ui_rems(HEIGHT_INLINE))
                     .child(self.render_query_text(placeholder, true, cx)),
             )
             .into_any_element()

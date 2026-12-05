@@ -12,7 +12,7 @@
 //! and deletes its threads, after asking; never while a tab is open in it.
 
 use super::settings::{
-    RowCx, SettingsAction, SettingsHost, Stop, settings_card, settings_group_label,
+    ITEM_MARK_TILE, RowCx, SettingsAction, SettingsHost, Stop, settings_card, settings_group_label,
     share_config_change,
 };
 use super::*;
@@ -28,12 +28,6 @@ use std::collections::HashMap;
 
 /// The Projects page, one row drawn as the page.
 pub(super) const PROJECTS_ROW: &str = "projects";
-/// The size of the icon on a project's row.
-const ROW_ICON_SIZE: f32 = 20.0;
-/// The size of the icon heading a project's detail.
-const DETAIL_ICON_SIZE: f32 = 40.0;
-/// The size of the agent's mark on a project's row.
-const ROW_MARK_SIZE: f32 = 16.0;
 /// Past this many projects the page offers a search.
 const SEARCH_AFTER: usize = 8;
 
@@ -1154,9 +1148,9 @@ impl CompiApp {
             .gap_y_2()
             .child(
                 div()
-                    .text_size(ui_rems(18.0))
+                    .text_size(ui_rems(UI_TITLE_TEXT_SIZE))
                     .line_height(ui_rems(24.0))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .child("Projects"),
             )
             .child(add);
@@ -1206,15 +1200,17 @@ impl CompiApp {
                 })
         });
         let empty = layout.active.is_empty().then(|| {
-            div()
-                .text_color(color(modal_text_color(colors.muted, &colors)))
-                .child(if listed.is_empty() {
-                    "Add a folder or clone a repository to save your first project."
+            controls::empty_state(
+                if listed.is_empty() {
+                    "Add a folder or clone a repository to save a project."
                 } else if layout.archived.is_empty() {
                     "No projects match the search."
                 } else {
                     "No active projects."
-                })
+                },
+                None,
+                cx,
+            )
         });
         div()
             .min_w_0()
@@ -1310,7 +1306,7 @@ impl CompiApp {
                 .child(
                     gpui::img(super::chat::harness_mark(agent))
                         .flex_none()
-                        .size(ui_rems(ROW_MARK_SIZE)),
+                        .size(ui_rems(ICON_MARK)),
                 )
                 .tooltip(controls::tooltip(
                     format!("New threads start with {}", agent.name()),
@@ -1318,7 +1314,7 @@ impl CompiApp {
                     None,
                 ))
         });
-        let hover = blend_rgb(colors.surface, colors.foreground, 0.04);
+        let hover = color(colors.surface_hover);
         div()
             .id(("project-row", index))
             .relative()
@@ -1330,12 +1326,12 @@ impl CompiApp {
             .items_center()
             .gap_3()
             .cursor_pointer()
-            .hover(move |style| style.bg(color(hover)))
+            .hover(move |style| style.bg(hover))
             .on_click(self.settings_click(row, select, cx))
             .child(
                 div()
                     .flex_none()
-                    .child(self.project_icon(Some(project), ROW_ICON_SIZE)),
+                    .child(self.project_icon(Some(project), ICON_MARK)),
             )
             .child(text)
             .when(self.config.project_pinned(project), |line| {
@@ -1348,7 +1344,7 @@ impl CompiApp {
                     div()
                         .absolute()
                         .inset_0()
-                        .border_2()
+                        .border_1()
                         .border_color(color(colors.accent)),
                 )
             })
@@ -1407,7 +1403,7 @@ impl CompiApp {
             .child(
                 div()
                     .flex_none()
-                    .child(self.project_icon(Some(project), DETAIL_ICON_SIZE)),
+                    .child(self.project_icon(Some(project), ITEM_MARK_TILE)),
             )
             .child(
                 div()
@@ -1418,9 +1414,9 @@ impl CompiApp {
                     .child(
                         div()
                             .truncate()
-                            .text_size(ui_rems(18.0))
+                            .text_size(ui_rems(UI_TITLE_TEXT_SIZE))
                             .line_height(ui_rems(24.0))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .child(self.project_name(project)),
                     )
                     .child(

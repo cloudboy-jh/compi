@@ -479,7 +479,7 @@ impl CompiApp {
                 .flex()
                 .items_center()
                 .gap_2()
-                .rounded_md()
+                .rounded(px(RADIUS_CARD))
                 .border_1()
                 .border_color(color(colors.border))
                 .bg(color(colors.surface))
@@ -500,7 +500,7 @@ impl CompiApp {
                 )
                 .child(
                     gpui_component::Icon::new(IconName::Server)
-                        .size(px(14.0))
+                        .size(px(ICON_MARK))
                         .text_color(color(colors.muted)),
                 )
                 .child(

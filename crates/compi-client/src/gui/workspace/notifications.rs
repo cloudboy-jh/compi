@@ -1113,11 +1113,12 @@ impl CompiApp {
         let toasts = self.notifications.toasts.iter().map(|toast| {
             let id = toast.id;
             let notice = &toast.notice;
+            let muted = modal_text_color(colors.muted, &colors);
             let (icon, tint) = match notice.kind {
                 NoticeKind::Attention => (IconName::CircleAlert, colors.modified),
                 NoticeKind::Finished => (IconName::CircleCheck, colors.added),
-                NoticeKind::Test => (IconName::Bell, colors.accent),
-                NoticeKind::Note => (IconName::Info, colors.accent),
+                NoticeKind::Test => (IconName::Bell, muted),
+                NoticeKind::Note => (IconName::Info, muted),
             };
             let target = notice.target.clone();
             div()
@@ -1129,7 +1130,7 @@ impl CompiApp {
                 .flex()
                 .items_start()
                 .gap_2()
-                .rounded_md()
+                .rounded(ui_rems(RADIUS_CARD))
                 .border_1()
                 .border_color(color(colors.border))
                 .bg(color(colors.surface))
@@ -1145,7 +1146,7 @@ impl CompiApp {
                 }))
                 .child(
                     gpui_component::Icon::new(icon)
-                        .size(ui_rems(16.0))
+                        .size(ui_rems(ICON_MARK))
                         .text_color(color(tint)),
                 )
                 .child(
@@ -1154,7 +1155,7 @@ impl CompiApp {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(ui_rems(2.0))
+                        .gap_0p5()
                         .child(
                             div()
                                 .font_weight(FontWeight::MEDIUM)
@@ -1167,7 +1168,7 @@ impl CompiApp {
                                 div()
                                     .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                                     .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
-                                    .text_color(color(modal_text_color(colors.muted, &colors)))
+                                    .text_color(color(muted))
                                     .child(notice.message.clone()),
                             )
                         })
@@ -1175,7 +1176,7 @@ impl CompiApp {
                             text.child(
                                 div()
                                     .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                                    .text_color(color(modal_text_color(colors.muted, &colors)))
+                                    .text_color(color(muted))
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .child(notice.place.clone()),

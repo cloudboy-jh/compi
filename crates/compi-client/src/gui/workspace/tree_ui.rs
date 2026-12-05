@@ -224,8 +224,8 @@ impl CompiApp {
                         .px_1()
                         .flex()
                         .items_center()
-                        .rounded_sm()
-                        .when(selected, |entry| entry.bg(color(colors.selection)))
+                        .rounded(px(RADIUS_CONTROL))
+                        .when(selected, |entry| entry.bg(color(colors.selected)))
                         .when(!selected, |entry| {
                             entry.hover(move |style| style.bg(color(colors.surface_hover)))
                         })
@@ -235,8 +235,6 @@ impl CompiApp {
                             false,
                             color(if selected {
                                 colors.foreground
-                            } else if folder {
-                                colors.accent
                             } else {
                                 colors.muted
                             }),
@@ -292,8 +290,8 @@ impl CompiApp {
             .child(
                 div()
                     .flex_none()
+                    .h(px(HEIGHT_TOOLBAR))
                     .px_2()
-                    .py_1()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -356,33 +354,24 @@ impl CompiApp {
                     }),
             )
             .when_some(branch_note, |view, note| {
-                view.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .text_color(color(colors.muted))
-                        .child(note),
-                )
+                view.child(controls::empty_state(note, None, cx).h_auto().py_1())
             })
             .when(
                 tree.project_mode && tree.search_results.is_empty(),
                 |view| {
                     view.child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .text_color(color(colors.muted))
-                            .child("No visited directories match. Browse a project first."),
+                        controls::empty_state(
+                            "No visited directories match. Browse a project first.",
+                            None,
+                            cx,
+                        )
+                        .h_auto()
+                        .py_1(),
                     )
                 },
             )
             .when_some(tree.error.as_deref(), |view, error| {
-                view.child(
-                    div()
-                        .px_2()
-                        .text_color(color(colors.error))
-                        .child(error.to_owned()),
-                )
+                view.child(controls::inline_error(error.to_owned(), colors.background, cx).px_2())
             })
             .child(
                 div()
@@ -468,5 +457,5 @@ pub(super) fn tree_entry_icon(folder: bool, expanded: bool, tint: Hsla) -> impl 
             }
         },
     )
-    .size(px(16.0))
+    .size(px(ICON_MARK))
 }

@@ -174,7 +174,7 @@ pub(in crate::gui::workspace) fn run(
                 context
                     .target
                     .connect()
-                    .map_err(|error| format!("Couldn't connect to the Compi daemon: {error}"))
+                    .map_err(|error| format!("Could not connect to the Compi daemon: {error}"))
             }
         };
         let end = match client {

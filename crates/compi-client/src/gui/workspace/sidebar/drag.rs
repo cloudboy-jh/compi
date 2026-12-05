@@ -50,7 +50,7 @@ impl CardFace {
             .w(ui_rems(220.0))
             .px_2p5()
             .py_1p5()
-            .rounded(ui_rems(8.0))
+            .rounded(ui_rems(RADIUS_CARD))
             .bg(color(self.background))
             .border_1()
             .border_color(color(self.border))
@@ -203,13 +203,13 @@ fn project_line(order: &[&ListedProject], moved: &Project) -> Option<ProjectLine
 }
 
 impl CompiApp {
-    /// How a dragged card or heading is drawn under the pointer.
+    /// How a dragged card or heading is drawn under the pointer: a selected card.
     fn drag_face(&self) -> CardFace {
         let colors = *self.colors();
         CardFace {
-            background: blend_rgb(colors.surface, colors.foreground, 0.09),
+            background: colors.selected,
             foreground: colors.foreground,
-            border: colors.accent,
+            border: colors.border,
             rem: px(DEFAULT_REM * self.ui_scale(crate::config::UiTextArea::Sidebar)),
         }
     }

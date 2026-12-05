@@ -24,6 +24,12 @@ const COLUMNS: usize = 10;
 const CELL: f32 = 44.0;
 /// Rows of icons the Icons grid shows before it scrolls.
 const VISIBLE_ROWS: f32 = 5.0;
+/// A choice's face in a grid cell: content being picked, drawn larger than a mark.
+const GRID_FACE: f32 = 20.0;
+/// The project's icon as it would save, beside its name.
+const PREVIEW: f32 = 40.0;
+/// The Automatic kind's sample, beside its explanation.
+const SAMPLE: f32 = 24.0;
 const DEFAULT_ICON: &str = "folder-code";
 /// The emoji offered, with what each shows.
 const EMOJIS: [(&str, &str); 30] = [
@@ -251,15 +257,11 @@ fn picker_cell(
         .flex()
         .items_center()
         .justify_center()
-        .rounded_md()
-        .border_1()
-        .border_color(if selected {
-            color(colors.accent)
-        } else {
-            gpui::transparent_black()
+        .rounded(ui_rems(RADIUS_CONTROL))
+        .when(selected, |cell| cell.bg(color(colors.selected)))
+        .when(!selected, |cell| {
+            cell.hover(move |style| style.bg(color(colors.surface_hover)))
         })
-        .when(selected, |cell| cell.bg(color(colors.surface_hover)))
-        .hover(move |style| style.bg(color(colors.surface_hover)))
         .cursor_pointer()
         .tooltip(controls::tooltip(label, None, None))
         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -362,7 +364,7 @@ impl CompiApp {
                 .background_executor()
                 .spawn(async move {
                     let folder = compi_protocol::paths::data_dir()
-                        .map_err(|error| format!("Cannot locate Compi's data folder: {error}"))?
+                        .map_err(|error| format!("Could not locate Compi's data folder: {error}"))?
                         .join("project-icons");
                     copy_icon_file(&source, &folder)
                 })
@@ -536,12 +538,12 @@ impl CompiApp {
     ) -> AnyElement {
         let colors = *self.colors();
         div()
-            .h(ui_rems(36.0))
+            .h(ui_rems(HEIGHT_CONTROL))
             .px_3()
             .flex()
             .items_center()
             .gap_2()
-            .rounded_md()
+            .rounded(ui_rems(RADIUS_CONTROL))
             .border_1()
             .border_color(color(colors.accent))
             .on_mouse_down(
@@ -562,7 +564,7 @@ impl CompiApp {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h(ui_rems(20.0))
+                    .h(ui_rems(HEIGHT_INLINE))
                     .child(self.render_query_text(placeholder, true, cx)),
             )
             .into_any_element()
@@ -591,7 +593,7 @@ impl CompiApp {
                 Some(
                     div()
                         .id(("project-icon-color", usize::from(index)))
-                        .size(ui_rems(24.0))
+                        .size(ui_rems(HEIGHT_CONTROL))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -615,7 +617,12 @@ impl CompiApp {
                             }
                             cx.notify();
                         }))
-                        .child(div().size(ui_rems(16.0)).rounded_full().bg(rgb(swatch))),
+                        .child(
+                            div()
+                                .size(ui_rems(ICON_MARK))
+                                .rounded_full()
+                                .bg(rgb(swatch)),
+                        ),
                 )
             }))
             .into_any_element()
@@ -627,12 +634,8 @@ impl CompiApp {
         let colors = *self.colors();
         let found: Rc<[(&'static str, &'static str)]> = lucide_icons::search(&self.ime_text).into();
         if found.is_empty() {
-            return div()
+            return controls::empty_state("No icons found.", None, cx)
                 .h(ui_rems(CELL * VISIBLE_ROWS))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(self.icon_picker_caption("No icons found."))
                 .into_any_element();
         }
         let tint = self
@@ -660,7 +663,7 @@ impl CompiApp {
                                     name,
                                     gpui::svg()
                                         .flex_none()
-                                        .size(ui_rems(20.0))
+                                        .size(ui_rems(GRID_FACE))
                                         .path(path)
                                         .text_color(rgb(tint)),
                                     move |picker| picker.icon = name.to_owned(),
@@ -697,8 +700,8 @@ impl CompiApp {
                             picker.emoji == emoji,
                             label,
                             div()
-                                .text_size(ui_rems(22.0))
-                                .line_height(ui_rems(28.0))
+                                .text_size(ui_rems(GRID_FACE))
+                                .line_height(ui_rems(HEIGHT_ROW))
                                 .child(emoji),
                             move |picker| picker.emoji = emoji.to_owned(),
                             cx,
@@ -719,11 +722,11 @@ impl CompiApp {
         let (viewport_width, _) = overlay_viewport_size(window);
         let choice = self.icon_choice(picker);
         let preview = match &choice {
-            Ok(Some(icon)) => self.chosen_icon(icon, 40.0, || div().into_any_element()),
-            Ok(None) => Some(self.automatic_project_icon(&picker.project, 40.0)),
+            Ok(Some(icon)) => self.chosen_icon(icon, PREVIEW, || div().into_any_element()),
+            Ok(None) => Some(self.automatic_project_icon(&picker.project, PREVIEW)),
             Err(_) => None,
         }
-        .unwrap_or_else(|| self.project_icon(Some(&picker.project), 40.0));
+        .unwrap_or_else(|| self.project_icon(Some(&picker.project), PREVIEW));
         let kinds = IconKind::ALL.map(|kind| {
             controls::text_button(("project-icon-kind", kind.index()), kind.label())
                 .selected(picker.kind == kind)
@@ -738,7 +741,7 @@ impl CompiApp {
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(self.automatic_project_icon(&picker.project, 24.0))
+                .child(self.automatic_project_icon(&picker.project, SAMPLE))
                 .child(self.icon_picker_caption(
                     "The project's favicon or logo, found in its folder; else its first \
                      letter, in a colour of the theme.",
@@ -762,19 +765,12 @@ impl CompiApp {
                 .gap_2()
                 .child(self.icon_picker_caption("Letters"))
                 .child(self.render_icon_picker_field("One or two letters or numbers", false, cx))
-                .child(
-                    div()
-                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                        .text_color(color(modal_text_color(
-                            if choice.is_ok() {
-                                colors.muted
-                            } else {
-                                colors.error
-                            },
-                            &colors,
-                        )))
-                        .child("One or two letters or numbers."),
-                ),
+                .child(if choice.is_ok() {
+                    self.icon_picker_caption("One or two letters or numbers.")
+                } else {
+                    controls::inline_error("One or two letters or numbers.", colors.surface, cx)
+                        .into_any_element()
+                }),
             IconKind::File => div()
                 .flex()
                 .items_center()
@@ -803,7 +799,7 @@ impl CompiApp {
                 )))
                 .flex()
                 .flex_col()
-                .rounded_md()
+                .rounded(ui_rems(RADIUS_CARD))
                 .border_1()
                 .border_color(color(colors.border))
                 .bg(color(colors.surface))
@@ -826,7 +822,7 @@ impl CompiApp {
                                     .child(
                                         div()
                                             .truncate()
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .font_weight(FontWeight::MEDIUM)
                                             .child(self.project_name(&picker.project)),
                                     )
                                     .child(self.icon_picker_caption(
@@ -856,8 +852,9 @@ impl CompiApp {
                 )
                 .child(
                     div()
-                        .min_h(ui_rems(48.0))
+                        .min_h(ui_rems(HEIGHT_TOOLBAR))
                         .px_4()
+                        .py_2()
                         .flex()
                         .items_center()
                         .justify_between()

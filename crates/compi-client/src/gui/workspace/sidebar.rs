@@ -26,8 +26,12 @@ const SHORTCUT_CARDS: usize = 9;
 const CARD_INDENT: f32 = 32.0;
 /// Where the line joining a project's cards runs: under the middle of its icon.
 const CARD_GUIDE_X: f32 = 26.0;
-/// How tall the bottom row's buttons are.
-const FOOTER_BUTTON_HEIGHT: f32 = 32.0;
+/// Room above a group or project heading that follows another row; the list's first
+/// heading sits `LIST_TOP` under the search.
+const SECTION_GAP: f32 = 16.0;
+const LIST_TOP: f32 = 4.0;
+/// The sidebar's surface under glass: a functional translucency, not a dim.
+const GLASS_SURFACE_OPACITY: f32 = 0.9;
 
 /// The sidebar's own state: its search, the threads last listed, a label being
 /// renamed in place and a card or project heading being dragged. What is folded lives
@@ -1512,7 +1516,11 @@ impl CompiApp {
                     .flex()
                     .flex_col()
                     .when(comfy, |island| island.rounded(px(PANE_RADIUS)))
-                    .bg(color(colors.surface).opacity(if self.glass { 0.9 } else { 1.0 }))
+                    .bg(color(colors.surface).opacity(if self.glass {
+                        GLASS_SURFACE_OPACITY
+                    } else {
+                        1.0
+                    }))
                     .child(self.render_sidebar_search(&context, cx))
                     .child(
                         div()
@@ -1553,7 +1561,7 @@ impl CompiApp {
                         .w(px(self.seam_width()))
                         .h_full()
                         .relative()
-                        .bg(color(self.seam_color()))
+                        .bg(color(colors.border))
                         .child(
                             div()
                                 .id("sidebar-divider")
@@ -1572,10 +1580,10 @@ impl CompiApp {
                                         .right_0()
                                         .w(px(self.seam_width()))
                                         .when(self.sidebar_drag, |line| {
-                                            line.bg(color(colors.accent))
+                                            line.bg(color(colors.muted))
                                         })
                                         .group_hover("sidebar-seam", move |style| {
-                                            style.bg(color(colors.accent))
+                                            style.bg(color(colors.muted))
                                         }),
                                 )
                                 .on_mouse_down(
@@ -1735,7 +1743,7 @@ impl CompiApp {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h(ui_rems(FOOTER_BUTTON_HEIGHT))
+                    .h(ui_rems(HEIGHT_TOOLBAR))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1764,16 +1772,20 @@ impl CompiApp {
     ) -> Stateful<Div> {
         let colors = *self.colors();
         let disabled = reason.is_some();
+        // Open (its popover showing): filled `selected`, its icon in the text color.
         let tint = if active {
-            colors.accent
+            colors.foreground
         } else {
             modal_text_color(colors.muted, &colors)
         };
-        let glyph = controls::glyph(icon, color(tint)).with_size(if cell {
-            gpui_component::Size::Medium
+        // The bottom row's cells carry a mark-sized icon; the top row's buttons a glyph.
+        let glyph = if cell {
+            gpui_component::Icon::new(icon)
+                .size(ui_rems(ICON_MARK))
+                .text_color(color(tint))
         } else {
-            gpui_component::Size::Small
-        });
+            controls::glyph(icon, color(tint))
+        };
         div()
             .id(id)
             .when(cell, |button| {
@@ -1781,15 +1793,17 @@ impl CompiApp {
                     .flex_1()
                     .min_w_0()
                     .w_full()
-                    .h(ui_rems(FOOTER_BUTTON_HEIGHT))
+                    .h(ui_rems(HEIGHT_TOOLBAR))
             })
-            .when(!cell, |button| button.flex_none().size(ui_rems(26.0)))
-            .rounded(ui_rems(6.0))
+            .when(!cell, |button| {
+                button.flex_none().size(ui_rems(HEIGHT_CONTROL))
+            })
+            .rounded(ui_rems(RADIUS_CONTROL))
             .flex()
             .items_center()
             .justify_center()
-            .when(active, |button| button.bg(color(colors.surface_hover)))
-            .when(disabled, |button| button.opacity(0.5))
+            .when(active, |button| button.bg(color(colors.selected)))
+            .when(disabled, |button| button.opacity(OPACITY_DISABLED))
             .when(!disabled, |button| {
                 button.hover(move |style| style.bg(color(colors.surface_hover)).cursor_pointer())
             })
@@ -1883,17 +1897,18 @@ impl CompiApp {
         let mut shown = 0;
         if sections.is_empty() {
             rows.push(
-                div()
-                    .px_4()
-                    .py_2()
-                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                    .text_color(color(modal_text_color(colors.muted, &colors)))
-                    .child(if searching(&self.sidebar.query) {
+                controls::empty_state(
+                    if searching(&self.sidebar.query) {
                         "No matches"
                     } else {
                         "No projects or open tabs"
-                    })
-                    .into_any_element(),
+                    },
+                    None,
+                    cx,
+                )
+                .h_auto()
+                .py_2()
+                .into_any_element(),
             );
         }
         let drop = self.card_drop(cx).cloned();
@@ -1976,7 +1991,7 @@ impl CompiApp {
                     .flex()
                     .items_center()
                     .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(color(colors.foreground))
                     .child(self.render_label_input(rename, cx))
                     .into_any_element(),
@@ -2043,18 +2058,18 @@ impl CompiApp {
             .relative()
             .mx_2()
             // Room between one group and the heading before it.
-            .mt(px(if row == 0 { 4.0 } else { 16.0 }))
+            .mt(ui_rems(if row == 0 { LIST_TOP } else { SECTION_GAP }))
             .px_2p5()
-            .py_1()
-            .rounded(px(8.0))
+            .h(ui_rems(HEIGHT_ROW))
+            .rounded(ui_rems(RADIUS_CARD))
             .flex()
             .items_center()
             .gap_2()
-            .text_size(px(UI_SMALL_TEXT_SIZE))
-            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(color(if folded { muted } else { colors.foreground }))
             .cursor_pointer()
-            .hover(|style| style.bg(color(blend_rgb(colors.surface, colors.foreground, 0.05))))
+            .hover(|style| style.bg(color(colors.surface_hover)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_project_group_fold(&fold);
                 cx.notify();
@@ -2082,7 +2097,7 @@ impl CompiApp {
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(UI_MICRO_TEXT_SIZE))
+                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                     .font_weight(FontWeight::NORMAL)
                     .text_color(color(muted))
                     .child(projects.to_string()),
@@ -2148,7 +2163,7 @@ impl CompiApp {
     ) -> Stateful<Div> {
         let colors = *self.colors();
         let muted = modal_text_color(colors.muted, &colors);
-        let icon = self.project_icon(Some(&section.project), 16.0);
+        let icon = self.project_icon(Some(&section.project), ICON_MARK);
         let name = self.project_name(&section.project);
         let tooltip = controls::tooltip(
             name.clone(),
@@ -2159,7 +2174,7 @@ impl CompiApp {
             div()
                 .id(("sidebar-project-status", row))
                 .flex_none()
-                .size(ui_rems(7.0))
+                .size(ui_rems(DOT))
                 .rounded_full()
                 .bg(color(self.program_state_color(state)))
                 .tooltip(controls::tooltip(
@@ -2178,15 +2193,15 @@ impl CompiApp {
             .relative()
             .mx_2()
             // Room between one project's cards and the next heading.
-            .mt(ui_rems(if row == 0 { 4.0 } else { 14.0 }))
+            .mt(ui_rems(if row == 0 { LIST_TOP } else { SECTION_GAP }))
             .px_2p5()
-            .py_1()
-            .rounded(ui_rems(8.0))
+            .h(ui_rems(HEIGHT_ROW))
+            .rounded(ui_rems(RADIUS_CARD))
             .flex()
             .items_center()
             .gap_2()
             .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .text_color(color(if section.folded {
                 muted
             } else {
@@ -2200,12 +2215,10 @@ impl CompiApp {
                         cx.notify();
                     }))
             })
-            .hover(move |style| style.bg(color(blend_rgb(colors.surface, colors.foreground, 0.05))))
+            .hover(move |style| style.bg(color(colors.surface_hover)))
+            // A card dragged over the heading lands in its project: the drop target.
             .when(drop_target, |header| {
-                header
-                    .bg(color(colors.accent).opacity(0.16))
-                    .border_1()
-                    .border_color(color(colors.accent).opacity(0.6))
+                header.border_1().border_color(color(colors.accent))
             })
             // A card dropped on the heading joins the section at its end.
             .on_drag_move(
@@ -2302,7 +2315,7 @@ impl CompiApp {
         let kind = if let Some(harness) = card.chat {
             img(super::chat::harness_mark(harness))
                 .flex_none()
-                .size(ui_rems(14.0))
+                .size(ui_rems(ICON_MARK))
                 .into_any_element()
         } else {
             controls::glyph(IconName::SquareTerminal, muted).into_any_element()
@@ -2311,7 +2324,7 @@ impl CompiApp {
             div()
                 .id(("sidebar-card-status", index))
                 .flex_none()
-                .size(ui_rems(7.0))
+                .size(ui_rems(DOT))
                 .rounded_full()
                 .bg(color(self.program_state_color(state)))
                 .tooltip(controls::tooltip(
@@ -2346,19 +2359,16 @@ impl CompiApp {
             .context_menu
             .is_none()
             .then(|| controls::tooltip(card.title.clone(), Some(hover.join("\n").into()), None));
-        let background = if card.selected {
-            Some(blend_rgb(colors.surface, colors.foreground, 0.09))
-        } else if highlighted {
-            Some(blend_rgb(colors.surface, colors.foreground, 0.06))
-        } else {
-            None
-        };
+        // Selected and picked (Shift or Ctrl click) cards are filled; the card the
+        // keyboard is on is edged in the accent. The edge is always drawn so the
+        // highlight does not move the card's content.
+        let selected = card.selected || self.tab_pick.contains(&card.tab);
         let row = div()
             .id(("sidebar-card", index))
             .relative()
             .px_2()
             .py_1p5()
-            .rounded(ui_rems(8.0))
+            .rounded(ui_rems(RADIUS_CARD))
             .flex()
             .items_center()
             .gap_2()
@@ -2367,21 +2377,17 @@ impl CompiApp {
             } else {
                 colors.foreground
             }))
-            .when_some(background, |card, background| card.bg(color(background)))
-            .when(highlighted, |card| {
-                card.border_1()
-                    .border_color(color(colors.accent).opacity(0.6))
+            .border_1()
+            .border_color(if highlighted {
+                color(colors.accent)
+            } else {
+                gpui::transparent_black()
             })
-            .when(self.tab_pick.contains(&card.tab), |card| {
-                card.border_1()
-                    .border_color(color(colors.accent))
-                    .bg(color(colors.accent).opacity(0.12))
+            .when(selected, |card| card.bg(color(colors.selected)))
+            .when(!selected, |card| {
+                card.hover(move |style| style.bg(color(colors.surface_hover)))
             })
-            .hover(move |style| {
-                style
-                    .bg(color(blend_rgb(colors.surface, colors.foreground, 0.06)))
-                    .cursor_pointer()
-            })
+            .cursor_pointer()
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 let modifiers = event.modifiers();
                 let (shift, toggle) = (modifiers.shift, modifiers.control || modifiers.platform);
@@ -2427,7 +2433,7 @@ impl CompiApp {
             .child(
                 div()
                     .flex_none()
-                    .w(ui_rems(14.0))
+                    .w(ui_rems(ICON_MARK))
                     .flex()
                     .justify_center()
                     .child(kind),
@@ -2446,6 +2452,7 @@ impl CompiApp {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                            .font_weight(FontWeight::MEDIUM)
                             .child(card.title.clone())
                             // A double click on the title renames the tab.
                             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
@@ -2477,7 +2484,9 @@ impl CompiApp {
                             .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                             .text_color(muted)
                             .children(
-                                mark.map(|path| svg().path(path).flex_none().size(ui_rems(11.0))),
+                                mark.map(|path| {
+                                    svg().path(path).flex_none().size(ui_rems(ICON_GLYPH))
+                                }),
                             )
                             .child(
                                 div()
@@ -2536,7 +2545,7 @@ impl CompiApp {
                     .top_0()
                     .bottom_0()
                     .w(px(1.0))
-                    .bg(color(blend_rgb(colors.surface, colors.foreground, 0.12))),
+                    .bg(color(colors.border)),
             )
             .child(row)
             .into_any_element()

@@ -1137,6 +1137,7 @@ impl CompiApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
+        let pressed = color(self.colors().pressed);
         let row = TabMenuRow::Pane(pane.pane_id.clone());
         let highlighted = menu.highlight.as_ref() == Some(&row);
         let open = menu
@@ -1148,7 +1149,6 @@ impl CompiApp {
         } else {
             theme.popover_foreground
         };
-        let detail = if lit { text.opacity(0.75) } else { muted };
         let group = SharedString::from(format!("tab-menu-pane-{index}"));
         let tab_id = menu.tab_id.clone();
         let (hover_row, click_id, close_tab, close_id, sub_id) = (
@@ -1189,7 +1189,7 @@ impl CompiApp {
                     .child(
                         div()
                             .flex_none()
-                            .text_color(detail)
+                            .text_color(muted)
                             .child(format!("{}", index + 1)),
                     )
                     .child(div().flex_none().whitespace_nowrap().child(pane.title))
@@ -1200,7 +1200,7 @@ impl CompiApp {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                            .text_color(detail)
+                            .text_color(muted)
                             .child(directory)
                     }))
                     .when(pane.floating, |row| {
@@ -1208,7 +1208,7 @@ impl CompiApp {
                             div()
                                 .flex_none()
                                 .whitespace_nowrap()
-                                .text_color(detail)
+                                .text_color(muted)
                                 .child("· Floating"),
                         )
                     })
@@ -1218,17 +1218,18 @@ impl CompiApp {
                 div()
                     .id(("tab-menu-pane-close", index))
                     .flex_none()
-                    .size(ui_rems(18.0))
+                    .size(ui_rems(HEIGHT_INLINE))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(ui_rems(3.0))
+                    .rounded(ui_rems(RADIUS_CONTROL))
                     .when(!lit, |button| {
                         button
                             .invisible()
                             .group_hover(group, |style| style.visible())
                     })
-                    .hover(move |style| style.bg(text.opacity(0.16)))
+                    // Over the row's own hover fill, a step stronger.
+                    .hover(move |style| style.bg(pressed))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.close_tab_menu_pane(&close_tab, &close_id, window, cx);
@@ -1241,12 +1242,12 @@ impl CompiApp {
                 div()
                     .id(("tab-menu-pane-actions", index))
                     .flex_none()
-                    .size(ui_rems(18.0))
+                    .size(ui_rems(HEIGHT_INLINE))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(ui_rems(3.0))
-                    .hover(move |style| style.bg(text.opacity(0.16)))
+                    .rounded(ui_rems(RADIUS_CONTROL))
+                    .hover(move |style| style.bg(pressed))
                     .on_hover(cx.listener({
                         let sub_id = sub_id.clone();
                         move |this, hovered: &bool, _, cx| {
@@ -1377,7 +1378,7 @@ impl CompiApp {
                     this.pick_tab_menu_group(&tab_id, run_pick.clone(), window, cx);
                 }))
                 .children(
-                    tint.map(|tint| div().flex_none().size(ui_rems(8.0)).rounded_full().bg(tint)),
+                    tint.map(|tint| div().flex_none().size(ui_rems(DOT)).rounded_full().bg(tint)),
                 )
                 .child(controls::menu_item_body(label.into(), None, None, cx))
             });

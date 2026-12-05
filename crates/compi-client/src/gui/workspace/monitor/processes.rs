@@ -20,7 +20,7 @@ use compi_protocol::system_metrics::{Process, ProcessDetails};
 use gpui::{ScrollStrategy, UniformListScrollHandle, uniform_list};
 
 /// One table row.
-const ROW_HEIGHT: f32 = 24.0;
+const ROW_HEIGHT: f32 = HEIGHT_ROW;
 /// The table's inset from the page's edges.
 pub(super) const TABLE_INSET: f32 = 12.0;
 /// Narrower than this, the toolbar drops its process count.
@@ -28,7 +28,7 @@ const TOOLBAR_COUNT_MIN_WIDTH: f32 = 480.0;
 /// Longest command line a name's tooltip shows.
 const TOOLTIP_COMMAND_CHARS: usize = 400;
 /// A row's app icon, and the room a fold chevron takes before it.
-pub(super) const ROW_ICON: f32 = 16.0;
+pub(super) const ROW_ICON: f32 = ICON_MARK;
 const FOLD_WIDTH: f32 = 16.0;
 /// Apps Memory by app shows by name; the rest are Other.
 const MEMORY_APPS: usize = 7;
@@ -803,20 +803,22 @@ impl CompiApp {
             _ => None,
         };
         let body = match &feed.state {
-            FeedState::Connecting => self.monitor_message("Reading processes…", None),
+            FeedState::Connecting => self.monitor_message("Reading processes…", None, cx),
             FeedState::Failed(error) => self.monitor_message(
                 "Can't read processes",
-                Some((format!("{error} (retrying)"), colors.error)),
+                Some((format!("{error} (retrying)"), true)),
+                cx,
             ),
             FeedState::Live | FeedState::Stale if feed.processes.is_empty() => {
-                self.monitor_message("No processes reported", None)
+                self.monitor_message("No processes reported", None, cx)
             }
             FeedState::Live | FeedState::Stale if list.table.rows.is_empty() => {
                 let text = list.search.read(cx).value();
                 let text = text.trim();
                 self.monitor_message(
                     "No processes match",
-                    (!text.is_empty()).then(|| (format!("Nothing matches “{text}”"), colors.muted)),
+                    (!text.is_empty()).then(|| (format!("Nothing matches “{text}”"), false)),
+                    cx,
                 )
             }
             FeedState::Live | FeedState::Stale => {
@@ -909,8 +911,9 @@ impl CompiApp {
             && width >= TOOLBAR_COUNT_MIN_WIDTH;
         div()
             .flex_none()
+            .min_h(px(HEIGHT_TOOLBAR))
             .px_4()
-            .py_2()
+            .py_1()
             .flex()
             .flex_wrap()
             .items_center()
@@ -969,7 +972,7 @@ impl CompiApp {
         let header = div()
             .id("monitor-columns")
             .flex_none()
-            .h(px(ROW_HEIGHT + 4.0))
+            .h(px(HEIGHT_TOOLBAR))
             .px(px(TABLE_INSET))
             .flex()
             .items_center()
@@ -1132,8 +1135,9 @@ impl CompiApp {
         let table = &list.table;
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
+        // The focused table shows its selection stronger than an unfocused one.
         let selected_fill = if keyboard {
-            color(colors.accent).opacity(0.22)
+            color(colors.selected)
         } else {
             color(colors.surface_hover)
         };
@@ -1203,7 +1207,7 @@ impl CompiApp {
                         .w_full()
                         .flex()
                         .items_center()
-                        .rounded_sm()
+                        .rounded(px(RADIUS_CONTROL))
                         .when(selected, |row| row.bg(selected_fill))
                         .when(!selected, |row| {
                             row.hover(move |style| style.bg(color(colors.surface_hover)))

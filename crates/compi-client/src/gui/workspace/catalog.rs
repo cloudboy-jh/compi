@@ -1451,11 +1451,7 @@ impl CompiApp {
                         notes.child("Waiting for dialog or local theme store…")
                     })
                     .when_some(catalog.error.clone(), |notes, error| {
-                        notes.child(
-                            div()
-                                .text_color(color(modal_text_color(colors.error, &colors)))
-                                .child(error),
-                        )
+                        notes.child(controls::inline_error(error, colors.background, cx))
                     })
                     .when_some(catalog.status.clone(), |notes, status| notes.child(status))
             });
@@ -1482,14 +1478,16 @@ impl CompiApp {
         } else {
             let groups = self.catalog_groups();
             if groups.is_empty() {
-                div()
-                    .text_color(muted)
-                    .child(if catalog.remove_mode {
+                controls::empty_state(
+                    if catalog.remove_mode {
                         "No matching local themes to remove."
                     } else {
                         "No matching themes. Try another search or filter."
-                    })
-                    .into_any_element()
+                    },
+                    None,
+                    cx,
+                )
+                .into_any_element()
             } else {
                 let mut first = 0;
                 let sections = groups.iter().map(|group| {
@@ -1662,7 +1660,7 @@ impl CompiApp {
     /// border and text, the iris in its accent and a few of its terminal colors, then
     /// its name. Current, the star, a check (on the previewed one) and ◐ (a family with
     /// both a light and a dark side) sit at the right; the star shows while hovered,
-    /// selected or starred. The previewed row has an accent edge in Compi's own accent.
+    /// selected or starred. The previewed row is filled with its theme's selected fill.
     /// A row first in its group scrolls into view with the group's label.
     fn render_theme_list_row(
         &self,
@@ -1673,10 +1671,11 @@ impl CompiApp {
         first_in_group: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let colors = *self.colors();
         let theme = &theme_row.theme;
         let own = theme.colors();
-        let accent = color(own.accent);
+        let mark = color(own.foreground);
+        let border = color(own.border);
+        let hover = color(own.surface_hover);
         let favorites = &self.config.theme_favorites;
         let favorite = theme_row
             .themes()
@@ -1685,11 +1684,11 @@ impl CompiApp {
         let star = div()
             .id(("theme-star", index))
             .flex_none()
-            .size(ui_rems(20.0))
+            .size(ui_rems(HEIGHT_INLINE))
             .flex()
             .items_center()
             .justify_center()
-            .rounded_sm()
+            .rounded(ui_rems(RADIUS_CONTROL))
             .cursor_pointer()
             .when(!(favorite || selected), |star| {
                 star.invisible()
@@ -1714,7 +1713,7 @@ impl CompiApp {
                 } else {
                     IconName::Star
                 },
-                accent,
+                mark,
             ));
         let pick = theme.clone();
         let pick_row = row.clone();
@@ -1724,22 +1723,20 @@ impl CompiApp {
             .relative()
             .w_full()
             .min_w_0()
-            .h(ui_rems(THEME_ROW_HEIGHT))
+            .h(ui_rems(HEIGHT_ROW))
             .px_3()
             .flex()
             .items_center()
             .gap(ui_rems(10.0))
-            .rounded_lg()
-            .bg(material_color(own.background, 1.0))
+            .rounded(ui_rems(RADIUS_CONTROL))
+            .border_1()
+            .border_color(border)
             .text_color(color(own.foreground))
             .cursor_pointer()
-            .when(selected, |line| {
-                line.border_2().border_color(color(colors.accent))
-            })
+            .when(selected, |line| line.bg(color(own.selected)))
             .when(!selected, |line| {
-                line.border_1()
-                    .border_color(color(own.border))
-                    .hover(move |style| style.border_color(accent))
+                line.bg(material_color(own.background, 1.0))
+                    .hover(move |style| style.bg(hover))
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.focus_settings_control(&pick_row, SettingsAction::ThemeList);
@@ -1764,9 +1761,9 @@ impl CompiApp {
                         .px(ui_rems(7.0))
                         .rounded_full()
                         .border_1()
-                        .border_color(accent)
-                        .text_color(accent)
-                        .text_size(ui_rems(11.0))
+                        .border_color(border)
+                        .text_color(color(own.muted))
+                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                         .line_height(ui_rems(16.0))
                         .child("Current"),
                 )
@@ -1775,12 +1772,12 @@ impl CompiApp {
             .child(
                 div()
                     .flex_none()
-                    .size(ui_rems(16.0))
+                    .size(ui_rems(ICON_MARK))
                     .flex()
                     .items_center()
                     .justify_center()
                     .when(selected, |check| {
-                        check.child(controls::glyph(IconName::Check, accent))
+                        check.child(controls::glyph(IconName::Check, mark))
                     }),
             )
             .when(theme_row.paired, |line| line.child(half_mark(theme)));
@@ -1902,8 +1899,6 @@ impl CompiApp {
     }
 }
 
-/// The height of a theme list row.
-const THEME_ROW_HEIGHT: f32 = 38.0;
 /// Between theme list rows, and between a group's label and its first row.
 const THEME_ROW_GAP: f32 = 6.0;
 /// The height of a group's label in the theme list.
@@ -2168,7 +2163,7 @@ pub(super) fn theme_swatch(theme: &ThemeDefinition, compact: bool) -> [AnyElemen
             move |bounds, _, window, _| crate::gui::brand::paint(bounds, accent, window),
         )
         .flex_none()
-        .size(ui_rems(16.0))
+        .size(ui_rems(ICON_MARK))
         .into_any_element(),
         div()
             .flex_none()
@@ -2177,7 +2172,7 @@ pub(super) fn theme_swatch(theme: &ThemeDefinition, compact: bool) -> [AnyElemen
             .children(
                 theme.terminal().ansi[1..=dots]
                     .iter()
-                    .map(|&tint| div().size(ui_rems(6.0)).rounded_full().bg(color(tint))),
+                    .map(|&tint| div().size(ui_rems(DOT)).rounded_full().bg(color(tint))),
             )
             .into_any_element(),
     ]
@@ -2189,7 +2184,7 @@ pub(super) fn half_mark(theme: &ThemeDefinition) -> AnyElement {
     let tint = color(theme.colors().muted);
     div()
         .flex_none()
-        .size(ui_rems(16.0))
+        .size(ui_rems(ICON_MARK))
         .flex()
         .items_center()
         .justify_center()
@@ -2202,7 +2197,7 @@ pub(super) fn half_mark(theme: &ThemeDefinition) -> AnyElement {
                     window.paint_quad(
                         gpui::outline(bounds, tint, gpui::BorderStyle::Solid)
                             .corner_radii(radius)
-                            .border_widths(px(1.25)),
+                            .border_widths(px(1.0)),
                     );
                     let mut half = PathBuilder::fill();
                     half.move_to(point(center.x, center.y - radius));
@@ -2219,7 +2214,7 @@ pub(super) fn half_mark(theme: &ThemeDefinition) -> AnyElement {
                     }
                 },
             )
-            .size(ui_rems(12.0)),
+            .size(ui_rems(ICON_GLYPH)),
         )
         .into_any_element()
 }

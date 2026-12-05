@@ -37,13 +37,15 @@
 //!   a popup holds the keyboard: no key reaches the window behind it, and Escape
 //!   closes only the popup. They need no Kit `Root`, unlike Kit's own tooltips. A menu
 //!   Kit's popup menu cannot host draws its rows with [`menu_surface`], [`menu_row`],
-//!   [`menu_separator_row`] and [`menu_label_row`], which match Kit's.
+//!   [`menu_separator_row`] and [`menu_label_row`]: a hovered or highlighted row takes
+//!   the theme's `selected` fill, as Kit's rows do (`sync_theme`).
 //!
 //! [`sync_theme`] completes the Kit theme from Compi's colors before a window draws;
 //! popups take the surface color, its text and the theme's border.
 use super::{
-    UI_MICRO_TEXT_SIZE, UI_SMALL_TEXT_SIZE, blend_rgb, color, composite_rgb, ui_rems,
-    ui_text_color, ui_text_color_for,
+    DOT, HEIGHT_CONTROL, HEIGHT_INLINE, HEIGHT_MENU_ROW, ICON_GLYPH, OPACITY_DISABLED, RADIUS_CARD,
+    RADIUS_CONTROL, UI_MICRO_TEXT_SIZE, UI_SMALL_TEXT_SIZE, blend_rgb, color, composite_rgb,
+    ui_rems, ui_text_color, ui_text_color_for,
 };
 use crate::theme::{SpinnerStyle, ThemeColors};
 use compi_protocol::chat::{AgentMark, ChatHarness};
@@ -72,10 +74,6 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-/// Corner radius of controls, fields and tooltips: GPUI's `rounded_sm`, which the rest
-/// of Compi's chrome uses.
-pub(super) const CONTROL_RADIUS: f32 = 4.0;
 
 gpui_kit_assets::icon_assets!(
     ExtraIcons,
@@ -249,19 +247,18 @@ struct ControlPalette {
 }
 
 impl ControlPalette {
-    /// Shades the way Compi's settings buttons do: a blend toward the foreground for
-    /// neutral surfaces, toward the accent or error for tinted ones.
+    /// Neutral fills are the theme's chrome roles; tinted ones blend toward the accent
+    /// or error.
     fn derive(colors: &ThemeColors) -> Self {
         let background = colors.background;
-        let outline =
-            [0.04, 0.09, 0.14].map(|amount| blend_rgb(background, colors.foreground, amount));
-        let ghost_pressed = blend_rgb(colors.surface_hover, colors.foreground, 0.08);
+        let outline = [colors.surface_hover, colors.selected, colors.pressed];
+        let ghost_pressed = colors.pressed;
         let opaque = background & 0x00ff_ffff;
         let ghost_backdrops = [
             opaque,
             composite_rgb(colors.surface_hover, opaque),
             composite_rgb(ghost_pressed, opaque),
-            composite_rgb(colors.selection, opaque),
+            composite_rgb(colors.selected, opaque),
         ];
         // Hover and pressed move the fill away from its text, so neither loses contrast.
         let text_on_accent = ui_text_color(opaque, colors.accent);
@@ -277,13 +274,17 @@ impl ControlPalette {
         ];
         let danger = [0.12, 0.2, 0.28].map(|amount| blend_rgb(background, colors.error, amount));
         let surface = composite_rgb(colors.surface, opaque);
-        let popup_backdrops = [surface, composite_rgb(colors.surface_hover, surface)];
+        let popup_backdrops = [
+            surface,
+            composite_rgb(colors.surface_hover, surface),
+            composite_rgb(colors.selected, surface),
+        ];
         Self {
             outline,
             outline_text: ui_text_color_for(colors.foreground, &outline),
             ghost_hover: colors.surface_hover,
             ghost_pressed,
-            selected: colors.selection,
+            selected: colors.selected,
             ghost_text: ui_text_color_for(colors.foreground, &ghost_backdrops),
             quiet_text: ui_text_color_for(colors.muted, &ghost_backdrops),
             primary,
@@ -322,7 +323,8 @@ fn control_theme(cx: &App) -> (ThemeColors, ControlPalette) {
 /// afterwards.
 pub(super) fn sync_theme(theme: &mut Theme, colors: &ThemeColors) {
     let palette = ControlPalette::derive(colors);
-    theme.radius = px(CONTROL_RADIUS);
+    theme.radius = px(RADIUS_CONTROL);
+    theme.radius_lg = px(RADIUS_CARD);
     theme.focus_ring = true;
     theme.ring = color(colors.accent);
     theme.input = color(colors.border);
@@ -333,6 +335,10 @@ pub(super) fn sync_theme(theme: &mut Theme, colors: &ThemeColors) {
         colors.background & 0x00ff_ffff,
     ));
     theme.popover_foreground = color(palette.popup_text);
+    // Kit's popup menus and lists light a hovered or highlighted row with its accent:
+    // that is a picked row, so it takes the selected fill, never Compi's accent.
+    theme.accent = color(colors.selected);
+    theme.accent_foreground = color(palette.popup_text);
     theme.button = color(palette.outline[0]);
     theme.button_hover = color(palette.outline[1]);
     theme.button_active = color(palette.outline[2]);
@@ -379,8 +385,8 @@ pub(super) enum ControlSize {
 impl ControlSize {
     pub(super) const fn height(self) -> f32 {
         match self {
-            Self::Row => 20.0,
-            Self::Header => 24.0,
+            Self::Row => HEIGHT_INLINE,
+            Self::Header => HEIGHT_CONTROL,
         }
     }
 
@@ -732,7 +738,7 @@ impl RenderOnce for Segmented {
             .h(ui_rems(ControlSize::Header.height()))
             .p(px(1.0))
             .gap(px(1.0))
-            .rounded(ui_rems(CONTROL_RADIUS))
+            .rounded(ui_rems(RADIUS_CONTROL))
             .border_1()
             .border_color(color(colors.border))
             .children(self.options.into_iter().map(|mut option| {
@@ -898,8 +904,8 @@ impl RenderOnce for SwitchControl {
     }
 }
 
-/// `child` with an accent ring around it while `highlighted`: the keyboard highlight of
-/// a surface that keeps its own (Settings, dialogs) rather than GPUI focus.
+/// `child` with a 1 px accent border while `highlighted`: the keyboard highlight of a
+/// surface that keeps its own (Settings, dialogs) rather than GPUI focus.
 pub(super) fn highlight(highlighted: bool, child: impl IntoElement, cx: &App) -> Div {
     let (colors, _) = control_theme(cx);
     div()
@@ -911,15 +917,55 @@ pub(super) fn highlight(highlighted: bool, child: impl IntoElement, cx: &App) ->
             wrapper.child(
                 div()
                     .absolute()
-                    .top(px(-2.0))
-                    .left(px(-2.0))
-                    .right(px(-2.0))
-                    .bottom(px(-2.0))
-                    .rounded(ui_rems(CONTROL_RADIUS + 2.0))
-                    .border_2()
+                    .inset_0()
+                    .rounded(ui_rems(RADIUS_CONTROL))
+                    .border_1()
                     .border_color(color(colors.accent)),
             )
         })
+}
+
+/// The one empty, loading or error state of a pane, list or picker: 13 px muted text
+/// centred in its space, with optional actions under it. Errors start "Could not"; no
+/// hero mark, no larger title.
+pub(super) fn empty_state(
+    message: impl Into<SharedString>,
+    actions: Option<AnyElement>,
+    cx: &App,
+) -> Div {
+    let (colors, _) = control_theme(cx);
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .px_4()
+        .text_center()
+        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+        .text_color(color(colors.muted))
+        .child(message.into())
+        .when_some(actions, |state, actions| {
+            state.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap_2()
+                    .child(actions),
+            )
+        })
+}
+
+/// The one inline error line, under the thing that failed: 13 px in the theme's
+/// error color, made legible on `background`. Says "Could not …".
+pub(super) fn inline_error(message: impl Into<SharedString>, background: u32, cx: &App) -> Div {
+    let (colors, _) = control_theme(cx);
+    div()
+        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+        .text_color(color(ui_text_color(colors.error, background)))
+        .child(message.into())
 }
 
 /// What a chip's text says about its subject.
@@ -962,7 +1008,7 @@ impl RenderOnce for Chip {
             color(background),
         )
         .with_size(Size::XSmall)
-        .rounded(ui_rems(CONTROL_RADIUS))
+        .rounded(ui_rems(RADIUS_CONTROL))
         .flex_none()
         .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
         .child(self.label)
@@ -984,8 +1030,8 @@ thread_local! {
     static SPINNER_STEPS: std::cell::RefCell<std::collections::HashSet<(gpui::EntityId, u64)>> =
         Default::default();
 }
-/// A spinner's box, in pixels: a glyph's.
-const SPINNER_SIZE: f32 = 12.0;
+/// A spinner's box, in pixels: a glyph's. Its frames are drawn on a square this size.
+const SPINNER_SIZE: f32 = ICON_GLYPH;
 
 pub(super) fn set_spinner_style(style: SpinnerStyle) {
     SPINNER_STYLE.store(style as u8, std::sync::atomic::Ordering::Relaxed);
@@ -1239,7 +1285,7 @@ pub(super) fn tooltip(
             tooltip_text(title.clone(), detail.clone(), key, window, cx)
         })
         .text_size(px(UI_SMALL_TEXT_SIZE))
-        .rounded(px(CONTROL_RADIUS))
+        .rounded(px(RADIUS_CONTROL))
         .build(window, cx)
     })
 }
@@ -1761,7 +1807,7 @@ impl RenderOnce for Select {
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .rounded(ui_rems(CONTROL_RADIUS))
+                .rounded(ui_rems(RADIUS_CONTROL))
                 .border_1()
                 .border_color(color(if ring { colors.accent } else { colors.border }))
                 .bg(color(palette.outline[0]))
@@ -1901,16 +1947,16 @@ impl Select {
             let list = list.clone();
             div()
                 .id(index)
-                .min_h(ui_rems(ControlSize::Header.height()))
+                .min_h(ui_rems(HEIGHT_MENU_ROW))
                 .px_2()
                 .py_0p5()
                 .flex()
                 .items_center()
                 .gap_2()
-                .rounded(ui_rems(CONTROL_RADIUS))
-                .when(option.disabled, |row| row.opacity(0.55))
+                .rounded(ui_rems(RADIUS_CONTROL))
+                .when(option.disabled, |row| row.opacity(OPACITY_DISABLED))
                 .when(!option.disabled, |row| {
-                    row.when(index == highlight, |row| row.bg(color(palette.ghost_hover)))
+                    row.when(index == highlight, |row| row.bg(color(palette.selected)))
                         .cursor_pointer()
                         .on_mouse_move(move |_, _, cx| {
                             list.update(cx, |list, cx| {
@@ -1927,7 +1973,7 @@ impl Select {
                 })
                 .child(
                     div()
-                        .w(ui_rems(12.0))
+                        .w(ui_rems(ICON_GLYPH))
                         .flex_none()
                         .when(selected == Some(index), |mark| {
                             mark.child(glyph(IconName::Check, color(palette.popup_text)))
@@ -2093,7 +2139,7 @@ fn popup_menu_item(item: &MenuItem) -> PopupMenuItem {
                     .child(
                         div()
                             .flex_none()
-                            .size(ui_rems(8.0))
+                            .size(ui_rems(DOT))
                             .rounded_full()
                             .bg(swatch),
                     )
@@ -2354,48 +2400,49 @@ pub(super) fn menu_surface(cx: &App) -> Div {
         .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
 }
 
-/// A menu row as Kit draws one: 26 px, lit while `highlighted` or hovered, muted and
-/// inert while `disabled`.
+/// A menu row: `HEIGHT_MENU_ROW` tall (Kit's own menus' row), filled `selected` while
+/// `highlighted` or hovered, muted and inert while `disabled`.
 pub(super) fn menu_row(
     id: impl Into<ElementId>,
     highlighted: bool,
     disabled: bool,
     cx: &App,
 ) -> Stateful<Div> {
+    let (colors, palette) = control_theme(cx);
     let theme = cx.theme();
-    let (accent, accent_text) = (theme.tokens.accent, theme.accent_foreground);
+    let (lit, lit_text) = (color(colors.selected), color(palette.popup_text));
     div()
         .id(id)
-        .min_h(ui_rems(26.0))
+        .min_h(ui_rems(HEIGHT_MENU_ROW))
         .px_2()
         .flex()
         .items_center()
         .gap_x_1()
-        .rounded(theme.radius.min(px(8.0)))
+        .rounded(ui_rems(RADIUS_CONTROL))
         .text_color(if disabled {
             theme.muted_foreground
         } else {
             theme.popover_foreground
         })
         .when(!disabled, |row| {
-            row.hover(move |style| style.bg(accent).text_color(accent_text))
-                .when(highlighted, |row| row.bg(accent).text_color(accent_text))
+            row.hover(move |style| style.bg(lit).text_color(lit_text))
+                .when(highlighted, |row| row.bg(lit).text_color(lit_text))
         })
 }
 
-/// A line between groups of menu rows, as Kit draws it.
+/// A line between groups of menu rows.
 pub(super) fn menu_separator_row(cx: &App) -> Div {
     div()
         .my_0p5()
         .mx_neg_1()
-        .border_b(px(2.0))
+        .border_b_1()
         .border_color(cx.theme().border)
 }
 
-/// A group's heading in a menu, as Kit draws a label row.
+/// A group's heading in a menu, as tall as a row.
 pub(super) fn menu_label_row(label: impl Into<SharedString>, cx: &App) -> Div {
     div()
-        .min_h(ui_rems(26.0))
+        .min_h(ui_rems(HEIGHT_MENU_ROW))
         .px_2()
         .flex()
         .items_center()
@@ -2473,7 +2520,7 @@ mod tests {
                         })
                 });
             for (text, background, role) in checks {
-                let ratio = super::super::contrast_ratio(text, background);
+                let ratio = crate::color_math::contrast_ratio(text, background);
                 if ratio < 4.5 {
                     failures.push(format!(
                         "{} {role}: {text:08x} on {background:08x} is {ratio:.2}:1",

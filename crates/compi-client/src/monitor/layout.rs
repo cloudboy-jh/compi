@@ -285,15 +285,6 @@ pub fn graph_height(content_width: f32) -> f32 {
     (content_width * 0.28).clamp(120.0, 260.0)
 }
 
-/// A resource page's big value size for content `content_width` wide.
-pub fn resource_value_size(content_width: f32) -> f32 {
-    if content_width < WIDE_CONTENT {
-        28.0
-    } else {
-        36.0
-    }
-}
-
 /// How a Memory by type card `card_width` wide draws: ring beside the legend (else
 /// above it, centred) and the ring's diameter.
 pub fn ring_layout(card_width: f32) -> (bool, f32) {
@@ -563,8 +554,6 @@ mod tests {
         assert_eq!(graph_height(300.0), 120.0);
         assert_eq!(graph_height(600.0), 168.0);
         assert_eq!(graph_height(1280.0), 260.0);
-        assert_eq!(resource_value_size(479.0), 28.0);
-        assert_eq!(resource_value_size(480.0), 36.0);
         assert_eq!(ring_layout(480.0), (true, 120.0));
         assert_eq!(ring_layout(479.0), (false, 120.0));
         assert_eq!(ring_layout(359.0), (false, 104.0));

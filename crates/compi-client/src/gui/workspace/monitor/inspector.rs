@@ -33,8 +33,8 @@ const GRAPH_HEIGHT: f32 = 28.0;
 const MEMORY_SCALE_FLOOR: f64 = 64.0 * 1024.0 * 1024.0;
 /// Children and app members listed by name; the rest are counted.
 const LISTED_PROCESSES: usize = 50;
-/// The inspector's icon.
-const INSPECTOR_ICON: f32 = 28.0;
+/// The inspector's icon: an app mark.
+const INSPECTOR_ICON: f32 = ICON_MARK;
 
 /// What the daemon said about a process beyond its samples.
 pub(super) enum InspectAnswer {
@@ -83,7 +83,7 @@ fn quit_note(name: &str, outcome: Result<QuitOutcome, String>) -> Option<String>
         Ok(QuitOutcome::Denied) => Some(format!("Compi isn't allowed to quit {name}")),
         Ok(QuitOutcome::NoWindow) => Some(format!("{name} has no window to close; use Force quit")),
         Ok(QuitOutcome::Refused { reason }) => Some(reason),
-        Err(error) => Some(format!("Couldn't quit {name}: {error}")),
+        Err(error) => Some(format!("Could not quit {name}: {error}")),
     }
 }
 
@@ -434,7 +434,7 @@ impl CompiApp {
                 div()
                     .flex_none()
                     .px_4()
-                    .py_2()
+                    .h(px(HEIGHT_TOOLBAR))
                     .flex()
                     .items_center()
                     .border_b_1()
@@ -470,7 +470,7 @@ impl CompiApp {
                 Some((at, process)) => {
                     self.render_process_inspector(pane_id, pane, feeds, at, process, cx)
                 }
-                None => self.monitor_message("This process has exited", None),
+                None => self.monitor_message("This process has exited", None, cx),
             },
             Some(RowKey::Group(id)) => list
                 .table
@@ -536,7 +536,7 @@ impl CompiApp {
                     .child(
                         div()
                             .text_size(px(UI_BODY_TEXT_SIZE))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .child(name),
                     )
                     .child(
@@ -563,12 +563,12 @@ impl CompiApp {
         div()
             .id(id)
             .min_w_0()
+            .h(px(HEIGHT_ROW))
             .px_1()
-            .py_0p5()
             .flex()
             .items_center()
             .gap_2()
-            .rounded_sm()
+            .rounded(px(RADIUS_CONTROL))
             .cursor_pointer()
             .hover(move |style| style.bg(color(colors.surface_hover)))
             .child(self.app_icon(
@@ -763,7 +763,7 @@ impl CompiApp {
                 .state
                 .map_or_else(unavailable, |state| state_label(state).to_owned()),
             Some(InspectAnswer::Exited) => "Exited".to_owned(),
-            Some(InspectAnswer::Failed(error)) => format!("Couldn't read it: {error}"),
+            Some(InspectAnswer::Failed(error)) => format!("Could not read it: {error}"),
             Some(InspectAnswer::Reading) | None => "Reading…".to_owned(),
         };
         let started = format!(

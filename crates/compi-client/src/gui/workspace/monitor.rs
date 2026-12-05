@@ -764,30 +764,30 @@ impl CompiApp {
         true
     }
 
-    /// A centred message in place of a page's content.
-    fn monitor_message(&self, title: &'static str, detail: Option<(String, u32)>) -> AnyElement {
+    /// A page's empty, loading or error state: `title`, then `detail` (an error when
+    /// its flag is set) under it.
+    fn monitor_message(
+        &self,
+        title: &'static str,
+        detail: Option<(String, bool)>,
+        cx: &App,
+    ) -> AnyElement {
         let colors = *self.colors();
+        let detail = detail.map(|(detail, error)| {
+            if error {
+                controls::inline_error(detail, colors.background, cx).into_any_element()
+            } else {
+                div()
+                    .text_size(px(UI_MICRO_TEXT_SIZE))
+                    .text_color(color(modal_text_color(colors.muted, &colors)))
+                    .child(detail)
+                    .into_any_element()
+            }
+        });
         div()
             .flex_1()
             .min_h_0()
-            .p_4()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_1()
-            .text_color(color(modal_text_color(colors.muted, &colors)))
-            .child(div().text_size(px(UI_BODY_TEXT_SIZE)).child(title))
-            .when_some(detail, |message, (detail, tint)| {
-                message.child(
-                    div()
-                        .max_w(px(480.0))
-                        .text_center()
-                        .text_size(px(UI_MICRO_TEXT_SIZE))
-                        .text_color(color(modal_text_color(tint, &colors)))
-                        .child(detail),
-                )
-            })
+            .child(controls::empty_state(title, detail, cx))
             .into_any_element()
     }
 
@@ -902,8 +902,8 @@ impl CompiApp {
             div()
                 .id(("monitor-nav", index))
                 .flex_none()
-                .h(px(30.0))
-                .rounded_md()
+                .h(px(HEIGHT_ROW))
+                .rounded(px(RADIUS_CONTROL))
                 .flex()
                 .items_center()
                 .gap_2()
@@ -912,7 +912,7 @@ impl CompiApp {
                 .when(!compact, |entry| entry.px_2())
                 .when(selected, |entry| {
                     entry
-                        .bg(color(colors.surface_hover))
+                        .bg(color(colors.selected))
                         .font_weight(FontWeight::MEDIUM)
                 })
                 .when(!selected, |entry| {
@@ -1166,7 +1166,7 @@ impl CompiApp {
         }));
         div()
             .flex_none()
-            .h(px(44.0))
+            .h(px(HEIGHT_TOOLBAR))
             .px_4()
             .flex()
             .items_center()
@@ -1176,7 +1176,7 @@ impl CompiApp {
             .child(
                 div()
                     .flex_none()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .child(page_title(pane.page)),
             )
             .children(selector)

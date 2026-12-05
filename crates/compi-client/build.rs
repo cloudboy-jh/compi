@@ -8,6 +8,10 @@ use std::{
 use serde::Deserialize;
 
 #[allow(dead_code)]
+#[path = "src/color_math.rs"]
+mod color_math;
+
+#[allow(dead_code)]
 #[path = "src/theme_file.rs"]
 mod theme_file;
 
@@ -66,6 +70,7 @@ fn generate_catalog() {
     println!("cargo:rerun-if-changed={SOURCE}");
     println!("cargo:rerun-if-changed=themes/ATTRIBUTION.txt");
     println!("cargo:rerun-if-changed=src/theme_file.rs");
+    println!("cargo:rerun-if-changed=src/color_math.rs");
     let catalog: Catalog =
         serde_json::from_str(&fs::read_to_string(SOURCE).expect("read bundled themes"))
             .expect("bundled identity manifest must be complete and valid");
@@ -229,6 +234,8 @@ fn generate_catalog() {
         "added",
         "removed",
         "modified",
+        "pressed",
+        "selected",
     ];
     for (theme, (_, palette)) in catalog.themes.iter().zip(&palettes) {
         writeln!(output, "        Self::{} => &ThemeColors {{", theme.variant).unwrap();

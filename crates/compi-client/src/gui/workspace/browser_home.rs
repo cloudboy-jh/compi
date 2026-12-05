@@ -1,5 +1,5 @@
 //! A blank Browser pane's home page, drawn by Compi in place of the web view's empty
-//! page: Compi's eye mark in the theme's accent, the local servers this workspace's
+//! page: the local servers this workspace's
 //! terminals printed addresses for (**Running here**, the pane's own tab first) and the
 //! window's recent addresses.
 //! Its page hides while it shows; a link, or Enter in the address field, loads the page,
@@ -26,8 +26,6 @@ fn holds(node: &LayoutNode, pane_id: &PaneId) -> bool {
     }
 }
 
-/// The eye mark's size, drawn in the theme's accent like the header's.
-const MARK_SIZE: f32 = 64.0;
 /// How often a home page with the keyboard looks for servers again.
 const RESCAN: Duration = Duration::from_secs(5);
 /// How long a server has to accept a connection to count as running.
@@ -415,18 +413,18 @@ impl CompiApp {
             div()
                 .id(SharedString::from(id))
                 .w_full()
-                .h(px(30.0))
+                .h(px(HEIGHT_ROW))
                 .px_2()
                 .flex()
                 .items_center()
                 .gap_2()
-                .rounded(px(controls::CONTROL_RADIUS))
+                .rounded(px(RADIUS_CONTROL))
                 .cursor_pointer()
                 .hover(|style| style.bg(color(colors.surface_hover)))
         };
         let icon = |icon: IconName| {
             gpui_component::Icon::new(icon)
-                .size(px(14.0))
+                .size(px(ICON_MARK))
                 .text_color(color(colors.muted))
         };
         let row = |index: usize, kind: IconName, url: &str, detail: Option<&str>| {
@@ -519,16 +517,7 @@ impl CompiApp {
                             .flex_col()
                             .items_center()
                             .gap_4()
-                            .child(
-                                canvas(
-                                    |_, _, _| (),
-                                    move |bounds, _, window, _| {
-                                        brand::paint(bounds, color(colors.accent), window)
-                                    },
-                                )
-                                .size(px(MARK_SIZE)),
-                            )
-                            .child(div().text_size(px(20.0)).child("Where to?"))
+                            .child(div().text_size(px(UI_TITLE_TEXT_SIZE)).child("Where to?"))
                             .when(empty, |column| {
                                 column.child(
                                     div()

@@ -26,7 +26,7 @@ use compi_protocol::system_metrics::{
 use gpui::{Bounds, PathBuilder, fill, point, size};
 
 /// A dot of a history graph, and the gap between dots.
-const DOT: f32 = 3.0;
+const GRAPH_DOT: f32 = 3.0;
 const DOT_GAP: f32 = 2.0;
 /// Rows of dots in a card's strip.
 const CARD_DOT_ROWS: usize = 8;
@@ -437,7 +437,7 @@ pub(super) fn dot_graph(strip: Strip, height: f32) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let pitch = DOT + DOT_GAP;
+            let pitch = GRAPH_DOT + DOT_GAP;
             let width = f32::from(bounds.size.width);
             let columns = ((width + DOT_GAP) / pitch).floor().max(0.0) as usize;
             let rows = ((f32::from(bounds.size.height) + DOT_GAP) / pitch)
@@ -466,7 +466,7 @@ pub(super) fn dot_graph(strip: Strip, height: f32) -> impl IntoElement {
                     .min(filled);
                 let x = left + column as f32 * pitch;
                 for row in 0..rows {
-                    let y = bottom - DOT - row as f32 * pitch;
+                    let y = bottom - GRAPH_DOT - row as f32 * pitch;
                     let tint = if row < beneath {
                         strip.under_color
                     } else if row < filled {
@@ -476,10 +476,10 @@ pub(super) fn dot_graph(strip: Strip, height: f32) -> impl IntoElement {
                     };
                     window.paint_quad(
                         fill(
-                            Bounds::new(point(px(x), px(y)), size(px(DOT), px(DOT))),
+                            Bounds::new(point(px(x), px(y)), size(px(GRAPH_DOT), px(GRAPH_DOT))),
                             tint,
                         )
-                        .corner_radii(px(DOT / 2.0)),
+                        .corner_radii(px(GRAPH_DOT / 2.0)),
                     );
                 }
             }
@@ -604,7 +604,7 @@ impl CompiApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let feeds = self.monitor.feeds(&pane.source);
-        if let Some(message) = self.totals_message(&feeds.totals) {
+        if let Some(message) = self.totals_message(&feeds.totals, cx) {
             return message;
         }
         let grid = layout::overview_layout(width, overview_memory(feeds).is_some());
@@ -677,18 +677,18 @@ impl CompiApp {
     }
 
     /// A message in place of a page that draws `feed`'s totals, while they are not there.
-    pub(super) fn totals_message(&self, feed: &TotalsFeed) -> Option<AnyElement> {
+    pub(super) fn totals_message(&self, feed: &TotalsFeed, cx: &App) -> Option<AnyElement> {
         if !feed.shown().is_empty() {
             return None;
         }
-        let colors = self.colors();
         Some(match &feed.state {
             FeedState::Failed(error) => self.monitor_message(
                 "Can't read the host's usage",
-                Some((format!("{error} (retrying)"), colors.error)),
+                Some((format!("{error} (retrying)"), true)),
+                cx,
             ),
             FeedState::Connecting | FeedState::Live | FeedState::Stale => {
-                self.monitor_message("Reading the host's usage…", None)
+                self.monitor_message("Reading the host's usage…", None, cx)
             }
         })
     }
@@ -766,7 +766,7 @@ impl CompiApp {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .child(title),
             )
             .children(detail.map(|detail| {
@@ -794,8 +794,6 @@ impl CompiApp {
         highlighted: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let colors = *self.colors();
-        let muted = color(modal_text_color(colors.muted, &colors));
         let feed = &self.overview_feeds(pane_id).processes;
         let memory = &feed.memory;
         let inner = (width - 2.0 * CARD_INSET).max(1.0);
@@ -846,12 +844,7 @@ impl CompiApp {
         } else {
             div()
                 .h(px(height))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(UI_SMALL_TEXT_SIZE))
-                .text_color(muted)
-                .child("Reading processes…")
+                .child(controls::empty_state("Reading processes…", None, cx))
                 .into_any_element()
         };
         let body = div().flex().flex_col().gap_3().child(title).child(tiles);
@@ -889,7 +882,7 @@ impl CompiApp {
         let fill = if key.is_some() {
             tint.opacity(0.14)
         } else {
-            color(colors.border).opacity(0.5)
+            color(colors.surface_hover)
         };
         let content = if width >= 96.0 && height >= 56.0 {
             Some(
@@ -900,7 +893,7 @@ impl CompiApp {
                     .flex_col()
                     .gap_1()
                     .when(key.is_some(), |content| {
-                        content.child(self.app_icon(icon_id, &name, 24.0))
+                        content.child(self.app_icon(icon_id, &name, ICON_MARK))
                     })
                     .child(
                         div()
@@ -934,7 +927,7 @@ impl CompiApp {
                     .child(self.app_icon(
                         icon_id,
                         &name,
-                        24.0_f32.min(width - 4.0).min(height - 4.0),
+                        ICON_MARK.min(width - 4.0).min(height - 4.0),
                     ))
                     .into_any_element(),
             )
@@ -954,7 +947,7 @@ impl CompiApp {
             .w(px(width))
             .h(px(height))
             .overflow_hidden()
-            .rounded_sm()
+            .rounded(px(RADIUS_CONTROL))
             .bg(fill)
             .hover(move |style| style.bg(fill.opacity(fill.a * 1.8)))
             .children(content)
@@ -986,7 +979,7 @@ impl CompiApp {
             .flex_1()
             .p_4()
             .cursor_pointer()
-            .hover(move |style| style.border_color(color(colors.accent).opacity(0.6)))
+            .hover(move |style| style.bg(color(colors.surface_hover)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.show_monitor_target(&pane_id, MonitorTarget::Page(page));
                 cx.notify();
@@ -1058,7 +1051,7 @@ impl CompiApp {
                     .flex()
                     .items_baseline()
                     .gap_2()
-                    .child(self.big_reading(data.value, if compact { 24.0 } else { 28.0 }))
+                    .child(self.big_reading(data.value))
                     .children(badge_beside.map(|badge| div().flex_none().child(badge))),
             )
             .child(self.figure_grid(
@@ -1076,13 +1069,14 @@ impl CompiApp {
             .child(div().flex_1())
             .child(dot_graph(
                 strip,
-                CARD_DOT_ROWS as f32 * (DOT + DOT_GAP) - DOT_GAP,
+                CARD_DOT_ROWS as f32 * (GRAPH_DOT + DOT_GAP) - DOT_GAP,
             ));
         self.clickable_card(pane_id, data.metric.card(), width, highlighted, body, cx)
     }
 
-    /// A large value and its unit, or a muted dash.
-    pub(super) fn big_reading(&self, reading: Reading, size: f32) -> AnyElement {
+    /// A large value (`UI_FIGURE_TEXT_SIZE`) and its unit, or a muted dash.
+    pub(super) fn big_reading(&self, reading: Reading) -> AnyElement {
+        let size = UI_FIGURE_TEXT_SIZE;
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
         match reading {
@@ -1097,7 +1091,7 @@ impl CompiApp {
                     div()
                         .text_size(px(size))
                         .line_height(px(size * 1.15))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .child(value),
                 )
                 .child(
@@ -1216,7 +1210,7 @@ impl CompiApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_none().size(px(8.0)).rounded_full().bg(tint))
+                    .child(div().flex_none().size(px(DOT)).rounded_full().bg(tint))
                     .child(
                         div()
                             .flex_1()
@@ -1249,8 +1243,8 @@ impl CompiApp {
                     .justify_center()
                     .child(
                         div()
-                            .text_size(px(if diameter < 120.0 { 18.0 } else { 20.0 }))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(UI_FIGURE_TEXT_SIZE))
+                            .font_weight(FontWeight::MEDIUM)
                             .child(in_use),
                     )
                     .child(

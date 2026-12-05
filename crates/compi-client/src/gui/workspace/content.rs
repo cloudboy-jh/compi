@@ -45,8 +45,6 @@ use large_text::{LargeText, Step};
 pub(super) const SIDEBAR_WIDTH: f32 = 220.0;
 /// The most of a pane's width the folder sidebar takes; the file keeps the rest.
 const SIDEBAR_MAX_SHARE: f32 = 0.6;
-/// Height of the tab strip at the default interface size.
-pub(super) const FILE_TAB_HEIGHT: f32 = 30.0;
 /// Folder rows: the left inset and the indent per level.
 pub(super) const TREE_INSET: f32 = 8.0;
 pub(super) const TREE_INDENT: f32 = 14.0;
@@ -1084,8 +1082,6 @@ impl CompiApp {
         theme.border = color(colors.border);
         theme.selection = color(colors.selection);
         theme.caret = color(colors.accent);
-        theme.accent = color(colors.surface_hover);
-        theme.accent_foreground = color(colors.foreground);
         theme.muted = color(colors.surface);
         // Line numbers paint in this; reduced, they recede behind the code.
         theme.muted_foreground = color(colors.muted).opacity(0.7);
@@ -1124,7 +1120,7 @@ impl CompiApp {
         highlight.style.editor_line_number = Some(theme.muted_foreground);
         highlight.style.editor_active_line_number = Some(color(colors.foreground));
         // A faint wash, not a block: the current line's number already stands out.
-        highlight.style.editor_active_line = Some(color(colors.foreground).opacity(0.05));
+        highlight.style.editor_active_line = Some(color(colors.surface_hover));
         theme.highlight_theme = Arc::new(highlight);
         Theme::sync_base(cx);
         controls::install_colors(colors, cx);
@@ -3982,8 +3978,6 @@ impl CompiApp {
             let mark = ui.repo.tree_mark(&row.path);
             let tint = if selected || open {
                 colors.foreground
-            } else if folder {
-                colors.accent
             } else {
                 colors.muted
             };
@@ -4031,18 +4025,23 @@ impl CompiApp {
                         .px_1()
                         .flex()
                         .items_center()
-                        .rounded_sm()
+                        .rounded(px(RADIUS_CONTROL))
+                        .border_1()
+                        .border_color(if selected && keyboard {
+                            color(colors.accent)
+                        } else {
+                            gpui::transparent_black()
+                        })
                         .whitespace_nowrap()
-                        .when(selected, |item| item.bg(color(colors.selection)))
-                        .when(!selected, |item| {
+                        .when(selected || open, |item| item.bg(color(colors.selected)))
+                        .when(!selected && !open, |item| {
                             item.group_hover("content-tree-row", move |style| {
                                 style.bg(color(colors.surface_hover))
                             })
                         })
-                        .when(open, |item| item.text_color(color(colors.accent)))
                         // Dotfiles and dot-folders recede.
                         .when(row.name.starts_with('.') && !selected, |item| {
-                            item.opacity(0.55)
+                            item.opacity(OPACITY_DISABLED)
                         })
                         .child(
                             div()
@@ -4117,7 +4116,7 @@ impl CompiApp {
             .px_2()
             .flex()
             .items_center()
-            .rounded_sm()
+            .rounded(px(RADIUS_CONTROL))
             .border_1()
             .border_color(color(if keyboard {
                 colors.accent
@@ -4200,12 +4199,10 @@ impl CompiApp {
             .children(enter)
             .when_some(ui.tree.error.as_deref(), |tree, error| {
                 tree.child(
-                    div()
+                    controls::inline_error(error.to_owned(), colors.background, cx)
                         .flex_none()
                         .px_3()
-                        .py_1()
-                        .text_color(color(colors.error))
-                        .child(error.to_owned()),
+                        .py_1(),
                 )
             })
             .child(
@@ -4218,13 +4215,7 @@ impl CompiApp {
                     .track_scroll(&ui.tree_scroll)
                     .children(rows)
                     .when_some(empty, |list, text| {
-                        list.child(
-                            div()
-                                .px_3()
-                                .py_1()
-                                .text_color(color(colors.muted))
-                                .child(text),
-                        )
+                        list.child(controls::empty_state(text, None, cx))
                     }),
             )
     }
@@ -4283,11 +4274,7 @@ impl CompiApp {
                 } else {
                     colors.muted
                 }))
-                .when(active, |tab| {
-                    tab.bg(color(colors.surface))
-                        .border_b_2()
-                        .border_color(color(colors.accent))
-                })
+                .when(active, |tab| tab.bg(color(colors.selected)))
                 .when(!active, |tab| {
                     tab.hover(move |style| style.bg(color(colors.surface_hover)))
                 })
@@ -4334,7 +4321,7 @@ impl CompiApp {
         });
         let strip = div()
             .flex_none()
-            .h(ui_rems(FILE_TAB_HEIGHT))
+            .h(ui_rems(HEIGHT_ROW))
             .flex()
             .border_b_1()
             .border_color(color(colors.border))
@@ -4342,7 +4329,7 @@ impl CompiApp {
             .child(
                 div()
                     .flex_none()
-                    .w(ui_rems(FILE_TAB_HEIGHT))
+                    .w(ui_rems(HEIGHT_ROW))
                     .h_full()
                     .flex()
                     .items_center()
@@ -4552,7 +4539,11 @@ impl CompiApp {
                 .items_center()
                 .gap_1()
                 .border_b_1()
-                .border_color(color(tone))
+                .border_color(color(if tone == colors.error {
+                    tone
+                } else {
+                    colors.border
+                }))
                 // In a narrow pane the actions go below the message.
                 .child(
                     div()
@@ -4604,7 +4595,7 @@ impl CompiApp {
                         ),
                 )
                 .when_some(field.error.clone(), |row, error| {
-                    row.child(div().text_color(color(colors.error)).child(error))
+                    row.child(controls::inline_error(error, colors.background, cx))
                 })
         });
         self.scaled(
@@ -4743,11 +4734,7 @@ impl CompiApp {
                         .gap_1()
                         .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                         .child(format!("Cannot open {}", file_name(path)))
-                        .child(
-                            div()
-                                .text_color(color(ui_text_color(colors.error, colors.background)))
-                                .child(error.clone()),
-                        )
+                        .child(controls::inline_error(error.clone(), colors.background, cx))
                         .child(
                             div()
                                 .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
@@ -4768,21 +4755,20 @@ impl CompiApp {
             }
             Some(FileBody::Loading | FileBody::Read(..)) | None => self.scaled(
                 UiTextArea::Interface,
-                area.p_3()
-                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                    .text_color(color(colors.muted))
-                    .child(
-                        if ui
-                            .tree
-                            .rows
-                            .iter()
-                            .any(|row| row.path == path && row.online_only)
-                        {
-                            format!("Downloading {} from OneDrive…", file_name(path))
-                        } else {
-                            format!("Opening {}…", file_name(path))
-                        },
-                    ),
+                area.child(controls::empty_state(
+                    if ui
+                        .tree
+                        .rows
+                        .iter()
+                        .any(|row| row.path == path && row.online_only)
+                    {
+                        format!("Downloading {} from OneDrive…", file_name(path))
+                    } else {
+                        format!("Opening {}…", file_name(path))
+                    },
+                    None,
+                    cx,
+                )),
             ),
         };
         if crate::notes::is_markdown(path) && ui.editor(path).is_some() {

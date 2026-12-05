@@ -5,6 +5,7 @@ pub mod chat;
 pub mod cli;
 pub mod cli_window;
 pub mod client_state;
+pub mod color_math;
 pub mod commands;
 pub mod config;
 pub mod connection;

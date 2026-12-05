@@ -579,7 +579,7 @@ impl ThemeLibrary {
     }
 }
 
-fn resolved_arrays(definition: &ThemeDefinition) -> ([u32; 12], [u32; 20]) {
+fn resolved_arrays(definition: &ThemeDefinition) -> ([u32; 14], [u32; 20]) {
     let a = definition.colors();
     let t = definition.terminal();
     let application = [
@@ -595,6 +595,8 @@ fn resolved_arrays(definition: &ThemeDefinition) -> ([u32; 12], [u32; 20]) {
         a.added,
         a.removed,
         a.modified,
+        a.pressed,
+        a.selected,
     ];
     let mut terminal = [0; 20];
     terminal[..4].copy_from_slice(&[t.background, t.foreground, t.selection, t.cursor]);
@@ -635,6 +637,8 @@ fn resolve_family(
                 added,
                 removed,
                 modified,
+                pressed,
+                selected,
             ] = resolved.application;
             let mut ansi = [0; 16];
             ansi.copy_from_slice(&resolved.terminal[4..]);
@@ -664,6 +668,8 @@ fn resolve_family(
                     added,
                     removed,
                     modified,
+                    pressed,
+                    selected,
                 },
                 terminal: TerminalPalette {
                     background: resolved.terminal[0],
@@ -1156,7 +1162,7 @@ mod tests {
             .clone();
         let renamed = path.with_file_name("renamed.json");
         fs::rename(&path, &renamed).unwrap();
-        data["themes"][0]["style"]["text.accent"] = json!("#12345678");
+        data["themes"][0]["style"]["text.accent"] = json!("#fedcba");
         fs::write(&renamed, serde_json::to_vec(&data).unwrap()).unwrap();
         assert!(library.reload().is_empty());
         assert_eq!(
@@ -1165,7 +1171,7 @@ mod tests {
                 .unwrap()
                 .colors()
                 .accent,
-            0x87123456
+            0xfedcba
         );
         assert_eq!(retained.colors().accent, 0xabcdef);
         fs::write(&renamed, b"{partial").unwrap();
@@ -1176,7 +1182,7 @@ mod tests {
                 .unwrap()
                 .colors()
                 .accent,
-            0x87123456
+            0xfedcba
         );
     }
 

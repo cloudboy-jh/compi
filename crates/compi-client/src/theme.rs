@@ -130,10 +130,10 @@ impl WorkspaceDensity {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FocusIndicator {
-    /// A short accent bar on the top edge, plus an outline that fades when focus moves.
+    /// A 1 px accent line on the focused pane's top edge, growing in as focus arrives.
     #[default]
     Marker,
-    /// A permanent accent outline.
+    /// A permanent 1 px accent outline.
     Outline,
     /// Unfocused panes are dimmed.
     Dim,
@@ -211,18 +211,53 @@ impl SpinnerStyle {
     }
 }
 
+/// Interface motion (Settings → Appearance → Motion, `[workspace] motion`): short
+/// ease-out transitions, or none. The system's reduce-motion setting turns it off too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MotionPreference {
+    #[default]
+    Snappy,
+    Off,
+}
+
+impl MotionPreference {
+    pub const ALL: [Self; 2] = [Self::Snappy, Self::Off];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Snappy => "snappy",
+            Self::Off => "off",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Snappy => "Snappy",
+            Self::Off => "Off",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|motion| motion.id() == value)
+    }
+}
+
 /// Packed theme colors use `0xTTRRGGBB`, where `TT` is inverse alpha (`255 - alpha`).
 /// Existing `0xRRGGBB` constants are therefore fully opaque.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThemeColors {
     pub background: u32,
     pub surface: u32,
+    /// A hovered row or control (computed: the text over the surface, faintly).
     pub surface_hover: u32,
+    /// Every chrome edge: islands, cards, fields, dividers (computed).
     pub border: u32,
     pub foreground: u32,
     pub muted: u32,
     pub accent: u32,
     pub error: u32,
+    /// Selected text.
     pub selection: u32,
     /// Added lines and files (Zed `created`).
     pub added: u32,
@@ -230,6 +265,10 @@ pub struct ThemeColors {
     pub removed: u32,
     /// Modified files (Zed `modified`).
     pub modified: u32,
+    /// A control while pressed (computed).
+    pub pressed: u32,
+    /// A selected row, card, tab or option (computed); never the accent.
+    pub selected: u32,
 }
 
 /// Theme tokens retain inverse alpha like [`ThemeColors`]. Explicit terminal cell backgrounds
@@ -423,5 +462,41 @@ mod tests {
         assert_eq!(palette.indexed(231), 0xffffff);
         assert_eq!(palette.indexed(232), 0x080808);
         assert_eq!(palette.indexed(255), 0xeeeeee);
+    }
+
+    /// Every bundled theme's chrome passes the contrast floors `derive_chrome` aims
+    /// for, keeps muted text fainter than body text, and caps the text's color.
+    #[test]
+    fn every_bundled_theme_has_readable_calm_chrome() {
+        use crate::color_math::{composite_rgb, contrast_ratio, minimum_contrast};
+        use crate::theme_file::{ACCENT_CONTRAST, MUTED_CONTRAST, MUTED_STEP, TEXT_CONTRAST};
+        let mut failures = Vec::new();
+        for theme in ThemePreset::ALL {
+            let colors = theme.colors();
+            let base = colors.background & 0x00ff_ffff;
+            let surface = composite_rgb(colors.surface, base);
+            let selected = composite_rgb(colors.selected, base);
+            let id = theme.id();
+            if minimum_contrast(colors.foreground, &[base, surface, selected]) < TEXT_CONTRAST {
+                failures.push(format!("{id}: text"));
+            }
+            if minimum_contrast(colors.muted, &[base, surface]) < MUTED_CONTRAST {
+                failures.push(format!("{id}: muted"));
+            }
+            if contrast_ratio(colors.foreground, surface) / contrast_ratio(colors.muted, surface)
+                < MUTED_STEP - 0.01
+            {
+                failures.push(format!("{id}: muted not fainter than text"));
+            }
+            if contrast_ratio(colors.accent, surface) < ACCENT_CONTRAST {
+                failures.push(format!("{id}: accent"));
+            }
+            let rgb = colors.foreground;
+            let channels = [(rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff];
+            if channels.iter().max().unwrap() - channels.iter().min().unwrap() > 65 {
+                failures.push(format!("{id}: text too saturated"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

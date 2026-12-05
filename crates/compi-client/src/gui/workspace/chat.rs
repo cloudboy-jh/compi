@@ -60,7 +60,6 @@ use rows::{ChatRow, RowFrame};
 use scroller::TranscriptScroll;
 use sessions::SessionSheet;
 
-const HEADER_HEIGHT: f32 = 34.0;
 /// The composer grows with its text between these many lines.
 const COMPOSER_MIN_ROWS: usize = 1;
 const COMPOSER_MAX_ROWS: usize = 8;
@@ -157,8 +156,6 @@ struct ChatModel {
     _composer_events: Subscription,
     /// Keyboard focus of the pane; the composer and the transcript's text sit inside it.
     focus: FocusHandle,
-    /// The composer card's: its accent ring follows the draft's focus.
-    card: FocusHandle,
     /// The folder, as tool cards name paths relative to it and as the header shows it.
     folder: String,
     folder_label: SharedString,
@@ -680,7 +677,9 @@ fn watch_chat(
                 let state = match client.watch_chat(content, approval, picks) {
                     Ok(state) => state,
                     Err(error) => {
-                        return WatchEnd::Failed(format!("The daemon can't run the chat: {error}"));
+                        return WatchEnd::Failed(format!(
+                            "The daemon could not run the chat: {error}"
+                        ));
                     }
                 };
                 if !send(ChatWatchEvent::Watching(Box::new(state))) {
@@ -1193,7 +1192,6 @@ impl CompiApp {
             composer,
             _composer_events: events,
             focus: cx.focus_handle(),
-            card: cx.focus_handle(),
             folder: chat.folder.clone(),
             folder_label: folder_label(&chat.folder),
             attachments: Vec::new(),
@@ -1980,7 +1978,7 @@ impl CompiApp {
         }
     }
 
-    /// Unfolds or folds the turn whose "Worked for" line sits on entry `index`.
+    /// Unfolds or folds the turn whose "Worked" line sits on entry `index`.
     fn toggle_chat_turn(&mut self, chat: &str, index: usize) {
         let Some(model) = self.chat.chats.get_mut(chat) else {
             return;
@@ -2466,8 +2464,9 @@ impl CompiApp {
         px(UI_BODY_TEXT_SIZE * self.config.chat_text_size / crate::config::DEFAULT_CHAT_TEXT_SIZE)
     }
 
-    /// The harness, the chat's title ("New thread" while it is a draft), its folder,
-    /// whether it is reachable, and its menu.
+    /// The harness, the chat's title ("New thread" while it is a draft), where it runs
+    /// (its folder or worktree, its Git branch, WSL), whether it is reachable, and its
+    /// menu. The one place the chat says where it is.
     fn render_chat_header(
         &self,
         chat: &ChatContent,
@@ -2485,9 +2484,41 @@ impl CompiApp {
             Link::Reconnecting(error) => Some(error.clone()),
             Link::Connecting | Link::Live => None,
         };
+        let place = match &chat.environment {
+            ContentEnvironment::Host if cfg!(windows) => "Windows".to_owned(),
+            ContentEnvironment::Host => "Local".to_owned(),
+            ContentEnvironment::Wsl { distribution } => format!("WSL: {distribution}"),
+        };
+        let wsl = matches!(chat.environment, ContentEnvironment::Wsl { .. }).then(|| place.clone());
+        let branch = match &model.repo {
+            Repo::At {
+                branch: Some(branch),
+                ..
+            } if chat.worktree.is_none() => Some(branch.clone()),
+            _ => None,
+        };
+        let meta = |id: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .max_w(ui_rems(200.0))
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                .text_color(muted)
+        };
+        let truncated = |text: String| {
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(text)
+        };
         div()
             .flex_none()
-            .h(ui_rems(HEADER_HEIGHT))
+            .h(ui_rems(HEIGHT_TOOLBAR))
             .pl_3()
             .pr_1()
             .flex()
@@ -2498,7 +2529,7 @@ impl CompiApp {
             .child(
                 img(harness_mark(chat.harness))
                     .flex_none()
-                    .size(ui_rems(14.0)),
+                    .size(ui_rems(ICON_MARK)),
             )
             .child(
                 div()
@@ -2520,48 +2551,43 @@ impl CompiApp {
             })
             .when_some(chat.worktree.as_ref(), |header, worktree| {
                 header.child(
-                    div()
-                        .id("chat-worktree-badge")
-                        .flex_none()
-                        .max_w(ui_rems(200.0))
+                    meta("chat-worktree-badge")
                         .px_1p5()
                         .py_0p5()
-                        .rounded(ui_rems(4.0))
-                        .bg(color(blend_rgb(colors.surface, colors.foreground, 0.06)))
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                        .text_color(muted)
+                        .rounded(ui_rems(RADIUS_CONTROL))
+                        .bg(color(colors.surface_hover))
                         .child(controls::glyph(IconName::GitBranch, muted))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .child(worktree.branch.clone()),
-                        )
+                        .child(truncated(worktree.branch.clone()))
                         .tooltip(controls::tooltip(
                             format!("Worktree: {}", worktree.branch),
-                            Some(chat.folder.clone().into()),
+                            Some(format!("{} · {place}", chat.folder).into()),
                             None,
                         )),
                 )
             })
             .when(chat.worktree.is_none(), |header| {
                 header.child(
-                    div()
-                        .id("chat-folder")
-                        .flex_none()
-                        .max_w(ui_rems(200.0))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                        .text_color(muted)
-                        .child(model.folder_label.clone())
-                        .tooltip(controls::tooltip(chat.folder.clone(), None, None)),
+                    meta("chat-folder")
+                        .child(truncated(model.folder_label.to_string()))
+                        .tooltip(controls::tooltip(
+                            chat.folder.clone(),
+                            Some(place.clone().into()),
+                            None,
+                        )),
+                )
+            })
+            .when_some(branch, |header, branch| {
+                header.child(
+                    meta("chat-branch")
+                        .child(controls::glyph(IconName::GitBranch, muted))
+                        .child(truncated(branch)),
+                )
+            })
+            .when_some(wsl, |header, wsl| {
+                header.child(
+                    meta("chat-environment")
+                        .child(controls::glyph(IconName::Terminal, muted))
+                        .child(truncated(wsl)),
                 )
             })
             .child(div().flex_1())
@@ -2580,37 +2606,35 @@ impl CompiApp {
             .into_any_element()
     }
 
-    /// A centred message in place of the transcript, with an action under it.
+    /// A centred message in place of the transcript, with what went wrong and an action
+    /// under it.
     fn chat_message(
         &self,
         title: SharedString,
         detail: Option<String>,
         action: Option<AnyElement>,
+        cx: &Context<Self>,
     ) -> AnyElement {
-        let colors = *self.colors();
-        div()
+        let actions = (detail.is_some() || action.is_some()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .when_some(detail, |actions, detail| {
+                    actions.child(
+                        div()
+                            .max_w(ui_rems(480.0))
+                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                            .child(detail),
+                    )
+                })
+                .children(action)
+                .into_any_element()
+        });
+        controls::empty_state(title, actions, cx)
             .flex_1()
             .min_h_0()
-            .p_4()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_1()
-            .text_color(color(modal_text_color(colors.muted, &colors)))
-            .child(div().text_size(ui_rems(UI_BODY_TEXT_SIZE)).child(title))
-            .when_some(detail, |message, detail| {
-                message.child(
-                    div()
-                        .max_w(ui_rems(480.0))
-                        .text_center()
-                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                        .child(detail),
-                )
-            })
-            .when_some(action, |message, action| {
-                message.child(div().mt_1().child(action))
-            })
             .into_any_element()
     }
 
@@ -2636,28 +2660,33 @@ impl CompiApp {
         let harness = chat.harness.name();
         let Some(state) = &model.state else {
             return match &model.link {
-                Link::Reconnecting(error) => {
-                    self.chat_message("Can't reach the chat".into(), Some(error.clone()), None)
-                }
+                Link::Reconnecting(error) => self.chat_message(
+                    "Could not reach the chat".into(),
+                    Some(error.clone()),
+                    None,
+                    cx,
+                ),
                 Link::Connecting | Link::Live => {
-                    self.chat_message(format!("Starting {harness}…").into(), None, None)
+                    self.chat_message(format!("Starting {harness}…").into(), None, None, cx)
                 }
             };
         };
         if state.entries.is_empty() {
             return match &state.status {
                 ChatStatus::Starting => {
-                    self.chat_message(format!("Starting {harness}…").into(), None, None)
+                    self.chat_message(format!("Starting {harness}…").into(), None, None, cx)
                 }
                 ChatStatus::Failed { message } => self.chat_message(
                     format!("{harness} stopped").into(),
                     Some(message.clone()),
                     Some(self.chat_restart_button(chat, cx)),
+                    cx,
                 ),
                 ChatStatus::Ready | ChatStatus::Working { .. } => self.chat_message(
                     format!("Ask {harness} about {}", model.folder_label).into(),
                     None,
                     None,
+                    cx,
                 ),
             };
         }
@@ -2689,7 +2718,7 @@ impl CompiApp {
             .child({
                 let plan = model.plan.clone();
                 model.scroller.render(
-                    move |index| rows::render_row(&rows, &plan, index, &frame),
+                    move |index, cx| rows::render_row(&rows, &plan, index, &frame, cx),
                     cx,
                 )
             })
@@ -2746,7 +2775,7 @@ impl CompiApp {
                     .px_1()
                     .flex()
                     .items_center()
-                    .rounded(ui_rems(4.0))
+                    .rounded(ui_rems(RADIUS_CONTROL))
                     .cursor_pointer()
                     .hover(|style| style.bg(hover).text_color(foreground))
                     .child(
@@ -2777,7 +2806,7 @@ impl CompiApp {
                 .pt_1()
                 .child(
                     div()
-                        .h(ui_rems(24.0))
+                        .h(ui_rems(HEIGHT_CONTROL))
                         .flex()
                         .items_center()
                         .gap_1()
@@ -2792,7 +2821,7 @@ impl CompiApp {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .rounded(ui_rems(4.0))
+                                .rounded(ui_rems(RADIUS_CONTROL))
                                 .cursor_pointer()
                                 .hover(|style| style.bg(hover).text_color(foreground))
                                 .child(rows::agents_mark(

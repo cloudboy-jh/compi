@@ -430,6 +430,7 @@ impl CompiApp {
     /// chips leave it to the tooltip). Static, so status never makes the window repaint
     /// on its own.
     pub(super) fn program_status_glyph(&self, headline: Headline, show_progress: bool) -> Div {
+        let colors = *self.colors();
         div()
             .flex_none()
             .flex()
@@ -441,7 +442,8 @@ impl CompiApp {
                 |status, progress| {
                     status.child(
                         div()
-                            .text_size(px(UI_SMALL_TEXT_SIZE))
+                            .text_size(px(UI_MICRO_TEXT_SIZE))
+                            .text_color(color(modal_text_color(colors.muted, &colors)))
                             .child(format!("{progress}%")),
                     )
                 },
@@ -506,7 +508,7 @@ impl CompiApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().size(px(6.0)).rounded_full().bg(tint))
+                .child(div().size(px(DOT)).rounded_full().bg(tint))
                 .tooltip(controls::tooltip(
                     status::display_text(&title),
                     Some(records.lines().join("\n").into()),

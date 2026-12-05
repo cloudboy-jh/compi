@@ -29,16 +29,15 @@ const THINKING_WIDTH: f32 = 176.0;
 /// The strip, list and thinking levels keep this height, so switching tabs or models
 /// never resizes the popover.
 const BODY_HEIGHT: f32 = 336.0;
-const ROW_HEIGHT: f32 = 32.0;
 /// A row and the gap under it.
-const ROW_PITCH: f32 = 34.0;
+const ROW_PITCH: f32 = HEIGHT_ROW + ROW_GAP;
+const ROW_GAP: f32 = 2.0;
 /// Rows Page Up and Page Down move by.
 const PAGE_ROWS: usize = 8;
-const ICON_SIZE: f32 = 16.0;
-/// The search's and the thinking header's line, ruled under; one rule runs across both.
-const HEADER_HEIGHT: f32 = 34.0;
 /// Between the popover and the composer under it.
 const GAP: f32 = 6.0;
+/// How far the list's fades reach in from an edge with more beyond it.
+const FADE_HEIGHT: f32 = 16.0;
 /// Frames after opening in which the search takes the keyboard back.
 const CLAIM_FRAMES: u8 = 5;
 
@@ -534,20 +533,20 @@ pub(super) fn provider_icon(
 ) -> AnyElement {
     let tint = color(modal_text_color(colors.muted, colors));
     if let Some(path) = provider.and_then(model_icons::for_provider) {
-        return mark(Some(path), 18.0, tint);
+        return mark(Some(path), ICON_MARK, tint);
     }
     div()
         .flex_none()
-        .size(ui_rems(18.0))
+        .size(ui_rems(ICON_MARK))
         .flex()
         .items_center()
         .justify_center()
-        .rounded_md()
+        .rounded(ui_rems(RADIUS_CONTROL))
         .border_1()
         .border_color(color(colors.border))
         .text_color(tint)
         .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .child(String::from(name.chars().next().unwrap_or('?')))
         .into_any_element()
 }
@@ -644,7 +643,7 @@ fn current_index(option: Option<&ChatOption>) -> usize {
 fn column_header(child: impl IntoElement, border: Hsla) -> Div {
     div().flex_none().px_3().pt_2().child(
         div()
-            .h(ui_rems(HEADER_HEIGHT))
+            .h(ui_rems(HEIGHT_TOOLBAR))
             .flex()
             .items_center()
             .gap_2()
@@ -1467,7 +1466,7 @@ impl CompiApp {
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
         let border = color(colors.border);
-        let shade = cx.theme().muted.opacity(0.4);
+        let selected = color(colors.selected);
         let [models, thinking, mode] = model.picker_options();
         let remembered = self.remembered_models(chat.harness);
         let plans = model
@@ -1503,7 +1502,7 @@ impl CompiApp {
                     cx,
                 )
                 .w_full()
-                .h(ui_rems(ROW_HEIGHT))
+                .h(ui_rems(HEIGHT_ROW))
                 .gap_x_2()
                 .child(
                     div()
@@ -1531,7 +1530,6 @@ impl CompiApp {
                 .flex_col()
                 .border_l_1()
                 .border_color(border)
-                .bg(shade)
                 .child(column_header(
                     div()
                         .flex_1()
@@ -1568,7 +1566,7 @@ impl CompiApp {
                         .pb_1p5()
                         .flex()
                         .flex_col()
-                        .gap(ui_rems(ROW_PITCH - ROW_HEIGHT))
+                        .gap(ui_rems(ROW_GAP))
                         .children(rows),
                 )
         });
@@ -1580,11 +1578,11 @@ impl CompiApp {
                 let highlighted = picker.column == PickerColumn::Mode && picker.mode == index;
                 div()
                     .id(("chat-mode-choice", index))
-                    .h(ui_rems(24.0))
+                    .h(ui_rems(HEIGHT_CONTROL))
                     .px_2()
                     .flex()
                     .items_center()
-                    .rounded_md()
+                    .rounded(ui_rems(RADIUS_CONTROL))
                     .cursor_pointer()
                     .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                     .text_color(if current {
@@ -1598,7 +1596,7 @@ impl CompiApp {
                     } else {
                         gpui::transparent_black()
                     })
-                    .when(current, |segment| segment.bg(cx.theme().muted))
+                    .when(current, |segment| segment.bg(selected))
                     .hover(|segment| segment.text_color(color(colors.foreground)))
                     .child(choice.name.clone())
                     .when_some(choice.description.clone(), |segment, description| {
@@ -1623,9 +1621,10 @@ impl CompiApp {
                 .child(
                     div()
                         .flex()
-                        .rounded_lg()
+                        .rounded(ui_rems(RADIUS_CONTROL))
                         .p(ui_rems(2.0))
-                        .bg(shade)
+                        .border_1()
+                        .border_color(border)
                         .children(segments),
                 )
         });
@@ -1637,12 +1636,11 @@ impl CompiApp {
             .py_2()
             .border_t_1()
             .border_color(border)
-            .bg(shade)
             .child(picker_footnote(picker_keys(), muted))
             .children(modes)
             // An agent that never asks (Pi) offers no permissions.
             .when(chat.harness.asks_approval(), |footer| {
-                footer.child(self.render_picker_approval(chat, model, picker, shade, cx))
+                footer.child(self.render_picker_approval(chat, model, picker, cx))
             });
         // As wide as the composer card once it was drawn.
         let card = model.picker_anchor.card_width.get();
@@ -1681,12 +1679,12 @@ impl CompiApp {
         chat: &ChatContent,
         model: &ChatModel,
         picker: &ModelPicker,
-        shade: Hsla,
         cx: &Context<Self>,
     ) -> AnyElement {
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
         let foreground = color(modal_text_color(colors.foreground, &colors));
+        let border = color(colors.border);
         let current = model.approval(self.config.chat_approval);
         let running = model
             .state
@@ -1722,18 +1720,18 @@ impl CompiApp {
                     let id = chat.id.clone();
                     div()
                         .id(("chat-approval-choice", index))
-                        .h(ui_rems(24.0))
+                        .h(ui_rems(HEIGHT_CONTROL))
                         .px_1p5()
                         .flex()
                         .items_center()
-                        .rounded_md()
+                        .rounded(ui_rems(RADIUS_CONTROL))
                         .border_1()
                         .border_color(if highlighted {
                             color(colors.accent)
                         } else {
                             gpui::transparent_black()
                         })
-                        .when(lit, |segment| segment.bg(cx.theme().muted))
+                        .when(lit, |segment| segment.bg(color(colors.selected)))
                         .child(controls::glyph(icon, if lit { foreground } else { muted }))
                         .tooltip(controls::tooltip(name, Some(detail.into()), None))
                         .when(refusal.is_none(), |segment| {
@@ -1758,10 +1756,11 @@ impl CompiApp {
             .child(
                 div()
                     .flex()
-                    .rounded_lg()
+                    .rounded(ui_rems(RADIUS_CONTROL))
                     .p(ui_rems(2.0))
-                    .bg(shade)
-                    .when(refusal.is_some(), |group| group.opacity(0.55))
+                    .border_1()
+                    .border_color(border)
+                    .when(refusal.is_some(), |group| group.opacity(OPACITY_DISABLED))
                     .children(segments),
             )
             .into_any_element()
@@ -1928,9 +1927,9 @@ impl CompiApp {
         )
     }
 
-    /// The strip: your saved models' star, then a mark per provider, the shown one lit
-    /// with a bar; each one's tooltip names it and how it is paid. A `draft` chat's
-    /// strip leads with the agents it can start with instead.
+    /// The strip: your saved models' star, then a mark per provider, the shown one
+    /// selected; each one's tooltip names it and how it is paid. A `draft` chat's strip
+    /// leads with the agents it can start with instead.
     #[allow(clippy::too_many_arguments)]
     fn render_model_strip(
         &self,
@@ -1946,7 +1945,7 @@ impl CompiApp {
         let muted = color(modal_text_color(colors.muted, &colors));
         let foreground = color(modal_text_color(colors.foreground, &colors));
         let accent = color(colors.accent);
-        let lit = cx.theme().muted;
+        let (hover, lit) = (color(colors.surface_hover), color(colors.selected));
         let keyboard = picker.column == PickerColumn::Strip;
         let named = harness == ChatHarness::Omp && matches!(owner, PickerOwner::Chat(_));
         let caption = |text: &'static str| {
@@ -1966,37 +1965,25 @@ impl CompiApp {
             let owner = owner.clone();
             div()
                 .id(("chat-model-tab", index))
-                .relative()
                 .w_full()
                 .flex_none()
-                .h(ui_rems(STRIP_WIDTH - 8.0))
+                .h(ui_rems(HEIGHT_ROW))
                 .flex()
                 .items_center()
                 .justify_center()
                 .when(named, |button| button.justify_start().gap_2().px_2())
-                .rounded_md()
+                .rounded(ui_rems(RADIUS_CONTROL))
                 .cursor_pointer()
                 .text_color(if selected { foreground } else { muted })
-                .hover(move |button| button.bg(lit).text_color(foreground))
+                .hover(move |button| button.bg(hover).text_color(foreground))
                 .when(selected, |button| button.bg(lit))
+                // The keyboard is on the strip: its highlight.
                 .when(selected && keyboard, |button| {
                     button.border_1().border_color(accent)
                 })
                 .child(icon)
                 .when(named, |button| {
                     button.child(div().min_w_0().truncate().child(name.clone()))
-                })
-                .when(selected && !named, |button| {
-                    button.child(
-                        div()
-                            .absolute()
-                            .right(px(-4.0))
-                            .top(ui_rems(8.0))
-                            .w(px(3.0))
-                            .h(ui_rems(STRIP_WIDTH - 24.0))
-                            .rounded_full()
-                            .bg(accent),
-                    )
                 })
                 .tooltip(controls::tooltip(
                     name,
@@ -2039,15 +2026,19 @@ impl CompiApp {
                             .id(("chat-agent-tab", index))
                             .w_full()
                             .flex_none()
-                            .h(ui_rems(STRIP_WIDTH - 8.0))
+                            .h(ui_rems(HEIGHT_ROW))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded_md()
+                            .rounded(ui_rems(RADIUS_CONTROL))
                             .cursor_pointer()
                             .gap(ui_rems(2.0))
                             .when(named, |button| button.justify_start().gap_2().px_2())
-                            .child(img(harness_mark(agent)).flex_none().size(ui_rems(18.0)))
+                            .child(
+                                img(harness_mark(agent))
+                                    .flex_none()
+                                    .size(ui_rems(ICON_MARK)),
+                            )
                             .when(named, |button| {
                                 button.child(div().min_w_0().truncate().child(agent.name()))
                             })
@@ -2064,8 +2055,8 @@ impl CompiApp {
                             .when(current, |button| button.bg(lit))
                             .when(!current, |button| {
                                 button
-                                    .opacity(0.55)
-                                    .hover(move |button| button.bg(lit).opacity(1.0))
+                                    .opacity(OPACITY_DISABLED)
+                                    .hover(move |button| button.bg(hover).opacity(1.0))
                             })
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 if current {
@@ -2104,7 +2095,7 @@ impl CompiApp {
                 let icon = if provider.is_none() && own_models {
                     img(harness_mark(harness))
                         .flex_none()
-                        .size(ui_rems(18.0))
+                        .size(ui_rems(ICON_MARK))
                         .into_any_element()
                 } else {
                     provider_icon(provider, &name, &colors)
@@ -2128,7 +2119,6 @@ impl CompiApp {
             .when(named, |strip| strip.max_w(gpui::relative(0.33)))
             .h_full()
             .overflow_y_scroll()
-            .bg(cx.theme().muted.opacity(0.3))
             .border_r_1()
             .border_color(color(colors.border))
             .p_1()
@@ -2143,7 +2133,7 @@ impl CompiApp {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(img(harness_mark(harness)).size(ui_rems(18.0)))
+                        .child(img(harness_mark(harness)).size(ui_rems(ICON_MARK)))
                         .child(harness.name()),
                 )
             })
@@ -2177,12 +2167,9 @@ impl CompiApp {
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
         if layout.choices.is_empty() {
-            return div()
+            return controls::empty_state(empty.to_owned(), None, cx)
                 .flex_1()
-                .px_4()
-                .pt_3()
-                .text_color(muted)
-                .child(empty.to_owned())
+                .min_h_0()
                 .into_any_element();
         }
         let highlighted = (picker.column == PickerColumn::Models)
@@ -2219,7 +2206,7 @@ impl CompiApp {
                                 .child(
                                     div()
                                         .flex_none()
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_weight(FontWeight::MEDIUM)
                                         .child(title.clone()),
                                 )
                                 .when_some(detail.clone(), |label, detail| {
@@ -2253,9 +2240,9 @@ impl CompiApp {
                                 controls::menu_row(("chat-model-row", row), lit, false, cx)
                                     .group("chat-model-row")
                                     .w_full()
-                                    .h(ui_rems(ROW_HEIGHT))
+                                    .h(ui_rems(HEIGHT_ROW))
                                     .gap_x_2()
-                                    .child(mark(model_mark(choice, harness), ICON_SIZE, muted))
+                                    .child(mark(model_mark(choice, harness), ICON_MARK, muted))
                                     .child(div().flex_none().child(choice.name.clone()))
                                     .when(choice.value == current, |row| {
                                         row.child(controls::glyph(IconName::Check, muted))
@@ -2320,7 +2307,7 @@ impl CompiApp {
                         };
                         div()
                             .h(ui_rems(ROW_PITCH))
-                            .pb(ui_rems(ROW_PITCH - ROW_HEIGHT))
+                            .pb(ui_rems(ROW_GAP))
                             .child(body)
                             .into_any_element()
                     })
@@ -2343,7 +2330,7 @@ impl CompiApp {
                 .absolute()
                 .left_0()
                 .right_0()
-                .h(ui_rems(16.0))
+                .h(ui_rems(FADE_HEIGHT))
                 .bg(linear_gradient(
                     angle,
                     linear_color_stop(surface, 0.),
@@ -2603,7 +2590,6 @@ impl CompiApp {
             .py_2()
             .border_t_1()
             .border_color(color(colors.border))
-            .bg(cx.theme().muted.opacity(0.4))
             .child(picker_footnote(note, muted))
             .child(
                 text_button("project-model-default", format!("{name}'s default"))

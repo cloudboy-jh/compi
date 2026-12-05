@@ -8,6 +8,8 @@ Settings includes 58 bundled themes, including **Compi Neutral**, a restrained b
 
 Theme files use [Zed’s published JSON format](https://zed.dev/schema/themes/v0.2.0.json): a family has `name`, `author`, and `themes`; each variant has `name`, `appearance` (`dark` or `light`), and `style`. No Compi ID, custom wrapper, or special filename is required. Import an unmodified downloaded file, such as [Zed’s One Dark/One Light family](https://raw.githubusercontent.com/zed-industries/zed/main/assets/themes/one/one.json), or export a bundled theme as a starting point. RGB/RGBA hex colors and missing/null style values are supported; missing colors use consistent light/dark defaults. Unknown fields are retained for export, not executed. Files are bounded to 2 MiB and 256 variants; invalid families and conflicting variants are rejected without partial installation.
 
+A theme colors Compi's chrome within limits. Compi takes the theme's background, surface, text and accent, and computes hover, selected and pressed fills and every edge from them; it ignores the theme's own hover and border colors. Text is kept readable (4.5:1) and only lightly tinted, muted text stays fainter than text and readable (3:1), and an accent too faint to see is strengthened. The terminal keeps the theme's colors exactly.
+
 Import copies the family into `themes` under Compi’s data directory. Copying a `.json` file directly into that directory also installs it without applying it; on Windows the directory is `%LOCALAPPDATA%\Compi\themes`. Theme code, includes, assets, and network resources are never executed or fetched. Existing managed `.compi-theme.json` imports migrate once, preserving their saved IDs, selections, favorites, colors, and attribution; verified originals are retained under `.migrated`. Transparency, opacity, and blur remain separate preferences, including when a Zed theme specifies its own background appearance.
 
 `compi theme install FILE.json` uses this same validator and library without opening a window or applying the family. Supported WSL shells resolve relative Linux paths against the invoking cwd and install into the Windows application's data directory; `--connect` is rejected because installation is local application state.
@@ -254,9 +256,9 @@ Removing a whole workspace and restarting the daemon always ask. The `compi` CLI
 
 **Settings → Appearance → Focus indicator** chooses how the focused pane stands out when more than one pane is visible:
 
-- **Marker** (default): a short accent bar on the middle of the pane's bottom edge, plus an accent outline that fades within 0.8 s whenever focus moves to a pane.
-- **Outline**: a permanent accent outline.
-- **Dim others**: every other pane is slightly darkened.
+- **Marker** (default): a thin accent line along the top edge of the focused pane, growing in as focus arrives.
+- **Outline**: a permanent thin accent outline.
+- **Dim others**: every other pane is veiled in the background color.
 - **None**: only the cursor, which unfocused panes never draw.
 
 ```toml
@@ -264,7 +266,16 @@ Removing a whole workspace and restarting the daemon always ask. The `compi` CLI
 focus_indicator = "marker" # marker, outline, dim, or none
 ```
 
-Floating panes keep their **Keyboard** label with every option. When the system asks for reduced motion (Windows Animation effects off, or macOS Reduce motion), the arrival outline shows for the same time without fading; this is read when Compi starts.
+Floating panes keep their **Keyboard** label with every option.
+
+## Motion
+
+**Settings → Appearance → Motion** chooses **Snappy** (default: short ease-out transitions for panes landing, menus and dialogs opening, drag cards and the focus marker) or **Off** (everything changes at once). When the system asks for reduced motion (Windows Animation effects off, or macOS Reduce motion), motion is off whatever this says; that is read when Compi starts.
+
+```toml
+[workspace]
+motion = "snappy" # snappy or off
+```
 
 ## Spinner
 

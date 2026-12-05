@@ -38,8 +38,6 @@ const CODE_CORNER_HEIGHT: f32 = 30.0;
 pub(super) const CARD_MAX_WIDTH: f32 = 720.0;
 /// Steps an open sub-agent lists until the reader asks for the earlier ones: its latest.
 const LATEST_AGENT_STEPS: usize = 10;
-/// How high a step's line is, and the muted lines around the steps.
-const AGENT_STEP_HEIGHT: f32 = 20.0;
 /// A sub-agent's task shows this many of its lines and characters until the reader asks
 /// for all of it.
 const TASK_PREVIEW_LINES: usize = 3;
@@ -1106,7 +1104,7 @@ fn hidden(row: &ChatRow) -> bool {
     }
 }
 
-/// Row `index` of `rows` as `plan` shows it: the "Worked for" line of a folded turn and
+/// Row `index` of `rows` as `plan` shows it: the "Worked" line of a folded turn and
 /// the line of a run of calls when they sit on it, then the entry itself unless folded
 /// away (indented under its run's line); with the gap under it: work in a row (calls
 /// and those lines) packs tightly.
@@ -1115,6 +1113,7 @@ pub(super) fn render_row(
     plan: &[timeline::Shown],
     index: usize,
     frame: &RowFrame,
+    cx: &App,
 ) -> AnyElement {
     let Some(row) = rows.get(index) else {
         return div().into_any_element();
@@ -1155,7 +1154,7 @@ pub(super) fn render_row(
                 render_tool(index, tool, open.unwrap_or_else(|| tool.opens()), frame)
             }
             ChatRow::AgentsFinished => div().into_any_element(),
-            ChatRow::Error(message) => render_error(message, last && frame.retry, frame),
+            ChatRow::Error(message) => render_error(message, last && frame.retry, frame, cx),
             ChatRow::Cancelled => div()
                 .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                 .text_color(frame.muted())
@@ -1191,32 +1190,52 @@ pub(super) fn render_row(
         .into_any_element()
 }
 
-/// A folded turn's line: "Worked for 2m 10s", unfolding the work under it.
+/// A folded turn's line: "Worked · 2m 10s", unfolding the work under it.
 fn render_fold_line(index: usize, fold: &timeline::FoldLine, frame: &RowFrame) -> AnyElement {
     let muted = frame.muted();
     div()
         .id(("chat-fold", index))
-        .h(ui_rems(24.0))
+        .h(ui_rems(HEIGHT_CONTROL))
         .px_1()
         .flex()
         .items_center()
-        .gap_2()
-        .rounded(ui_rems(4.0))
+        .rounded(ui_rems(RADIUS_CONTROL))
         .cursor_pointer()
         .hover(|style| style.bg(color(frame.colors.surface_hover)))
-        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-        .text_color(muted)
-        .child(controls::glyph(
-            if fold.open {
-                IconName::ChevronDown
-            } else {
-                IconName::ChevronRight
-            },
+        .child(status_line(
+            controls::glyph(
+                if fold.open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                },
+                muted,
+            ),
+            fold.label.clone(),
             muted,
         ))
-        .child(div().whitespace_nowrap().child(fold.label.clone()))
         .on_click(frame.act(move |this, chat, _, _| this.toggle_chat_turn(chat, index)))
         .into_any_element()
+}
+
+/// How a turn or a call stands, the same way while it runs and once it ended: its mark
+/// (a spinner, a check, a chevron), then its words ("Working · 21s", "Worked · 21s", a
+/// call's time), small and muted.
+pub(super) fn status_line(
+    icon: impl IntoElement,
+    text: impl Into<SharedString>,
+    muted: Hsla,
+) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+        .text_color(muted)
+        .whitespace_nowrap()
+        .child(div().flex_none().child(icon))
+        .child(text.into())
 }
 
 /// A run of calls' line: what they did ("Ran 2 commands, edited 3 files"), marked when
@@ -1236,12 +1255,12 @@ fn render_group_line(index: usize, group: &timeline::GroupLine, frame: &RowFrame
     };
     div()
         .id(("chat-run", index))
-        .h(ui_rems(24.0))
+        .h(ui_rems(HEIGHT_CONTROL))
         .px_1()
         .flex()
         .items_center()
         .gap_2()
-        .rounded(ui_rems(4.0))
+        .rounded(ui_rems(RADIUS_CONTROL))
         .cursor_pointer()
         .hover(|style| style.bg(color(frame.colors.surface_hover)))
         .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
@@ -1402,12 +1421,12 @@ fn chip(icon: IconName, label: SharedString, frame_colors: &ThemeColors) -> Div 
     div()
         .flex_none()
         .max_w(ui_rems(260.0))
-        .h(ui_rems(20.0))
+        .h(ui_rems(HEIGHT_INLINE))
         .px_1p5()
         .flex()
         .items_center()
         .gap_1()
-        .rounded(ui_rems(4.0))
+        .rounded(ui_rems(RADIUS_CONTROL))
         .bg(color(frame_colors.surface_hover))
         .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
         .child(controls::glyph(
@@ -1437,8 +1456,8 @@ fn render_user(
         .flex()
         .flex_col()
         .gap_1p5()
-        .rounded(ui_rems(6.0))
-        .bg(color(frame.colors.surface))
+        .rounded(ui_rems(RADIUS_CARD))
+        .bg(color(frame.colors.surface_hover))
         .child(chat_text(text, frame.colors.foreground, frame))
         .when(!files.is_empty() || !images.is_empty(), |message| {
             message.child(
@@ -1512,18 +1531,15 @@ fn render_thought(
         .into_any_element()
 }
 
-fn render_error(message: &SharedString, retry: bool, frame: &RowFrame) -> AnyElement {
+fn render_error(message: &SharedString, retry: bool, frame: &RowFrame, cx: &App) -> AnyElement {
     div()
         .flex()
         .items_center()
         .gap_2()
-        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
         .child(
-            div()
+            controls::inline_error(message.clone(), frame.colors.background, cx)
                 .flex_1()
-                .min_w_0()
-                .text_color(color(frame.colors.error))
-                .child(message.clone()),
+                .min_w_0(),
         )
         .when(retry, |row| {
             row.child(
@@ -1608,12 +1624,12 @@ fn render_tool(index: usize, row: &ToolRow, open: bool, frame: &RowFrame) -> Any
     let unfolds = row.has_body();
     let head = div()
         .id(("chat-tool", index))
-        .h(ui_rems(24.0))
+        .h(ui_rems(HEIGHT_CONTROL))
         .px_1()
         .flex()
         .items_center()
         .gap_2()
-        .rounded(ui_rems(4.0))
+        .rounded(ui_rems(RADIUS_CONTROL))
         .when(unfolds, |head| {
             head.cursor_pointer()
                 .hover(|style| style.bg(color(frame.colors.surface_hover)))
@@ -1621,12 +1637,12 @@ fn render_tool(index: usize, row: &ToolRow, open: bool, frame: &RowFrame) -> Any
         .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
         .map(|head| {
             if let Some(language) = row.language {
-                // In the glyph's 12 px box, which the 16 px icon is centred on, so the
-                // verb stays in line with other tools'.
+                // In the glyph's box, which the larger icon is centred on, so the verb
+                // stays in line with other tools'.
                 head.child(
                     div()
                         .flex_none()
-                        .w(ui_rems(12.0))
+                        .w(ui_rems(ICON_GLYPH))
                         .flex()
                         .justify_center()
                         .child(language.image(frame.dark)),
@@ -1681,16 +1697,11 @@ fn render_tool(index: usize, row: &ToolRow, open: bool, frame: &RowFrame) -> Any
         .when(!row.diffs.is_empty(), |head| {
             head.child(change_counts(row.added, row.removed, frame))
         })
-        .when_some(duration, |head, duration| {
-            head.child(
-                div()
-                    .flex_none()
-                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                    .text_color(muted)
-                    .child(duration),
-            )
-        })
-        .child(div().flex_none().child(tool_status(tool.status, frame)))
+        .child(status_line(
+            tool_status(tool.status, frame),
+            duration.unwrap_or_default(),
+            muted,
+        ))
         .when(unfolds, |head| {
             head.on_click(frame.act(move |this, chat, _, _| this.toggle_chat_row(chat, index)))
         });
@@ -1776,7 +1787,7 @@ pub(super) fn render_permission_block(
         .flex()
         .flex_col()
         .gap_2()
-        .rounded(ui_rems(8.0))
+        .rounded(ui_rems(RADIUS_CARD))
         .bg(color(frame.colors.surface))
         .child(
             div()
@@ -1895,12 +1906,12 @@ fn render_agent_card(
     };
     let head = div()
         .id(("chat-agent-card", index))
-        .h(ui_rems(24.0))
+        .h(ui_rems(HEIGHT_CONTROL))
         .px_1()
         .flex()
         .items_center()
         .gap_2()
-        .rounded(ui_rems(4.0))
+        .rounded(ui_rems(RADIUS_CONTROL))
         .cursor_pointer()
         .hover(|style| style.bg(color(frame.colors.surface_hover)))
         .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
@@ -1971,7 +1982,7 @@ fn render_agent_card(
 /// Most dots the agents' mark draws; more agents show as `+N`.
 const MAX_AGENT_DOTS: usize = 8;
 
-/// Sub-agents' mark: a ghost of the harness's own mark (they are more of it), then a dot
+/// Sub-agents' mark: the harness's own mark, muted (they are more of it), then a dot
 /// per agent: a ring while it waits (muted) or runs (accent), filled once it ends: green
 /// when done, red when it failed, muted when stopped. Static, so it never repaints by
 /// itself.
@@ -1982,7 +1993,7 @@ pub(super) fn agents_mark(
 ) -> Div {
     let statuses: Vec<ChatToolStatus> = statuses.into_iter().collect();
     let more = statuses.len().saturating_sub(MAX_AGENT_DOTS);
-    let ghost = color(modal_text_color(colors.muted, colors)).opacity(0.6);
+    let ghost = color(modal_text_color(colors.muted, colors));
     div()
         .flex_none()
         .flex()
@@ -1992,7 +2003,7 @@ pub(super) fn agents_mark(
             gpui::svg()
                 .path(mark)
                 .flex_none()
-                .size(ui_rems(12.0))
+                .size(ui_rems(ICON_GLYPH))
                 .text_color(ghost),
         )
         .children(statuses.into_iter().take(MAX_AGENT_DOTS).map(|status| {
@@ -2003,7 +2014,7 @@ pub(super) fn agents_mark(
                 ChatToolStatus::Failed => (colors.error, false),
                 ChatToolStatus::Stopped => (colors.muted, false),
             };
-            let dot = div().flex_none().size(ui_rems(6.0)).rounded_full();
+            let dot = div().flex_none().size(ui_rems(DOT)).rounded_full();
             if ring {
                 dot.border_1().border_color(color(tint))
             } else {
@@ -2086,12 +2097,12 @@ fn render_agent(
     let id = agent.id.clone();
     let head = div()
         .id(("chat-agent", index * 1000 + position))
-        .h(ui_rems(22.0))
+        .h(ui_rems(HEIGHT_CONTROL))
         .px_1()
         .flex()
         .items_center()
         .gap_2()
-        .rounded(ui_rems(4.0))
+        .rounded(ui_rems(RADIUS_CONTROL))
         .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
         .child(controls::glyph(
             if open.is_some() {
@@ -2176,11 +2187,11 @@ fn agent_note(
     frame: &RowFrame,
 ) -> AnyElement {
     let note = div()
-        .h(ui_rems(AGENT_STEP_HEIGHT))
+        .h(ui_rems(HEIGHT_INLINE))
         .px_1()
         .flex()
         .items_center()
-        .rounded(ui_rems(4.0))
+        .rounded(ui_rems(RADIUS_CONTROL))
         .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
         .text_color(frame.muted())
         .whitespace_nowrap()
@@ -2364,7 +2375,7 @@ fn agent_steps(
             )
             .children(agent.steps[shown].iter().map(|step| {
                 div()
-                    .h(ui_rems(AGENT_STEP_HEIGHT))
+                    .h(ui_rems(HEIGHT_INLINE))
                     .px_1()
                     .flex()
                     .items_center()
@@ -2498,11 +2509,11 @@ fn tool_output(
         };
         div()
             .id(("chat-tool-output", index))
-            .h(ui_rems(AGENT_STEP_HEIGHT))
+            .h(ui_rems(HEIGHT_INLINE))
             .px_1()
             .flex()
             .items_center()
-            .rounded(ui_rems(4.0))
+            .rounded(ui_rems(RADIUS_CONTROL))
             .cursor_pointer()
             .hover(|style| style.bg(color(frame.colors.surface_hover)))
             .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
@@ -2582,13 +2593,13 @@ fn render_diff(
     div()
         .flex()
         .flex_col()
-        .rounded(ui_rems(4.0))
+        .rounded(ui_rems(RADIUS_CARD))
         .border_1()
         .border_color(color(frame.colors.border))
         .overflow_hidden()
         .child(
             div()
-                .h(ui_rems(28.0))
+                .h(ui_rems(HEIGHT_ROW))
                 .pl_2()
                 .pr_1()
                 .flex()

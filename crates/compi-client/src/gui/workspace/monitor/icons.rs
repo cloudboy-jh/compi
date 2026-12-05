@@ -133,7 +133,7 @@ impl CompiApp {
         div()
             .flex_none()
             .size(px(size))
-            .rounded(px(size * 0.22))
+            .rounded(px(RADIUS_CONTROL))
             .bg(tint.opacity(0.18))
             .flex()
             .items_center()
@@ -141,7 +141,7 @@ impl CompiApp {
             .text_color(tint)
             .text_size(px((size * 0.6).max(8.0)))
             .line_height(px(size))
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .child(initial)
             .into_any_element()
     }

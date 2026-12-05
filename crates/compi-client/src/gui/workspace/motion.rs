@@ -1,13 +1,32 @@
-//! Landing motion. After a committed change of where panes sit (a pane drop, a
-//! float docked by dragging, the Float and Dock commands) pane frames glide from
-//! where they were drawn to their new rects over `LANDING_DURATION`, easing out.
-//! Only the drawn rects move: no PTY is resized while a landing plays, and one
-//! resize follows as it ends. With reduced motion every change is instant.
+//! Interface motion, and landing. Every transition (landing, overlays opening, a drag
+//! card lifting, the focus line growing) takes `TRANSITION` and eases out; none plays
+//! while [`reduced`] (Motion is Off, or the system asks for reduced motion).
+//!
+//! Landing: after a committed change of where panes sit (a pane drop, a float docked
+//! by dragging, the Float and Dock commands) pane frames glide from where they were
+//! drawn to their new rects. Only the drawn rects move: no PTY is resized while a
+//! landing plays, and one resize follows as it ends.
 use super::*;
+use crate::theme::MotionPreference;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-const LANDING_DURATION: Duration = Duration::from_millis(150);
+/// How long every interface transition takes.
+pub(in crate::gui) const TRANSITION: Duration = Duration::from_millis(150);
+const LANDING_DURATION: Duration = TRANSITION;
 /// A committed change whose layout has not appeared by then lands without motion.
 const ARM_TIMEOUT: Duration = Duration::from_secs(2);
+
+static MOTION_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Records Settings → Appearance → Motion for [`reduced`].
+pub(in crate::gui) fn set_motion(motion: MotionPreference) {
+    MOTION_OFF.store(motion == MotionPreference::Off, Ordering::Relaxed);
+}
+
+/// No transition plays: Motion is Off, or the system asks for reduced motion.
+pub(in crate::gui) fn reduced() -> bool {
+    MOTION_OFF.load(Ordering::Relaxed) || *focus::REDUCED_MOTION
+}
 
 #[derive(Default)]
 pub(in crate::gui) struct PaneMotion {
@@ -33,14 +52,14 @@ pub(super) enum MotionStep {
     Landed,
 }
 
-/// Ease-out progress `elapsed` into a landing: exactly 0 at the start and 1 from
-/// `LANDING_DURATION` on.
+/// Ease-out (quint, as GPUI's `ease_out_quint`) progress `elapsed` into a landing:
+/// exactly 0 at the start and 1 from `LANDING_DURATION` on.
 fn landing_progress(elapsed: Duration) -> f32 {
     if elapsed >= LANDING_DURATION {
         return 1.0;
     }
     let t = elapsed.as_secs_f32() / LANDING_DURATION.as_secs_f32();
-    1.0 - (1.0 - t).powi(3)
+    1.0 - (1.0 - t).powi(5)
 }
 
 impl PaneMotion {
@@ -119,7 +138,7 @@ impl CompiApp {
     /// A committed change is on its way: its panes land from where they are drawn
     /// now, once the next layout pass shows them elsewhere.
     pub(super) fn arm_landing(&mut self) {
-        let reduced = *focus::REDUCED_MOTION;
+        let reduced = reduced();
         let drawn = if reduced {
             HashMap::new()
         } else {

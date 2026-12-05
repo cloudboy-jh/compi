@@ -353,6 +353,8 @@ impl CompiApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let colors = *self.colors();
+        let failed = file.is_some_and(|file| file.error.is_some());
+        let loading = !failed && file.is_none_or(|file| file.image.is_none());
         let info = match file {
             Some(ImageFile {
                 error: Some(error), ..
@@ -380,7 +382,7 @@ impl CompiApp {
                     human_size(file.len)
                 )
             }
-            _ => "Loading image…".to_owned(),
+            _ => String::new(),
         };
         let button = |id: &'static str,
                       label: &'static str,
@@ -450,7 +452,11 @@ impl CompiApp {
                             .text_ellipsis()
                             .whitespace_nowrap()
                             .text_size(px(UI_SMALL_TEXT_SIZE))
-                            .text_color(color(colors.muted))
+                            .text_color(color(if failed {
+                                ui_text_color(colors.error, colors.background)
+                            } else {
+                                colors.muted
+                            }))
                             .child(info),
                     )
                     .children(controls),
@@ -461,7 +467,10 @@ impl CompiApp {
                     .min_h_0()
                     .relative()
                     .overflow_hidden()
-                    .children(canvas),
+                    .children(canvas)
+                    .when(loading, |body| {
+                        body.child(controls::empty_state("Loading image…", None, cx))
+                    }),
             )
             .into_any_element()
     }

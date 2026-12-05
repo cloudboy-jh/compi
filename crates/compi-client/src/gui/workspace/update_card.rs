@@ -33,18 +33,20 @@ impl CompiApp {
         } else {
             colors.accent
         };
+        // Hover moves the fill toward the background, as the primary button's does.
+        let hover = blend_rgb(tint, colors.background & 0x00ff_ffff, 0.12);
         Some(
             div()
                 .id("update-button")
                 .flex_none()
-                .size(ui_rems(24.0))
+                .size(ui_rems(HEIGHT_CONTROL))
                 .rounded_full()
                 .flex()
                 .items_center()
                 .justify_center()
                 .bg(color(tint))
                 .cursor_pointer()
-                .hover(|style| style.opacity(0.85))
+                .hover(move |style| style.bg(color(hover)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.press_card_action(action, window, cx);

@@ -9,8 +9,6 @@ use gpui::{ScrollStrategy, Task, UniformListScrollHandle, uniform_list};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{Icon, ThemeStyled as _};
 
-const ROW_HEIGHT: f32 = 28.0;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
     Folder,
@@ -1028,6 +1026,7 @@ impl CompiApp {
                     .flex()
                     .flex_col()
                     .popover_style(cx)
+                    .rounded(ui_rems(RADIUS_CARD))
                     .overflow_y_scroll()
                     .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                     .on_key_down(|_, _, cx| cx.stop_propagation())
@@ -1036,7 +1035,8 @@ impl CompiApp {
                             .px_4()
                             .pt_3()
                             .pb_2()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(ui_rems(UI_TITLE_TEXT_SIZE))
+                            .font_weight(FontWeight::MEDIUM)
                             .child("Add project"),
                     )
                     .child(
@@ -1067,12 +1067,11 @@ impl CompiApp {
                                     }),
                             )
                             .when_some(picker.environments_error.clone(), |form, error| {
-                                form.child(
-                                    div()
-                                        .text_color(muted)
-                                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                                        .child(format!("Could not list environments: {error}")),
-                                )
+                                form.child(controls::inline_error(
+                                    format!("Could not list environments: {error}"),
+                                    colors.surface,
+                                    cx,
+                                ))
                             })
                             .when(clone, |form| {
                                 form.child(
@@ -1123,7 +1122,7 @@ impl CompiApp {
                                 )
                             })
                             .when_some(picker.error.clone(), |form, error| {
-                                form.child(div().text_color(color(colors.error)).child(error))
+                                form.child(controls::inline_error(error, colors.surface, cx))
                             }),
                     )
                     .child(footer),
@@ -1150,26 +1149,27 @@ impl CompiApp {
         };
         let can_go_up = content_path::resolve(Some(&listing.parent), "..", picker.windows)
             .is_ok_and(|parent| parent != listing.parent);
-        let status = if let Some(Err(error)) = &listing.folders {
-            Some(error.clone())
+        // Why no folders show: a listing error, or what the list is waiting for.
+        let (status, failed) = if let Some(Err(error)) = &listing.folders {
+            (Some(error.clone()), true)
         } else if listing.folders.is_none() {
-            Some("Loading folders…".into())
+            (Some("Loading folders…".into()), false)
         } else if picker.matches.is_empty() {
-            Some("No matching folders".into())
+            (Some("No matching folders".into()), false)
         } else {
-            None
+            (None, false)
         };
         let rows = picker.matches.len();
         div()
             .flex()
             .flex_col()
-            .rounded_md()
+            .rounded(ui_rems(RADIUS_CARD))
             .border_1()
             .border_color(color(colors.border))
             .child(
                 div()
                     .px_2()
-                    .h(ui_rems(ROW_HEIGHT))
+                    .h(ui_rems(HEIGHT_ROW))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -1191,18 +1191,19 @@ impl CompiApp {
                     ),
             )
             .when_some(status, |list, status| {
-                list.child(
+                let status = if failed {
+                    controls::inline_error(status, colors.surface, cx)
+                } else {
                     div()
-                        .px_2()
-                        .pb_2()
                         .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                         .text_color(muted)
-                        .child(status),
-                )
+                        .child(status)
+                };
+                list.child(status.px_2().pb_2())
             })
             .when(rows != 0, |list| {
                 // Rows are in rems, so the room they take scales with the size.
-                let row_height = ROW_HEIGHT * scale;
+                let row_height = HEIGHT_ROW * scale;
                 let list_height = ((height - 410.0 * scale)
                     .clamp(row_height * 2.0, row_height * 6.0))
                 .min(rows as f32 * row_height);
@@ -1227,18 +1228,20 @@ impl CompiApp {
                                     Some(
                                         div()
                                             .id(("add-project-folder", index))
-                                            .h(ui_rems(ROW_HEIGHT))
+                                            .h(ui_rems(HEIGHT_ROW))
                                             .px_2()
                                             .flex()
                                             .items_center()
                                             .gap_2()
                                             .when(picker.highlight == Some(index), |row| {
-                                                row.bg(color(colors.surface_hover))
+                                                row.bg(color(colors.selected))
                                             })
                                             .when(!busy, |row| {
                                                 row.cursor_pointer()
-                                                    .hover(move |row| {
-                                                        row.bg(color(colors.surface_hover))
+                                                    .when(picker.highlight != Some(index), |row| {
+                                                        row.hover(move |row| {
+                                                            row.bg(color(colors.surface_hover))
+                                                        })
                                                     })
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {

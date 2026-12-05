@@ -49,8 +49,6 @@ const STACKED_PANE_WIDTH: f32 = 520.0;
 const HEADER_TITLE_MIN_WIDTH: f32 = 510.0;
 /// The room a divider between groups of section icons takes, its gap included.
 const STRIP_DIVIDER_WIDTH: f32 = 9.0;
-/// The height of the header line, and of each line of section icons when they wrap.
-const HEADER_HEIGHT: f32 = 44.0;
 /// The size of an agent's mark on its card.
 const AGENT_MARK_SIZE: f32 = 24.0;
 /// The side of the square an item card's mark sits in.
@@ -130,6 +128,8 @@ pub(super) enum SettingsAction {
     Select(Popup),
     /// The opacity slider; Enter raises it a step, Left and Right move it.
     Opacity,
+    /// The Motion switch (Snappy, Off): Left and Right move it, Enter flips it.
+    Motion,
     ResetWindowAppearance,
     ResetSidebar,
     ResetLayout,
@@ -955,7 +955,7 @@ static ROWS: &[Row] = &[
                         row.title,
                         row_description(row.row).into(),
                         div()
-                            .opacity(0.45)
+                            .opacity(OPACITY_DISABLED)
                             .child(controls::switch((row.row, 0_usize), blurred).label(row.title))
                             .into_any_element(),
                         row.compact,
@@ -1302,6 +1302,18 @@ static ROWS: &[Row] = &[
             "loading busy working animation spokes arc grid braille",
             |_| vec![SettingsAction::Select(Popup::Spinner)],
             |app, row, cx| app.render_spinner_row(row, cx),
+        ),
+    ),
+    grouped(
+        "Focus and motion",
+        row(
+            "motion",
+            SettingsSection::Appearance,
+            "Motion",
+            "Off also follows the system's reduce-motion setting.",
+            "animation transition reduce reduced motion snappy off",
+            |_| vec![SettingsAction::Motion],
+            |app, row, cx| app.render_motion_row(row, cx),
         ),
     ),
     // Keyboard.
@@ -3262,6 +3274,23 @@ impl CompiApp {
                 self.adjust_opacity(if key.key == "left" { -0.05 } else { 0.05 }, window, cx);
                 current
             }
+            (
+                "left" | "right",
+                Some(Stop::Control {
+                    action: SettingsAction::Motion,
+                    ..
+                }),
+            ) => {
+                self.set_motion(
+                    if key.key == "left" {
+                        crate::theme::MotionPreference::Snappy
+                    } else {
+                        crate::theme::MotionPreference::Off
+                    },
+                    cx,
+                );
+                current
+            }
             ("left", Some(Stop::Control { .. })) if pane.is_some() => pane
                 .as_ref()
                 .and_then(|pane| self.settings.panes.get(pane))
@@ -3503,6 +3532,13 @@ impl CompiApp {
             SettingsAction::FollowTheme => self.follow_theme_terminal_colors(window, cx),
             SettingsAction::Select(popup) => self.popup = Some(popup),
             SettingsAction::Opacity => self.adjust_opacity(0.05, window, cx),
+            SettingsAction::Motion => self.set_motion(
+                match self.config.motion {
+                    crate::theme::MotionPreference::Snappy => crate::theme::MotionPreference::Off,
+                    crate::theme::MotionPreference::Off => crate::theme::MotionPreference::Snappy,
+                },
+                cx,
+            ),
             SettingsAction::ResetWindowAppearance => self.reset_window_appearance(window),
             SettingsAction::ResetSidebar => self.execute(Command::ResetSidebarWidth, window, cx),
             SettingsAction::ResetLayout => self.execute(Command::ResetClientLayout, window, cx),
@@ -3814,7 +3850,7 @@ impl CompiApp {
     }
 
     /// The header line of the Settings pane `pane_id`: the title, the section icons
-    /// (the current one lit: drawn in the accent, filled and underlined) with a thin
+    /// (the current one filled as selected) with a thin
     /// divider between their groups, and the search icon; or while searching, the title
     /// and the search field in their place. Too narrow for every icon on one line, the
     /// icons wrap onto lines of their own, without dividers.
@@ -3842,10 +3878,10 @@ impl CompiApp {
         let strip_width =
             SettingsSection::ALL.len() as f32 * 28.0 + 4.0 + dividers as f32 * STRIP_DIVIDER_WIDTH;
         let wrapped = !titled && strip_room < strip_width;
-        let line_height = if wrapped { 34.0 } else { HEADER_HEIGHT };
+        let line_height = HEIGHT_TOOLBAR;
         let header = div()
             .flex_none()
-            .min_h(px(HEADER_HEIGHT))
+            .min_h(px(HEIGHT_TOOLBAR))
             .px_4()
             .when(wrapped, |header| header.py_1())
             .flex()
@@ -3872,7 +3908,7 @@ impl CompiApp {
                 header.child(
                     div()
                         .flex_none()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .child("Settings"),
                 )
             });
@@ -3909,7 +3945,7 @@ impl CompiApp {
                         .mx(px(2.0))
                         .flex()
                         .items_center()
-                        .child(div().w(px(1.0)).h(px(16.0)).bg(color(colors.border)))
+                        .child(div().w(px(1.0)).h(px(ICON_MARK)).bg(color(colors.border)))
                         .into_any_element()
                 });
                 let active = pane.section == section;
@@ -3922,11 +3958,7 @@ impl CompiApp {
                 let pane_id = pane_id.clone();
                 let entry = controls::icon_button(
                     ("settings-section", index),
-                    if active {
-                        controls::glyph(section_icon(section), color(colors.accent))
-                    } else {
-                        section_icon(section).into()
-                    },
+                    section_icon(section),
                     section.label(),
                 )
                 .header()
@@ -3941,7 +3973,7 @@ impl CompiApp {
                     cx.notify();
                 }));
                 // The entry fills its line's height: the icon centred, its ring clear of
-                // the edges, and the underline on the line's bottom edge.
+                // the edges.
                 let entry = div()
                     .relative()
                     .flex_none()
@@ -3952,18 +3984,6 @@ impl CompiApp {
                         controls::highlight(focused, entry, cx)
                             .child(self.settings_focus_anchor(focused, cx)),
                     )
-                    .when(active, |entry| {
-                        entry.child(
-                            div()
-                                .absolute()
-                                .left(px(2.0))
-                                .right(px(2.0))
-                                .bottom_0()
-                                .h(px(2.0))
-                                .rounded_full()
-                                .bg(color(colors.accent)),
-                        )
-                    })
                     .into_any_element();
                 divider.into_iter().chain([entry])
             });
@@ -4209,7 +4229,7 @@ impl CompiApp {
             .flex()
             .items_center()
             .justify_center()
-            .rounded_lg()
+            .rounded(ui_rems(RADIUS_CARD))
             .border_1()
             .border_color(color(colors.border))
             .bg(material_color(colors.background, 1.0))
@@ -4387,12 +4407,12 @@ impl CompiApp {
         let change = div()
             .id((row.row, 1_usize))
             .flex_none()
-            .h(ui_rems(24.0))
+            .h(ui_rems(HEIGHT_CONTROL))
             .px_1p5()
             .flex()
             .items_center()
             .gap_0p5()
-            .rounded(ui_rems(4.0))
+            .rounded(ui_rems(RADIUS_CONTROL))
             .cursor_pointer()
             .text_color(muted)
             .hover(move |style| style.text_color(foreground))
@@ -4401,12 +4421,12 @@ impl CompiApp {
             .child(controls::glyph(IconName::ChevronRight, muted));
         div()
             .min_w_0()
-            .h(ui_rems(38.0))
+            .h(ui_rems(HEIGHT_ROW))
             .px_3()
             .flex()
             .items_center()
             .gap(ui_rems(10.0))
-            .rounded_lg()
+            .rounded(ui_rems(RADIUS_CONTROL))
             .border_1()
             .border_color(color(own.border))
             .bg(material_color(own.background, 1.0))
@@ -4487,7 +4507,7 @@ impl CompiApp {
             .relative()
             .when(row.compact, |slider| slider.w_full())
             .when(!row.compact, |slider| slider.w(ui_rems(180.0)))
-            .h(ui_rems(24.0))
+            .h(ui_rems(HEIGHT_CONTROL))
             .when(enabled, |slider| {
                 slider.cursor(gpui::CursorStyle::ResizeLeftRight)
             })
@@ -4529,7 +4549,7 @@ impl CompiApp {
             .items_center()
             .gap_3()
             .when(row.compact, |control| control.w_full())
-            .when(!enabled, |control| control.opacity(0.45))
+            .when(!enabled, |control| control.opacity(OPACITY_DISABLED))
             .child(
                 controls::highlight(focused, slider, cx)
                     .when(row.compact, |slider| slider.flex_1().min_w_0())
@@ -4817,7 +4837,7 @@ impl CompiApp {
             |agent| {
                 let option = controls::select_option(agent.name()).preview(move |_, _| {
                     gpui::img(super::chat::harness_mark(agent))
-                        .size(ui_rems(14.0))
+                        .size(ui_rems(ICON_MARK))
                         .into_any_element()
                 });
                 if self.chat_agent_installed(agent) {
@@ -5073,7 +5093,7 @@ impl CompiApp {
         let windows_used = self.config.chat_prefer(agent) == Some(AgentSide::Windows);
         let status = match (&self.settings.agent_installs, places) {
             (None, _) => "Looking for it…".to_owned(),
-            (Some(Err(error)), _) => format!("Couldn't look for it: {error}"),
+            (Some(Err(error)), _) => format!("Could not look for it: {error}"),
             (Some(Ok(_)), Some(_)) if both => {
                 "New chats use the one picked, in every folder".to_owned()
             }
@@ -5142,7 +5162,7 @@ impl CompiApp {
                         },
                         colors.muted,
                     ),
-                    Some(Err(error)) => (format!("Couldn't update{named}: {error}"), colors.error),
+                    Some(Err(error)) => (format!("Could not update{named}: {error}"), colors.error),
                 };
                 self.item_detail(text, tint)
             });
@@ -5200,15 +5220,14 @@ impl CompiApp {
                 .children(update_buttons)
                 .into_any_element()
         });
-        let default = (self.config.chat_agent == agent).then(|| {
-            controls::chip("Default", controls::ChipTone::Tint(colors.accent)).into_any_element()
-        });
+        let default = (self.config.chat_agent == agent)
+            .then(|| controls::chip("Default", controls::ChipTone::Neutral).into_any_element());
         settings_card(&colors)
             .child(
                 self.item_card_head(
                     gpui::img(super::chat::harness_mark(agent))
                         .size(ui_rems(AGENT_MARK_SIZE))
-                        .when(missing, |mark| mark.opacity(0.5)),
+                        .when(missing, |mark| mark.opacity(OPACITY_DISABLED)),
                     std::iter::once(div().child(agent.name()).into_any_element()).chain(default),
                     std::iter::once(self.item_detail(status, colors.muted))
                         .chain(updates)
@@ -5253,7 +5272,7 @@ impl CompiApp {
                 let tint = color(self.colors().foreground);
                 let option =
                     controls::select_option(name.to_owned()).preview(move |_, _| match mark {
-                        Some(path) => gpui::img(path).size(ui_rems(14.0)).into_any_element(),
+                        Some(path) => gpui::img(path).size(ui_rems(ICON_MARK)).into_any_element(),
                         None => controls::glyph(IconName::Terminal, tint).into_any_element(),
                     });
                 if let Some(version) = program.as_ref().and_then(|program| program.version.clone())
@@ -5559,8 +5578,8 @@ impl CompiApp {
             (&FocusIndicator::ALL, self.config.focus_indicator),
             |indicator| {
                 controls::select_option(indicator.label()).detail(match indicator {
-                    FocusIndicator::Marker => "A short accent bar on the focused pane",
-                    FocusIndicator::Outline => "An accent outline around the focused pane",
+                    FocusIndicator::Marker => "A thin accent line on the focused pane's top edge",
+                    FocusIndicator::Outline => "A permanent accent outline",
                     FocusIndicator::Dim => "Dim the other panes",
                     FocusIndicator::None => "Show only the cursor",
                 })
@@ -5606,6 +5625,49 @@ impl CompiApp {
         }
         controls::set_spinner_style(style);
         share_config_change(cx, move |config| config.spinner = style);
+    }
+
+    /// Snappy or Off: a segmented switch, as the scope switch is.
+    fn render_motion_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
+        use crate::theme::MotionPreference;
+        let focused = self.settings_focused(row, SettingsAction::Motion);
+        let options = MotionPreference::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(index, motion)| {
+                let row = row.clone();
+                controls::text_button((row.row, index), motion.label())
+                    .selected(self.config.motion == motion)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.focus_settings_control(&row, SettingsAction::Motion);
+                        this.set_motion(motion, cx);
+                        cx.notify();
+                    }))
+            });
+        let switch = controls::highlight(
+            focused,
+            controls::segmented((row.row, 9_usize), options),
+            cx,
+        )
+        .child(self.settings_focus_anchor(focused, cx))
+        .into_any_element();
+        self.settings_row(
+            row.title,
+            row_description(row.row).into(),
+            switch,
+            row.compact,
+        )
+    }
+
+    /// Saves the interface motion and gives it to every window.
+    fn set_motion(&mut self, motion: crate::theme::MotionPreference, cx: &mut Context<Self>) {
+        if let Err(error) = self.config.save_motion(motion) {
+            self.global_error = Some(error);
+            return;
+        }
+        super::motion::set_motion(motion);
+        share_config_change(cx, move |config| config.motion = motion);
+        cx.notify();
     }
 
     /// A size with −, + and Reset, which send `action` with Zoom out, in and reset.
@@ -6350,7 +6412,9 @@ impl CompiApp {
                     .child(self.settings_control(row, SettingsAction::Shortcut(index), button, cx))
                     .into_any_element();
                 let (detail, tint) = match &self.settings.shortcut_notice {
-                    Some((noticed, notice)) if *noticed == index => (notice.clone(), colors.accent),
+                    Some((noticed, notice)) if *noticed == index => {
+                        (notice.clone(), colors.foreground)
+                    }
                     _ => (
                         spec.command.description().unwrap_or_default().to_owned(),
                         colors.muted,
@@ -6424,18 +6488,18 @@ impl CompiApp {
         let colors = *self.colors();
         let mark = div()
             .flex_none()
-            .size(ui_rems(36.0))
+            .size(ui_rems(ITEM_MARK_TILE))
             .flex()
             .items_center()
             .justify_center()
-            .rounded_lg()
+            .rounded(ui_rems(RADIUS_CARD))
             .border_1()
             .border_color(color(colors.border))
             .bg(color(colors.surface))
             .child(
                 controls::glyph(
                     section_icon(section),
-                    color(modal_text_color(colors.accent, &colors)),
+                    color(modal_text_color(colors.muted, &colors)),
                 )
                 .with_size(gpui_component::Size::Medium),
             );
@@ -6461,9 +6525,9 @@ impl CompiApp {
                             .gap(ui_rems(2.0))
                             .child(
                                 div()
-                                    .text_size(ui_rems(20.0))
+                                    .text_size(ui_rems(UI_TITLE_TEXT_SIZE))
                                     .line_height(ui_rems(24.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::MEDIUM)
                                     .child(section.label()),
                             )
                             .child(
@@ -6657,13 +6721,15 @@ impl CompiApp {
         } else {
             let body = if searching && rows.is_empty() {
                 vec![
-                    div()
-                        .text_color(color(modal_text_color(colors.muted, &colors)))
-                        .child(format!(
+                    controls::empty_state(
+                        format!(
                             "No settings match “{}”.",
                             pane.search.read(cx).value().trim()
-                        ))
-                        .into_any_element(),
+                        ),
+                        None,
+                        cx,
+                    )
+                    .into_any_element(),
                 ]
             } else if searching {
                 self.render_settings_cards(&host, &rows, true, stacked, page_width, cx)
@@ -6863,7 +6929,7 @@ impl CompiApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .child("Quick Appearance"),
                     )
                     .children(
@@ -6940,7 +7006,7 @@ pub(super) fn settings_card(colors: &ThemeColors) -> Div {
         .w_full()
         .flex()
         .flex_col()
-        .rounded_lg()
+        .rounded(ui_rems(RADIUS_CARD))
         .border_1()
         .border_color(color(colors.border))
         .bg(color(colors.surface))
@@ -7002,9 +7068,9 @@ pub(super) fn settings_group_label(label: impl Into<SharedString>, colors: &Them
     div()
         .min_w_0()
         .px(ui_rems(2.0))
-        .text_size(ui_rems(11.0))
-        .line_height(ui_rems(14.0))
-        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+        .line_height(ui_rems(16.0))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(color(modal_text_color(colors.muted, colors)))
         .child(SharedString::from(label.to_uppercase()))
 }
@@ -7224,7 +7290,8 @@ mod tests {
                 "metadata-git",
                 "advanced-tab-details",
                 "focus-indicator",
-                "spinner"
+                "spinner",
+                "motion"
             ]
         );
         assert_eq!(ids("   "), ids(""));

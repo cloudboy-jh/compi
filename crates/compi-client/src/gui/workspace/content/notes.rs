@@ -868,7 +868,7 @@ impl CompiApp {
             .child(
                 div()
                     .flex_none()
-                    .h(px(30.0))
+                    .h(px(HEIGHT_TOOLBAR))
                     .px_2()
                     .flex()
                     .items_center()
@@ -948,12 +948,7 @@ impl CompiApp {
                 .child(format!("{title} · {}", hits.len())),
         );
         if let Some(error) = &ui.notes.error {
-            panel = panel.child(
-                div()
-                    .text_size(px(UI_SMALL_TEXT_SIZE))
-                    .text_color(color(colors.error))
-                    .child(error.clone()),
-            );
+            panel = panel.child(controls::inline_error(error.clone(), colors.background, cx));
         }
         if let Some(book) = &ui.notes.notebook {
             for warning in &book.warnings {
@@ -966,17 +961,19 @@ impl CompiApp {
             }
         }
         if ui.notes.request.is_some() {
-            panel = panel.child("Reading notes…");
+            panel = panel.child(controls::empty_state("Reading notes…", None, cx).h_auto());
         } else if hits.is_empty() && ui.notes.error.is_none() {
             panel = panel.child(
-                div()
-                    .text_size(px(UI_SMALL_TEXT_SIZE))
-                    .text_color(color(colors.muted))
-                    .child(if searching {
-                        "No matching notes."
+                controls::empty_state(
+                    if searching {
+                        "No matching notes"
                     } else {
                         "No notes link here yet. Use [[note name]] in another Markdown file."
-                    }),
+                    },
+                    None,
+                    cx,
+                )
+                .h_auto(),
             );
         }
         let pane = pane.clone();
@@ -990,7 +987,7 @@ impl CompiApp {
                             .map(|index| {
                                 let hit = &hits[index];
                                 let (pane, path, line) = (pane.clone(), hit.path.clone(), hit.line);
-                                div().h(px(26.0)).w_full().overflow_hidden().child(
+                                div().h(px(HEIGHT_ROW)).w_full().overflow_hidden().child(
                                     text_button(
                                         ("note-result", index),
                                         format!("{}:{}  {}", file_name(&hit.path), line, hit.text),
@@ -1215,12 +1212,12 @@ impl MarkdownPlugin for BlockPlugin {
                 .p_3()
                 .border_1()
                 .border_color(color(plugin.colors.border))
-                .rounded_sm()
+                .rounded(px(RADIUS_CARD))
                 .bg(color(plugin.colors.surface))
                 .child(
                     div()
                         .mb_2()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .child(title.clone()),
                 )
                 .child(

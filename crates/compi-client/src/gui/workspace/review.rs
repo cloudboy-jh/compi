@@ -23,8 +23,6 @@ use gpui::{AnyElement, ClickEvent, ElementId};
 const REFRESH: Duration = Duration::from_secs(15);
 /// Projects with nothing new get a line each up to this many; more share one line.
 const UP_TO_DATE_LINES: usize = 3;
-/// The agent marks of rows and project lines.
-const MARK_SIZE: f32 = 14.0;
 
 /// One Review pane's client state.
 struct ReviewPane {
@@ -571,7 +569,7 @@ impl CompiApp {
         });
         div()
             .flex_none()
-            .h(px(44.0))
+            .h(px(HEIGHT_TOOLBAR))
             .px_4()
             .flex()
             .items_center()
@@ -582,7 +580,7 @@ impl CompiApp {
             .child(
                 div()
                     .flex_none()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .child("Review"),
             )
             .child(
@@ -599,26 +597,22 @@ impl CompiApp {
     }
 
     /// A centred message in place of the list.
-    fn review_message(&self, title: &'static str, detail: Option<String>) -> AnyElement {
-        let colors = *self.colors();
-        div()
+    fn review_message(
+        &self,
+        title: &'static str,
+        detail: Option<String>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let actions = detail.map(|detail| {
+            div()
+                .max_w(px(480.0))
+                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                .child(detail)
+                .into_any_element()
+        });
+        controls::empty_state(title, actions, cx)
             .flex_1()
             .min_h_0()
-            .p_4()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_1()
-            .text_color(color(modal_text_color(colors.muted, &colors)))
-            .child(div().text_size(ui_rems(UI_BODY_TEXT_SIZE)).child(title))
-            .children(detail.map(|detail| {
-                div()
-                    .max_w(px(480.0))
-                    .text_center()
-                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                    .child(detail)
-            }))
             .into_any_element()
     }
 
@@ -632,8 +626,8 @@ impl CompiApp {
     ) -> AnyElement {
         let Some(reviews) = &pane.reviews else {
             return match &pane.error {
-                Some(error) => self.review_message("Cannot read Review", Some(error.clone())),
-                None => self.review_message("Reading Git history…", None),
+                Some(error) => self.review_message("Cannot read Review", Some(error.clone()), cx),
+                None => self.review_message("Reading Git history…", None, cx),
             };
         };
         let colors = *self.colors();
@@ -652,7 +646,11 @@ impl CompiApp {
             }
         }
         if active.is_empty() && failed.is_empty() {
-            return self.review_message("Nothing new since your last review", pane.error.clone());
+            return self.review_message(
+                "Nothing new since your last review",
+                pane.error.clone(),
+                cx,
+            );
         }
         let commits: usize = active
             .iter()
@@ -683,13 +681,10 @@ impl CompiApp {
                 .children(line_counts(added, removed, &colors))
         });
         let error = pane.error.as_ref().map(|error| {
-            div()
+            controls::inline_error(format!("Not updated: {error}"), colors.background, cx)
                 .flex_none()
                 .px(ui_rems(8.0))
                 .pb(ui_rems(6.0))
-                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                .text_color(color(modal_text_color(colors.error, &colors)))
-                .child(format!("Not updated: {error}"))
         });
         let blocks = active.into_iter().map(|(index, review, history)| {
             self.render_review_project(pane_id, pane, index, review, history, cx)
@@ -733,7 +728,7 @@ impl CompiApp {
             vec![
                 div()
                     .flex_none()
-                    .h(ui_rems(32.0))
+                    .h(ui_rems(HEIGHT_ROW))
                     .px(ui_rems(8.0))
                     .flex()
                     .items_center()
@@ -805,18 +800,18 @@ impl CompiApp {
     fn review_line(&self, project: &Project, rest: AnyElement) -> AnyElement {
         div()
             .flex_none()
-            .h(ui_rems(32.0))
+            .h(ui_rems(HEIGHT_ROW))
             .px(ui_rems(8.0))
             .flex()
             .items_center()
             .gap(ui_rems(8.0))
             .child(div().flex_none().w(px(14.0)))
-            .child(self.project_icon(Some(project), 16.0))
+            .child(self.project_icon(Some(project), ICON_MARK))
             .child(
                 div()
                     .flex_none()
                     .text_size(ui_rems(UI_BODY_TEXT_SIZE))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .child(self.project_name(project)),
             )
             .child(div().flex_1().min_w_0().child(rest))
@@ -833,11 +828,11 @@ impl CompiApp {
         div()
             .id(id)
             .flex_none()
-            .size(px(MARK_SIZE))
+            .size(px(ICON_MARK))
             .child(
                 gpui::img(chat::harness_mark(harness))
                     .flex_none()
-                    .size(px(MARK_SIZE)),
+                    .size(px(ICON_MARK)),
             )
             .tooltip(controls::tooltip(
                 harness.name(),
@@ -892,12 +887,13 @@ impl CompiApp {
         let (fold_pane, fold_project) = (pane_id.clone(), project.clone());
         let line = div()
             .id(("review-project", index))
-            .h(ui_rems(36.0))
+            .h(ui_rems(HEIGHT_ROW))
             .px(ui_rems(8.0))
             .flex()
             .items_center()
             .gap(ui_rems(8.0))
-            .rounded_md()
+            .rounded(ui_rems(RADIUS_CONTROL))
+            .hover(move |style| style.bg(color(colors.surface_hover)))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if let Some(pane) = this.review.panes.get_mut(&fold_pane)
@@ -908,12 +904,12 @@ impl CompiApp {
                 cx.notify();
             }))
             .child(fold_chevron(folded, muted))
-            .child(self.project_icon(Some(project), 16.0))
+            .child(self.project_icon(Some(project), ICON_MARK))
             .child(
                 div()
                     .flex_none()
                     .text_size(ui_rems(UI_BODY_TEXT_SIZE))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .child(self.project_name(project)),
             )
             .child(self.review_branch(history))
@@ -948,7 +944,7 @@ impl CompiApp {
             .flex_none()
             .flex()
             .flex_col()
-            .rounded_md()
+            .rounded(ui_rems(RADIUS_CARD))
             .when(!folded, |block| block.pb_1().bg(color(colors.surface)))
             .child(line)
             .children(rows)
@@ -1032,7 +1028,7 @@ impl CompiApp {
         if history.truncated {
             rows.push(
                 div()
-                    .h(ui_rems(28.0))
+                    .h(ui_rems(HEIGHT_ROW))
                     .px(ui_rems(8.0))
                     .flex()
                     .items_center()
@@ -1055,7 +1051,7 @@ impl CompiApp {
         let muted = color(modal_text_color(colors.muted, &colors));
         div()
             .mx(ui_rems(8.0))
-            .h(ui_rems(28.0))
+            .h(ui_rems(HEIGHT_ROW))
             .flex()
             .items_center()
             .gap(ui_rems(8.0))
@@ -1105,7 +1101,7 @@ impl CompiApp {
         let icon = div()
             .id(("review-commit-icon", row))
             .flex_none()
-            .w(px(16.0))
+            .w(px(ICON_MARK))
             .flex()
             .items_center()
             .justify_center()
@@ -1215,13 +1211,13 @@ fn review_row(id: impl Into<ElementId>, colors: &ThemeColors) -> Stateful<Div> {
     let hover = color(colors.surface_hover);
     div()
         .id(id)
-        .h(ui_rems(30.0))
+        .h(ui_rems(HEIGHT_ROW))
         .mx(ui_rems(4.0))
         .px(ui_rems(4.0))
         .flex()
         .items_center()
         .gap(ui_rems(8.0))
-        .rounded_md()
+        .rounded(ui_rems(RADIUS_CONTROL))
         .cursor_pointer()
         .text_size(ui_rems(UI_BODY_TEXT_SIZE))
         .hover(move |style| style.bg(hover))
@@ -1232,7 +1228,7 @@ fn review_row(id: impl Into<ElementId>, colors: &ThemeColors) -> Stateful<Div> {
 fn row_slot() -> Div {
     div()
         .flex_none()
-        .w(px(16.0))
+        .w(px(ICON_MARK))
         .flex()
         .items_center()
         .justify_center()

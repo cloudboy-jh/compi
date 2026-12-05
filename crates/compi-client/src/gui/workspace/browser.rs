@@ -59,8 +59,6 @@ mod home;
 #[path = "browser_servers.rs"]
 mod servers;
 
-/// The toolbar above the page.
-const TOOLBAR_HEIGHT: f32 = 34.0;
 /// The bar along the toolbar's foot while a page loads.
 const LOADING_BAR_HEIGHT: f32 = 2.0;
 /// Where to get the WebView2 Runtime when it is missing.
@@ -1268,14 +1266,8 @@ impl CompiApp {
             {
                 // Over the failed page, until the new one has content.
                 let opening = view.address();
-                div()
+                controls::empty_state(format!("Opening {opening}…"), None, cx)
                     .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .px_6()
-                    .text_color(color(colors.muted))
-                    .child(format!("Opening {opening}…"))
                     .into_any_element()
             }
             (Some(view), _) if view.signals.failure.borrow().is_some() => {
@@ -1283,7 +1275,7 @@ impl CompiApp {
                 let url = view.signals.url.borrow().clone();
                 let retry = pane_id.clone();
                 self.render_browser_notice(
-                    format!("Couldn't open {url}"),
+                    format!("Could not open {url}"),
                     reason,
                     controls::text_button(
                         SharedString::from(format!("browser-retry-{pane_id}")),
@@ -1298,6 +1290,7 @@ impl CompiApp {
                         cx.notify();
                     }))
                     .into_any_element(),
+                    cx,
                 )
             }
             (Some(view), _) if view.at_home() => self.render_browser_home(pane_id, cx),
@@ -1331,17 +1324,13 @@ impl CompiApp {
                 } else {
                     div().into_any_element()
                 },
+                cx,
             ),
             (None, None) if url.eq_ignore_ascii_case(BrowserContent::BLANK) => {
                 self.render_browser_home(pane_id, cx)
             }
-            (None, None) => div()
+            (None, None) => controls::empty_state("Starting the page…", None, cx)
                 .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(color(colors.muted))
-                .child("Starting the page…")
                 .into_any_element(),
         };
         let key_pane = pane_id.clone();
@@ -1387,12 +1376,9 @@ impl CompiApp {
             .child(self.render_browser_toolbar(pane_id, pane, page, cx))
             .when_some(pane.address_error.clone(), |body, error| {
                 body.child(
-                    div()
+                    controls::inline_error(error, colors.background, cx)
                         .px_3()
-                        .py_1()
-                        .text_size(px(UI_SMALL_TEXT_SIZE))
-                        .text_color(color(colors.error))
-                        .child(error),
+                        .py_1(),
                 )
             })
             .child(body)
@@ -1423,7 +1409,7 @@ impl CompiApp {
         };
         div()
             .relative()
-            .h(px(TOOLBAR_HEIGHT))
+            .h(px(HEIGHT_TOOLBAR))
             .flex_none()
             .px_2()
             .flex()
@@ -1476,31 +1462,30 @@ impl CompiApp {
         title: String,
         detail: String,
         action: AnyElement,
+        cx: &App,
     ) -> AnyElement {
         let colors = *self.colors();
-        div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .px_6()
-            .text_center()
-            .child(
-                gpui_component::Icon::new(IconName::TriangleAlert)
-                    .size(px(24.0))
-                    .text_color(color(colors.error)),
-            )
-            .child(div().text_size(px(UI_BODY_TEXT_SIZE)).child(title))
-            .child(
+        controls::empty_state(
+            title,
+            Some(
                 div()
-                    .text_size(px(UI_SMALL_TEXT_SIZE))
-                    .text_color(color(colors.muted))
-                    .child(detail),
-            )
-            .child(action)
-            .into_any_element()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(UI_MICRO_TEXT_SIZE))
+                            .text_color(color(colors.muted))
+                            .child(detail),
+                    )
+                    .child(action)
+                    .into_any_element(),
+            ),
+            cx,
+        )
+        .flex_1()
+        .into_any_element()
     }
 
     /// Records float `index`'s frame where it is painted, then re-clips every page: pages

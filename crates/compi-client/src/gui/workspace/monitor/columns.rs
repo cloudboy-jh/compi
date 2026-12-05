@@ -121,12 +121,12 @@ impl CompiApp {
             .relative()
             .gap_1()
             .cursor_pointer()
-            .rounded_sm()
+            .rounded(px(RADIUS_CONTROL))
             .hover(move |style| style.bg(color(colors.surface_hover)))
-            .when(sorted, |cell| cell.font_weight(FontWeight::SEMIBOLD))
-            .when(held, |cell| cell.bg(color(colors.surface_hover)))
-            .when(lands_before, |cell| cell.border_l_2().border_color(accent))
-            .when(lands_after, |cell| cell.border_r_2().border_color(accent))
+            .when(sorted, |cell| cell.font_weight(FontWeight::MEDIUM))
+            .when(held, |cell| cell.bg(color(colors.pressed)))
+            .when(lands_before, |cell| cell.border_l_1().border_color(accent))
+            .when(lands_after, |cell| cell.border_r_1().border_color(accent))
             .children(before)
             .child(column.label())
             .children(after)
@@ -146,7 +146,7 @@ impl CompiApp {
                         .right_0()
                         .w(px(SEAM_WIDTH))
                         .cursor_col_resize()
-                        .hover(move |style| style.bg(accent.opacity(0.4)))
+                        .hover(move |style| style.bg(color(colors.pressed)))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {

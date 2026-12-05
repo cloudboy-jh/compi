@@ -315,7 +315,7 @@ pub(super) fn choices(query: &str, scope: Option<Scope>, sources: &Sources) -> V
                     .then(|| "Type to search this folder's files".to_owned()),
             ),
             Files::Searching => (Vec::new(), Some("Searching files…".to_owned())),
-            Files::Failed(error) => (Vec::new(), Some(format!("Cannot search files: {error}"))),
+            Files::Failed(error) => (Vec::new(), Some(format!("Could not search files: {error}"))),
             Files::Found(hits) => {
                 let rows: Vec<Row> = hits
                     .iter()
@@ -370,7 +370,9 @@ fn project_file_rows(query: &str, files: ProjectFiles) -> (Vec<Row>, Option<Stri
             (rows, note)
         }
         ProjectFiles::Searching => (Vec::new(), Some("Searching files…".to_owned())),
-        ProjectFiles::Failed(error) => (Vec::new(), Some(format!("Cannot search files: {error}"))),
+        ProjectFiles::Failed(error) => {
+            (Vec::new(), Some(format!("Could not search files: {error}")))
+        }
         ProjectFiles::Found { hits, indexing } => {
             let rows = rows(hits);
             let note = if indexing {
@@ -392,7 +394,7 @@ fn thread_rows(query: &str, scoped: bool, sources: &Sources) -> (Vec<Row>, Optio
         Threads::Failed(error) => {
             return (
                 Vec::new(),
-                scoped.then(|| format!("Cannot list threads: {error}")),
+                scoped.then(|| format!("Could not list threads: {error}")),
             );
         }
         Threads::Listed(threads) => threads,
@@ -660,7 +662,7 @@ impl CompiApp {
                 match deleted {
                     Ok(()) => this.finish_thread_deleted(&chat, cx),
                     Err(error) => {
-                        this.global_error = Some(format!("Cannot delete the thread: {error}"));
+                        this.global_error = Some(format!("Could not delete the thread: {error}"));
                     }
                 }
                 cx.notify();
@@ -1634,7 +1636,7 @@ mod tests {
         assert_eq!(note("", Threads::Listing), "Listing threads…");
         assert_eq!(
             note("", Threads::Failed("daemon gone")),
-            "Cannot list threads: daemon gone"
+            "Could not list threads: daemon gone"
         );
     }
 
@@ -1724,7 +1726,7 @@ mod tests {
         );
         assert_eq!(
             scoped("gui", ProjectFiles::Failed("gone")).1.as_deref(),
-            Some("Cannot search files: gone")
+            Some("Could not search files: gone")
         );
         // A file hit opens the file; other scopes and the full list leave project files out.
         let groups = choices(

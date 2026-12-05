@@ -31,12 +31,12 @@ const SWAP_SHARE: f32 = 0.3;
 const SWAP_MAX: f32 = 160.0;
 /// How long the pointer rests on a tab before the drag switches to it.
 const SPRING_LOAD_DELAY: Duration = Duration::from_millis(400);
-/// How long the drag card takes to lift off at pickup.
-const PICKUP_DURATION: Duration = Duration::from_millis(120);
 /// How far the drag card rises as it lifts.
 const PICKUP_RISE: f32 = 6.0;
-/// The accent fill of the zone under the pointer.
-const ZONE_FILL_ALPHA: f32 = 0.16;
+/// The accent fill of the zone under the pointer, and of any other active drop target.
+pub(super) const ZONE_FILL_ALPHA: f32 = 0.16;
+/// The veil over a moved pane's spot: the terminal background at this opacity.
+const MOVED_PANE_VEIL: f32 = 0.6;
 /// Numbers each pickup, so the drag card's lift plays once per drag.
 static NEXT_PICKUP: AtomicU64 = AtomicU64::new(0);
 
@@ -682,7 +682,7 @@ impl CompiApp {
         }
         pane.child(div().absolute().inset_0().bg(material_color(
             self.terminal_theme.terminal().background,
-            0.6,
+            MOVED_PANE_VEIL,
         )))
     }
 
@@ -732,9 +732,9 @@ impl CompiApp {
                 .inset_0()
                 .child(
                     place(zone)
-                        .when(swapping, |zone| zone.rounded_md())
+                        .when(swapping, |zone| zone.rounded(px(RADIUS_CARD)))
                         .when(!swapping, |zone| zone.rounded(px(radius)))
-                        .border_2()
+                        .border_1()
                         .border_color(accent)
                         .bg(accent.opacity(ZONE_FILL_ALPHA))
                         .when(swapping, |zone| {
@@ -765,24 +765,24 @@ impl CompiApp {
             .max_w(px(280.0))
             .px_3()
             .py_2()
-            .rounded_md()
-            .shadow_xl()
+            .rounded(px(RADIUS_CARD))
+            .shadow(island_shadow(true))
             .bg(color(colors.surface))
             .border_1()
-            .border_color(color(colors.accent))
+            .border_color(color(colors.border))
             .text_size(px(UI_SMALL_TEXT_SIZE))
             .text_color(color(colors.foreground))
             .overflow_hidden()
             .whitespace_nowrap()
             .text_ellipsis()
             .child(title);
-        if *focus::REDUCED_MOTION {
+        if motion::reduced() {
             return Some(card.into_any_element());
         }
         Some(
             card.with_animation(
                 ("pane-drag-card", drag.pickup as usize),
-                Animation::new(PICKUP_DURATION).with_easing(ease_out_quint()),
+                Animation::new(motion::TRANSITION).with_easing(ease_out_quint()),
                 move |card, progress| {
                     card.opacity(0.4 + 0.6 * progress)
                         .top(top + px(PICKUP_RISE * (1.0 - progress)))

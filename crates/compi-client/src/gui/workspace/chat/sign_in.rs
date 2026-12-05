@@ -347,7 +347,7 @@ fn identity_row(
                         .child(
                             div()
                                 .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(color(colors.foreground))
                                 .child(title),
                         )
@@ -551,7 +551,7 @@ impl CompiApp {
                     }))
                     .into_any_element();
                 (
-                    format!("Couldn't update {agent}"),
+                    format!("Could not update {agent}"),
                     message.clone(),
                     vec![retry, dismiss],
                 )
@@ -608,7 +608,7 @@ impl CompiApp {
                     .child(
                         div()
                             .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(color(colors.foreground))
                             .child("Model providers"),
                     )
@@ -628,21 +628,16 @@ impl CompiApp {
                     .child(refresh)
                     .child(close),
             );
-        let body =
-            match &state.providers {
-                None => div()
-                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                    .text_color(muted)
-                    .child(format!("Asking {agent}…"))
-                    .into_any_element(),
-                Some(providers) if providers.is_empty() => div()
-                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                    .text_color(muted)
-                    .child(format!(
-                        "{agent} lists no providers. Sign in with /login and a provider's name."
-                    ))
-                    .into_any_element(),
-                Some(providers) => div()
+        let body = match &state.providers {
+            None => controls::empty_state(format!("Asking {agent}…"), None, cx).into_any_element(),
+            Some(providers) if providers.is_empty() => controls::empty_state(
+                format!("{agent} lists no providers. Sign in with /login and a provider's name."),
+                None,
+                cx,
+            )
+            .into_any_element(),
+            Some(providers) => {
+                div()
                     .id("chat-providers-list")
                     .max_h(ui_rems(280.0))
                     .overflow_y_scroll()
@@ -651,8 +646,9 @@ impl CompiApp {
                     .children(providers.iter().enumerate().map(|(index, provider)| {
                         self.render_provider_row(chat, index, provider, cx)
                     }))
-                    .into_any_element(),
-            };
+                    .into_any_element()
+            }
+        };
         Some(
             div()
                 .flex_none()
@@ -663,7 +659,7 @@ impl CompiApp {
                 .gap_2()
                 .px_3()
                 .py_2()
-                .rounded(ui_rems(8.0))
+                .rounded(ui_rems(RADIUS_CARD))
                 .border_1()
                 .border_color(color(colors.border))
                 .bg(color(colors.surface))
@@ -751,7 +747,8 @@ impl CompiApp {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .pl(ui_rems(26.0))
+                        // Under the name, past the provider's mark and the gap after it.
+                        .pl_6()
                         .pt_1()
                         .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                         .text_color(muted)
@@ -811,13 +808,9 @@ impl CompiApp {
             .flex_col()
             .px_3()
             .py_2()
-            .rounded(ui_rems(8.0))
+            .rounded(ui_rems(RADIUS_CARD))
             .border_1()
-            .border_color(if provider.is_some() {
-                color(colors.border)
-            } else {
-                color(colors.accent).opacity(0.5)
-            })
+            .border_color(color(colors.border))
             .bg(color(colors.surface))
             .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
             .child(identity_row(&colors, provider, title, status, buttons))

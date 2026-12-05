@@ -286,24 +286,21 @@ impl CompiApp {
                     .items_center()
                     .gap_2p5()
                     .px_2()
-                    .rounded(ui_rems(8.0))
+                    .rounded(ui_rems(RADIUS_CONTROL))
                     .cursor_pointer()
-                    .hover(move |style| {
-                        style.bg(color(blend_rgb(colors.surface, colors.foreground, 0.06)))
-                    })
+                    .hover(move |style| style.bg(color(colors.surface_hover)))
                     // Before the first message, the thread can start in another project.
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         this.open_draft_project_menu(&menu_chat, event.position(), window, cx);
                         cx.stop_propagation();
                     }))
-                    .child(self.project_icon(Some(&project), 28.0))
+                    .child(self.project_icon(Some(&project), ICON_MARK))
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(ui_rems(26.0))
-                            .line_height(ui_rems(32.0))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(ui_rems(UI_TITLE_TEXT_SIZE))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(color(colors.foreground))
                             .child(name),
                     )
@@ -411,16 +408,16 @@ impl CompiApp {
                 let id = chat.id.clone();
                 div()
                     .id(("chat-open-instead", index))
-                    .h(ui_rems(32.0))
+                    .h(ui_rems(HEIGHT_ROW))
                     .px(ui_rems(10.0))
                     .flex()
                     .items_center()
                     .gap(ui_rems(10.0))
-                    .rounded(ui_rems(8.0))
-                    .text_size(ui_rems(UI_BODY_TEXT_SIZE))
+                    .rounded(ui_rems(RADIUS_CONTROL))
+                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                     .text_color(muted)
                     .when(unavailable, |row| {
-                        row.opacity(0.5).tooltip(controls::tooltip(
+                        row.opacity(OPACITY_DISABLED).tooltip(controls::tooltip(
                             choice.label(),
                             Some("This folder is not in a Git repository".into()),
                             None,
@@ -434,10 +431,7 @@ impl CompiApp {
                                 cx.notify();
                             }))
                     })
-                    .child(
-                        controls::glyph(choice.icon(), muted)
-                            .with_size(gpui_component::Size::Small),
-                    )
+                    .child(controls::glyph(choice.icon(), muted))
                     .child(div().flex_1().min_w_0().truncate().child(choice.label()))
             });
         div()
@@ -1001,7 +995,7 @@ impl CompiApp {
                         .right(px(4.0))
                         .invisible()
                         .group_hover(corner, |style| style.visible())
-                        .rounded(ui_rems(6.0))
+                        .rounded(ui_rems(RADIUS_CONTROL))
                         .border_1()
                         .border_color(color(colors.border))
                         .bg(color(colors.surface))
@@ -1424,7 +1418,7 @@ impl CompiApp {
                 .flex()
                 .items_center()
                 .gap_3()
-                .rounded_md()
+                .rounded(ui_rems(RADIUS_CARD))
                 .border_1()
                 .border_color(color(colors.border))
                 .bg(color(colors.surface))

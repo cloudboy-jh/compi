@@ -25,7 +25,9 @@ mod model_icons;
 mod open_with;
 mod os_notifications;
 mod project_icon;
+mod tokens;
 use lifecycle::PaneError;
+use tokens::*;
 mod workspace;
 use crate::typography::TerminalTypography;
 use crate::viewport::{
@@ -97,10 +99,6 @@ const TITLEBAR_BRAND_WIDTH: f32 = 80.0;
 const TITLEBAR_TRAFFIC_LIGHT_INSET: f32 = 0.0;
 #[cfg(target_os = "macos")]
 const TITLEBAR_TRAFFIC_LIGHT_INSET: f32 = 78.0;
-const UI_BODY_TEXT_SIZE: f32 = 14.0;
-const UI_SMALL_TEXT_SIZE: f32 = 13.0;
-const UI_MICRO_TEXT_SIZE: f32 = 12.0;
-const UI_SMALL_LINE_HEIGHT: f32 = 18.0;
 const TAB_DRAG_THRESHOLD: f32 = 4.0;
 const TERMINAL_PADDING: f32 = 8.0;
 const UI_EVENT_BUDGET: Duration = Duration::from_millis(1);
@@ -114,6 +112,8 @@ const DEFAULT_REM: f32 = 16.0;
 fn ui_rems(size: f32) -> gpui::Rems {
     gpui::rems(size / DEFAULT_REM)
 }
+
+use crate::color_math::{blend_rgb, composite_rgb, relative_luminance};
 
 /// `open`: a file or folder the system asked to open, shown in the first window.
 pub fn run(
@@ -1811,11 +1811,8 @@ fn chrome_icon(icon: ChromeIcon, tint: Hsla) -> impl IntoElement {
             }
         },
     )
-    .size(px(if matches!(icon, ChromeIcon::Mark) {
-        20.0
-    } else {
-        16.0
-    }))
+    // The glyphs are drawn on a 16 px grid; the brand mark is a mark.
+    .size(px(ICON_MARK))
 }
 
 fn window_control(
@@ -2768,98 +2765,9 @@ fn modal_text_color(preferred: u32, colors: &ThemeColors) -> u32 {
 }
 
 fn ui_text_color_for(preferred: u32, backgrounds: &[u32]) -> u32 {
-    if backgrounds
-        .iter()
-        .all(|background| contrast_ratio(preferred, *background) >= 4.5)
-    {
-        return preferred;
-    }
-    let black = 0x000000;
-    let white = 0xffffff;
-    let minimum_contrast = |candidate| {
-        backgrounds
-            .iter()
-            .map(|background| contrast_ratio(candidate, *background))
-            .fold(f32::INFINITY, f32::min)
-    };
-    let target = if minimum_contrast(black) >= minimum_contrast(white) {
-        black
-    } else {
-        white
-    };
-    let mut low = 0.0;
-    let mut high = 1.0;
-    for _ in 0..12 {
-        let middle = (low + high) / 2.0;
-        if minimum_contrast(blend_rgb(preferred, target, middle)) >= 4.5 {
-            high = middle;
-        } else {
-            low = middle;
-        }
-    }
-    blend_rgb(preferred, target, high)
+    crate::color_math::readable(preferred, backgrounds, 4.5)
 }
 
-fn blend_rgb(from: u32, to: u32, amount: f32) -> u32 {
-    let amount = amount.clamp(0.0, 1.0);
-    let channel = |shift: u32| {
-        let from = ((from >> shift) & 0xff_u32) as f32;
-        let to = ((to >> shift) & 0xff_u32) as f32;
-        (from + (to - from) * amount).round() as u32
-    };
-    // Interpolating inverse alpha is equivalent to interpolating alpha. Opaque RGB is unchanged.
-    (channel(24) << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0)
-}
-
-fn contrast_ratio(first: u32, second: u32) -> f32 {
-    let contrast_over = |backdrop| {
-        let background = composite_rgb(second, backdrop);
-        let first = relative_luminance(composite_rgb(first, background));
-        let second = relative_luminance(background);
-        let (lighter, darker) = if first >= second {
-            (first, second)
-        } else {
-            (second, first)
-        };
-        (lighter + 0.05) / (darker + 0.05)
-    };
-    let on_black = contrast_over(0x000000);
-    if second >> 24 == 0 {
-        on_black
-    } else {
-        // A translucent surface has no known desktop backdrop. Check both light and dark
-        // backdrops rather than silently assessing its uncomposited RGB as an opaque surface.
-        on_black.min(contrast_over(0xffffff))
-    }
-}
-
-fn composite_rgb(foreground: u32, opaque_background: u32) -> u32 {
-    let inverse_alpha = foreground >> 24;
-    if inverse_alpha == 0 {
-        return foreground & 0x00ff_ffff;
-    }
-    if inverse_alpha == 255 {
-        return opaque_background & 0x00ff_ffff;
-    }
-    let alpha = (255 - inverse_alpha) as f32 / 255.0;
-    blend_rgb(
-        opaque_background & 0x00ff_ffff,
-        foreground & 0x00ff_ffff,
-        alpha,
-    )
-}
-
-fn relative_luminance(value: u32) -> f32 {
-    let channel = |shift: u32| {
-        let value = ((value >> shift) & 0xff_u32) as f32 / 255.0;
-        if value <= 0.04045 {
-            value / 12.92
-        } else {
-            ((value + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
-}
 #[cfg(windows)]
 fn active_keypad_key() -> Option<KeypadKey> {
     [
@@ -3483,6 +3391,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::color_math::contrast_ratio;
     use crate::theme::ThemePreset;
     #[test]
     fn starts_tab_drag_only_after_crossing_threshold() {
@@ -3561,16 +3470,6 @@ mod tests {
         );
         assert_eq!(material_color(0xff123456, 0.6).a, 0.0);
         assert_eq!(material_color(0x123456, 0.6), color(0x123456).opacity(0.6));
-    }
-
-    #[test]
-    fn blends_preserve_alpha_and_contrast_uses_visible_colors() {
-        assert_eq!(blend_rgb(0xff000000, 0xffffff, 0.5), 0x80808080);
-        assert_eq!(blend_rgb(0x000000, 0xffffff, 0.5), 0x808080);
-        assert_eq!(contrast_ratio(0xff000000, 0xffffff), 1.0);
-        assert_eq!(contrast_ratio(0x000000, 0xffffffff), 1.0);
-        assert!((contrast_ratio(0x000000, 0xffffff) - 21.0).abs() < 0.00001);
-        assert!(contrast_ratio(0x80000000, 0xffffff) < contrast_ratio(0x000000, 0xffffff));
     }
 
     #[test]

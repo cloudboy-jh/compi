@@ -17,16 +17,10 @@ use gpui::{HighlightStyle, StyledText, img};
 
 /// Padding around a preview's drawing.
 const STAGE_PADDING: f32 = 14.0;
-/// The corner radius of the frame, and of the panes and boxes drawn in it.
-const PREVIEW_RADIUS: f32 = 8.0;
-/// The gap between drawn tabs, panes and alerts.
-const PREVIEW_GAP: f32 = 8.0;
-/// The height of a drawn tab.
-const TAB_HEIGHT: f32 = 26.0;
+/// The gap between drawn tabs, panes and alerts: the workspace's gutter.
+const PREVIEW_GAP: f32 = 4.0;
 /// The height of General's drawn panes under the tabs.
 const PANE_HEIGHT: f32 = 118.0;
-/// The side of an agent's mark in a drawn tab or bubble.
-const MARK_SIZE: f32 = 14.0;
 /// The side of a drawn message's avatar.
 const AVATAR_SIZE: f32 = 20.0;
 /// The width of a drawn alert, as `render_toasts` draws a toast.
@@ -137,7 +131,7 @@ impl Caption {
                 font_weight: Some(FontWeight::MEDIUM),
                 ..Default::default()
             },
-            separator: color(modal_text_color(colors.muted, colors)).opacity(0.6),
+            separator: color(modal_text_color(colors.muted, colors)),
         }
     }
 
@@ -159,14 +153,6 @@ impl Caption {
         self.runs.tinted("  ·  ", tint);
         self
     }
-}
-
-/// The preview's backdrop: the app background a shade darker, so the drawing sits below
-/// the cards around it.
-fn stage_color(colors: &ThemeColors) -> Hsla {
-    let background = colors.background & 0x00ff_ffff;
-    let dark = relative_luminance(background) < 0.2;
-    color(blend_rgb(background, 0, if dark { 0.25 } else { 0.04 }))
 }
 
 /// An agent's mark, `size` pixels square.
@@ -197,10 +183,10 @@ impl CompiApp {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .rounded(ui_rems(PREVIEW_RADIUS))
+                .rounded(ui_rems(RADIUS_CARD))
                 .border_1()
                 .border_color(color(colors.border))
-                .bg(stage_color(&colors))
+                .bg(color(colors.background))
                 .child(stage)
                 .child(
                     div()
@@ -208,7 +194,7 @@ impl CompiApp {
                         .min_w_0()
                         .px(ui_rems(STAGE_PADDING))
                         .py(ui_rems(9.0))
-                        .rounded_b(ui_rems(PREVIEW_RADIUS - 1.0))
+                        .rounded_b(ui_rems(RADIUS_CARD - 1.0))
                         .border_t_1()
                         .border_color(color(colors.border))
                         .bg(color(colors.surface))
@@ -227,7 +213,7 @@ impl CompiApp {
         let colors = *self.colors();
         let foreground = color(colors.foreground);
         let muted = color(modal_text_color(colors.muted, &colors));
-        let accent = color(colors.accent);
+        let selected = color(colors.selected);
         let new_tab = self.config.new_tab.unwrap_or_default();
         let agent = self.config.chat_agent;
         let windows_shell = cfg!(windows)
@@ -249,7 +235,7 @@ impl CompiApp {
                 .drawn_tab(TabLook::New)
                 .child(controls::glyph(IconName::MessageSquare, foreground))
                 .child("New thread ·")
-                .child(agent_mark(agent, MARK_SIZE))
+                .child(agent_mark(agent, ICON_MARK))
                 .child(agent.name()),
             NewTab::Terminal => self
                 .drawn_tab(TabLook::New)
@@ -258,13 +244,13 @@ impl CompiApp {
         };
         let plus = div()
             .flex_none()
-            .size(ui_rems(24.0))
+            .size(ui_rems(HEIGHT_CONTROL))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(ui_rems(6.0))
-            .bg(accent.opacity(0.15))
-            .child(controls::glyph(IconName::Plus, accent));
+            .rounded(ui_rems(RADIUS_CONTROL))
+            .bg(selected)
+            .child(controls::glyph(IconName::Plus, foreground));
         let strip = div()
             .min_w_0()
             .flex()
@@ -325,7 +311,7 @@ impl CompiApp {
         let colors = *self.colors();
         let foreground = color(colors.foreground);
         let muted = color(modal_text_color(colors.muted, &colors));
-        let accent = color(colors.accent);
+        let surface = color(colors.surface);
         let border = color(colors.border);
         let agent = self.config.chat_agent;
 
@@ -343,10 +329,10 @@ impl CompiApp {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(ui_rems(5.0))
+            .rounded(ui_rems(RADIUS_CONTROL))
             .bg(color(colors.surface_hover))
             .text_color(foreground)
-            .text_size(ui_rems(10.0))
+            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
             .font_weight(FontWeight::BOLD)
             .child(USER_INITIAL.as_str())
             .into_any_element();
@@ -366,7 +352,11 @@ impl CompiApp {
                     .items_center()
                     .gap_2()
                     .text_color(muted)
-                    .child(controls::spinner_still(self.config.spinner, accent, 12.0))
+                    .child(controls::spinner_still(
+                        self.config.spinner,
+                        muted,
+                        ICON_GLYPH,
+                    ))
                     .child("Working · 42s"),
             )
             .child(
@@ -375,7 +365,7 @@ impl CompiApp {
                         .flex_none()
                         .px(ui_rems(8.0))
                         .py(ui_rems(3.0))
-                        .rounded(ui_rems(6.0))
+                        .rounded(ui_rems(RADIUS_CONTROL))
                         .border_1()
                         .border_color(border)
                         .whitespace_nowrap()
@@ -394,10 +384,10 @@ impl CompiApp {
             div()
                 .flex_none()
                 .px(ui_rems(5.0))
-                .rounded(ui_rems(4.0))
+                .rounded(ui_rems(RADIUS_CONTROL))
                 .border_1()
                 .border_color(border)
-                .text_size(ui_rems(11.0))
+                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                 .line_height(ui_rems(16.0))
                 .text_color(foreground)
                 .child(key)
@@ -412,7 +402,7 @@ impl CompiApp {
                 .child(text)
         };
         let mut enter = Runs::default();
-        enter.tinted(verb, accent);
+        enter.tinted(verb, foreground);
         enter.plain(rest);
         let mut other = Runs::default();
         other.plain(other_verb);
@@ -424,10 +414,10 @@ impl CompiApp {
             .gap(ui_rems(8.0))
             .px(ui_rems(12.0))
             .py(ui_rems(10.0))
-            .rounded(ui_rems(10.0))
+            .rounded(ui_rems(RADIUS_CARD))
             .border_1()
-            .border_color(accent)
-            .bg(accent.opacity(0.06))
+            .border_color(border)
+            .bg(surface)
             .child(
                 div()
                     .flex()
@@ -440,7 +430,7 @@ impl CompiApp {
                             .ml(ui_rems(1.0))
                             .w(ui_rems(1.0))
                             .h(ui_rems(14.0))
-                            .bg(accent),
+                            .bg(foreground),
                     ),
             )
             .child(
@@ -606,30 +596,30 @@ impl CompiApp {
     /// A tab chip in a preview's window; its icon and label are its children.
     fn drawn_tab(&self, look: TabLook) -> Div {
         let colors = *self.colors();
-        let accent = color(colors.accent);
+        let border = color(colors.border);
         let tab = div()
             .flex_none()
-            .h(ui_rems(TAB_HEIGHT))
+            .h(ui_rems(HEIGHT_CONTROL))
             .px(ui_rems(10.0))
             .flex()
             .items_center()
             .gap(ui_rems(6.0))
-            .rounded(ui_rems(6.0))
+            .rounded(ui_rems(RADIUS_CONTROL))
             .border_1()
             .whitespace_nowrap()
             .text_size(ui_rems(UI_MICRO_TEXT_SIZE));
         match look {
             TabLook::Current => tab
-                .border_color(color(colors.border))
-                .bg(color(colors.surface))
+                .border_color(border)
+                .bg(color(colors.selected))
                 .text_color(color(colors.foreground)),
             TabLook::Other => tab
-                .border_color(color(colors.border).opacity(0.0))
+                .border_color(gpui::transparent_black())
                 .text_color(color(modal_text_color(colors.muted, &colors))),
             TabLook::New => tab
                 .border_dashed()
-                .border_color(accent)
-                .bg(accent.opacity(0.08))
+                .border_color(border)
+                .bg(color(colors.surface_hover))
                 .text_color(color(colors.foreground)),
         }
     }
@@ -647,7 +637,7 @@ impl CompiApp {
             .gap(ui_rems(6.0))
             .px(ui_rems(12.0))
             .py(ui_rems(10.0))
-            .rounded_t(ui_rems(PREVIEW_RADIUS))
+            .rounded_t(ui_rems(RADIUS_CARD))
             .border_t_1()
             .border_l_1()
             .border_r_1()
@@ -662,8 +652,8 @@ impl CompiApp {
             .overflow_hidden()
             .text_ellipsis()
             .whitespace_nowrap()
-            .text_size(ui_rems(11.0))
-            .line_height(ui_rems(14.0))
+            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+            .line_height(ui_rems(16.0))
             .text_color(tint)
             .child(text.into())
     }
@@ -695,7 +685,7 @@ impl CompiApp {
             .text_color(foreground)
             .child(Self::drawn_pane_heading(
                 shell.folder(),
-                foreground.opacity(0.5),
+                foreground.opacity(OPACITY_DISABLED),
             ))
             .child(
                 div()
@@ -704,7 +694,7 @@ impl CompiApp {
                     .gap(ui_rems(7.0))
                     .whitespace_nowrap()
                     .font(self.typography.font.clone())
-                    .text_size(ui_rems(12.0))
+                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                     .line_height(ui_rems(18.0))
                     .child(prompt.into_text())
                     .child(
@@ -737,13 +727,13 @@ impl CompiApp {
                         .gap(ui_rems(6.0))
                         .px(ui_rems(9.0))
                         .py(ui_rems(4.0))
-                        .rounded(ui_rems(PREVIEW_RADIUS))
+                        .rounded(ui_rems(RADIUS_CONTROL))
                         .border_1()
                         .border_color(border)
                         .bg(color(colors.surface))
                         .text_color(color(colors.foreground))
                         .whitespace_nowrap()
-                        .child(agent_mark(agent, MARK_SIZE))
+                        .child(agent_mark(agent, ICON_MARK))
                         .child(format!("{} is ready", agent.name())),
                 ),
             )
@@ -755,7 +745,7 @@ impl CompiApp {
                     .gap_2()
                     .px(ui_rems(9.0))
                     .py(ui_rems(5.0))
-                    .rounded(ui_rems(PREVIEW_RADIUS))
+                    .rounded(ui_rems(RADIUS_CARD))
                     .border_1()
                     .border_color(border)
                     .text_color(muted)
@@ -788,7 +778,7 @@ impl CompiApp {
             .flex()
             .items_start()
             .gap_2()
-            .rounded_md()
+            .rounded(ui_rems(RADIUS_CARD))
             .border_1()
             .border_color(color(colors.border))
             .bg(color(colors.surface))
@@ -796,7 +786,7 @@ impl CompiApp {
             .text_color(color(colors.foreground))
             .child(
                 gpui_component::Icon::new(icon)
-                    .size(ui_rems(16.0))
+                    .size(ui_rems(ICON_MARK))
                     .text_color(tint),
             )
             .child(
@@ -847,7 +837,7 @@ impl CompiApp {
             .flex()
             .flex_col()
             .gap(ui_rems(2.0))
-            .rounded(ui_rems(PREVIEW_RADIUS))
+            .rounded(ui_rems(RADIUS_CARD))
             .border_1()
             .border_color(color(colors.border))
             .bg(color(colors.surface_hover))

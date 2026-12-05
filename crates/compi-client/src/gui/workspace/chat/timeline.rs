@@ -1,6 +1,6 @@
 //! How the transcript folds, after T3 Code's timeline (behaviour only; the rows keep
-//! Compi's look). A settled turn's work before its last reply folds into one "Worked
-//! for 2m" line; two or more calls in a row fold under one line naming what they did
+//! Compi's look). A settled turn's work before its last reply folds into one "Worked ·
+//! 2m" line; two or more calls in a row fold under one line naming what they did
 //! ("Ran 2 commands, edited 3 files"). While a turn runs, its runs of calls show only
 //! their latest. A turn's calls that started sub-agents show as one card, unfolded
 //! while any agent runs. Nothing that failed, waits on the reader or has sub-agents
@@ -241,18 +241,14 @@ fn prompt_span(entries: &[ChatEntry], turn: &Range<usize>) -> Option<(u64, u64)>
     }
 }
 
-/// "Worked for 2m 10s", or "Stopped after 40s" when the reader stopped the turn: from
-/// its prompt to its end. A turn a resumed session replays has no times, so it reads
-/// "Worked" (or "Stopped").
+/// "Worked · 2m 10s", or "Stopped · 40s" when the reader stopped the turn: from its
+/// prompt to its end, as the running turn's "Working · 21s" reads. A turn a resumed
+/// session replays has no times, so it reads "Worked" (or "Stopped").
 fn fold_label(stopped: bool, prompt: Option<(u64, u64)>) -> String {
-    match (
-        prompt.map(|(start, end)| end.saturating_sub(start)),
-        stopped,
-    ) {
-        (Some(ms), true) => format!("Stopped after {}", duration_label(ms)),
-        (Some(ms), false) => format!("Worked for {}", duration_label(ms)),
-        (None, true) => "Stopped".to_owned(),
-        (None, false) => "Worked".to_owned(),
+    let verb = if stopped { "Stopped" } else { "Worked" };
+    match prompt.map(|(start, end)| end.saturating_sub(start)) {
+        Some(ms) => format!("{verb} · {}", duration_label(ms)),
+        None => verb.to_owned(),
     }
 }
 
@@ -476,7 +472,7 @@ mod tests {
         let plan = plan(&entries, false, None, &Unfolded::default());
         assert_eq!(
             plan[1].fold.as_ref().map(|fold| fold.label.as_str()),
-            Some("Worked for 15s")
+            Some("Worked · 15s")
         );
     }
 

@@ -14,13 +14,8 @@ const FILE_SEARCH_DELAY: Duration = Duration::from_millis(150);
 const MAX_COMPLETIONS: usize = 50;
 /// The settings the model picker holds, by category; the rest go under More.
 const PICKER_SETTINGS: [&str; 3] = ["model", "thought_level", "mode"];
-/// The composer card's corner radius.
-const CARD_RADIUS: f32 = 10.0;
-/// A draft pane's composer card: rounder, and its field two lines tall.
-const DRAFT_CARD_RADIUS: f32 = 14.0;
+/// A draft pane's composer field: two lines tall.
 const DRAFT_FIELD_HEIGHT: f32 = 60.0;
-/// The harness's mark in the empty draft.
-const MARK_SIZE: f32 = 14.0;
 /// A paste this long, or one that would make the draft too long to send, is attached as
 /// a text file instead.
 const LARGE_PASTE_BYTES: usize = 32 * 1024;
@@ -1005,12 +1000,7 @@ impl CompiApp {
             .flex_col()
             .gap_2()
             .when_some(model.error.clone(), |footer, error| {
-                footer.child(
-                    div()
-                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                        .text_color(color(colors.error))
-                        .child(error),
-                )
+                footer.child(controls::inline_error(error, colors.background, cx))
             })
             .when(starting, |footer| {
                 footer.child(
@@ -1026,13 +1016,10 @@ impl CompiApp {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                         .child(
-                            div()
+                            controls::inline_error(message, colors.background, cx)
                                 .flex_1()
-                                .min_w_0()
-                                .text_color(color(colors.error))
-                                .child(message),
+                                .min_w_0(),
                         )
                         .child(self.chat_restart_button(chat, cx)),
                 )
@@ -1052,19 +1039,14 @@ impl CompiApp {
                 },
             )
             .when_some(working, |footer, since_ms| {
-                footer.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                        .text_color(muted)
-                        .child(controls::spinner(muted))
-                        .child(format!(
-                            "Working · {}",
-                            duration_label(now_ms().saturating_sub(since_ms))
-                        )),
-                )
+                footer.child(rows::status_line(
+                    controls::spinner(muted),
+                    format!(
+                        "Working · {}",
+                        duration_label(now_ms().saturating_sub(since_ms))
+                    ),
+                    muted,
+                ))
             })
             .when_some(
                 state.filter(|state| !state.queued.is_empty()),
@@ -1074,9 +1056,6 @@ impl CompiApp {
                 },
             )
             .child(self.render_chat_card(chat, model, &frame, draft, cx))
-            .when(!draft, |footer| {
-                footer.child(self.render_chat_context(chat, model))
-            })
             .into_any_element()
     }
 
@@ -1104,14 +1083,18 @@ impl CompiApp {
                 .items_center()
                 .gap_2()
                 .pl_2()
-                .rounded(ui_rems(6.0))
+                .rounded(ui_rems(RADIUS_CONTROL))
                 .border_1()
                 .border_color(color(if edited {
-                    colors.accent
+                    colors.border
                 } else {
                     colors.surface
                 }))
-                .bg(color(colors.surface))
+                .bg(color(if edited {
+                    colors.selected
+                } else {
+                    colors.surface
+                }))
                 .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                 .child(
                     div()
@@ -1268,7 +1251,7 @@ impl CompiApp {
             .flex()
             .flex_col()
             .gap_2()
-            .rounded(ui_rems(8.0))
+            .rounded(ui_rems(RADIUS_CARD))
             .bg(color(colors.surface))
             .when(!heading.is_empty(), |card| {
                 card.child(
@@ -1312,8 +1295,7 @@ impl CompiApp {
     /// The composer: one card holding the attached files, the draft (with the harness's
     /// mark and hints while it is empty), and a row of attach, the harness's settings,
     /// usage and Send or Stop; the completion list opens over it. A click anywhere on the
-    /// card puts the keyboard in the draft. A `draft` pane's card is rounder and two
-    /// lines tall.
+    /// card puts the keyboard in the draft. A `draft` pane's field is two lines tall.
     fn render_chat_card(
         &self,
         chat: &ChatContent,
@@ -1363,7 +1345,7 @@ impl CompiApp {
                 .relative()
                 .flex_none()
                 .size(ui_rems(THUMB_SIZE))
-                .rounded(ui_rems(6.0))
+                .rounded(ui_rems(RADIUS_CONTROL))
                 .overflow_hidden()
                 .border_1()
                 .border_color(color(colors.border))
@@ -1377,7 +1359,7 @@ impl CompiApp {
                         .absolute()
                         .top_0()
                         .right_0()
-                        .rounded(ui_rems(4.0))
+                        .rounded(ui_rems(RADIUS_CONTROL))
                         .bg(color(colors.surface))
                         .child(remove(index, true)),
                 )
@@ -1387,15 +1369,14 @@ impl CompiApp {
             .relative()
             .flex()
             .flex_col()
-            .rounded(ui_rems(if draft { DRAFT_CARD_RADIUS } else { CARD_RADIUS }))
+            .rounded(ui_rems(RADIUS_CARD))
             .border_1()
             .border_color(color(colors.border))
-            .in_focus(move |style| style.border_color(color(colors.accent)))
+            // Dragged files make the card a drop target.
             .group_drag_over::<gpui::ExternalPaths>(CHAT_DROP_GROUP, move |style| {
                 style.border_color(color(colors.accent)).border_dashed()
             })
             .bg(color(colors.surface))
-            .track_focus(&model.card)
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 window.focus(&composer.focus_handle(cx), cx);
             })
@@ -1441,6 +1422,7 @@ impl CompiApp {
                     )
                     .when(empty, |draft| {
                         // The hint ends in "…" where the card is too narrow for it.
+                        let harness = chat.harness.name();
                         draft.child(
                             div()
                                 .absolute()
@@ -1454,23 +1436,19 @@ impl CompiApp {
                                 .child(
                                     img(harness_mark(chat.harness))
                                         .flex_none()
-                                        .size(ui_rems(MARK_SIZE)),
+                                        .size(ui_rems(ICON_MARK)),
                                 )
                                 .child(div().min_w_0().truncate().child(if working {
-                                    let harness = chat.harness.name();
                                     match self.config.chat_enter {
-                                        crate::config::ChatEnter::Steer => format!(
-                                            "Enter steers {harness}  ·  {SECONDARY_KEY} queues for after"
-                                        ),
-                                        crate::config::ChatEnter::Queue => format!(
-                                            "Enter queues for after  ·  {SECONDARY_KEY} steers {harness}"
-                                        ),
+                                        crate::config::ChatEnter::Steer => {
+                                            format!("Steer {harness} · {SECONDARY_KEY} queues")
+                                        }
+                                        crate::config::ChatEnter::Queue => {
+                                            format!("Queue for {harness} · {SECONDARY_KEY} steers")
+                                        }
                                     }
                                 } else {
-                                    format!(
-                                        "Ask {} anything  ·  / commands  ·  @ files",
-                                        chat.harness.name()
-                                    )
+                                    format!("Ask {harness} · / commands · @ files")
                                 })),
                         )
                     }),
@@ -1508,9 +1486,10 @@ impl CompiApp {
         div()
             .absolute()
             .inset_0()
-            .rounded(ui_rems(CARD_RADIUS))
+            .rounded(ui_rems(RADIUS_CARD))
             .overflow_hidden()
-            .bg(color(colors.surface).opacity(0.94))
+            .bg(color(colors.surface))
+            // Shown only while files are dragged over the chat.
             .opacity(0.)
             .group_drag_over::<gpui::ExternalPaths>(CHAT_DROP_GROUP, |style| style.opacity(1.))
             // GPUI applies drag styles only to an element with a hit area; this gives the
@@ -1519,6 +1498,7 @@ impl CompiApp {
             .child(
                 div()
                     .size_full()
+                    // The accent tint of an active drop target.
                     .bg(accent.opacity(0.08))
                     .flex()
                     .flex_col()
@@ -1530,7 +1510,7 @@ impl CompiApp {
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .child(controls::glyph(IconName::Paperclip, accent))
                             .child("Drop to attach"),
                     )
@@ -1541,64 +1521,6 @@ impl CompiApp {
                             .child("Images go with your message · other files by their path"),
                     ),
             )
-            .into_any_element()
-    }
-
-    /// Under the composer, quietly: the folder, where it lives, and its Git branch.
-    fn render_chat_context(&self, chat: &ChatContent, model: &ChatModel) -> AnyElement {
-        let colors = *self.colors();
-        let muted = color(modal_text_color(colors.muted, &colors));
-        let place: SharedString = match &chat.environment {
-            ContentEnvironment::Host if cfg!(windows) => "Windows".into(),
-            ContentEnvironment::Host => "Local".into(),
-            ContentEnvironment::Wsl { distribution } => format!("WSL: {distribution}").into(),
-        };
-        let branch = match &model.repo {
-            Repo::At {
-                branch: Some(branch),
-                ..
-            } => Some(branch.clone()),
-            _ => None,
-        };
-        div()
-            .px_1()
-            .flex()
-            .items_center()
-            .gap_2()
-            .min_w_0()
-            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-            .text_color(muted)
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(controls::glyph(IconName::Folder, muted))
-                    .child(model.folder_label.clone()),
-            )
-            .child("/")
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(controls::glyph(IconName::Terminal, muted))
-                    .child(place),
-            )
-            .when_some(branch, |line, branch| {
-                line.child(
-                    div()
-                        .ml_2()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(controls::glyph(IconName::GitBranch, muted))
-                        .child(div().truncate().child(branch)),
-                )
-            })
             .into_any_element()
     }
 
@@ -1616,7 +1538,7 @@ impl CompiApp {
         let note = |text: String| {
             div()
                 .px_2()
-                .min_h(ui_rems(26.0))
+                .min_h(ui_rems(HEIGHT_ROW))
                 .flex()
                 .items_center()
                 .text_color(muted)
@@ -1685,7 +1607,7 @@ impl CompiApp {
                                             .child(div().flex_none().child(format!("/{name}")))
                                             .when_some(command.hint(), |row, hint| {
                                                 row.child(
-                                                    line().opacity(0.7).child(hint.to_owned()),
+                                                    line().text_color(muted).child(hint.to_owned()),
                                                 )
                                             }),
                                     )
@@ -1693,7 +1615,7 @@ impl CompiApp {
                                         column.child(
                                             line()
                                                 .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                                                .opacity(0.7)
+                                                .text_color(muted)
                                                 .child(command.description().to_owned()),
                                         )
                                     }),
@@ -1703,7 +1625,7 @@ impl CompiApp {
                                     div()
                                         .flex_none()
                                         .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                                        .opacity(0.7)
+                                        .text_color(muted)
                                         .child("Compi"),
                                 )
                             })
@@ -1754,7 +1676,7 @@ impl CompiApp {
                                             .when(expired, |line| {
                                                 line.text_color(color(colors.error))
                                             })
-                                            .when(!expired, |line| line.opacity(0.7))
+                                            .when(!expired, |line| line.text_color(muted))
                                             .child(accounts),
                                     ),
                             )
@@ -1762,7 +1684,7 @@ impl CompiApp {
                                 div()
                                     .flex_none()
                                     .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                                    .opacity(0.7)
+                                    .text_color(muted)
                                     .child(row.action.to_owned()),
                             )
                             .on_click(pick(index))
@@ -1865,10 +1787,13 @@ impl CompiApp {
                 .min_w_0()
                 // Shrinks well before the model button does.
                 .flex_shrink(8.0)
-                .truncate()
+                // As high as Send, so its text sits on Send's line.
+                .h(ui_rems(HEIGHT_CONTROL))
+                .flex()
+                .items_center()
                 .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                 .text_color(muted)
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
                 .tooltip(controls::tooltip(
                     "Context used / context window",
                     usage
@@ -1899,15 +1824,21 @@ impl CompiApp {
                     cx.notify();
                 }))
         } else {
+            let refusal = model.send_refusal(ChatDelivery::Prompt).or_else(|| {
+                (self.mutation_pending && model.draft(chat))
+                    .then_some("Wait for the workspace change")
+            });
+            // The primary button only while there is something to send.
+            let empty_draft = model.composer.read(cx).value().trim().is_empty()
+                && model.attachments.is_empty()
+                && model.images.is_empty();
+            let ready = refusal.is_none() && !empty_draft;
             icon_button("chat-send", IconName::ArrowUp, "Send")
-                .primary()
+                .when(ready, |send| send.primary())
                 .header()
                 .key("enter")
                 .loading(model.requests > 0)
-                .disabled_because(model.send_refusal(ChatDelivery::Prompt).or_else(|| {
-                    (self.mutation_pending && model.draft(chat))
-                        .then_some("Wait for the workspace change")
-                }))
+                .disabled_because(refusal)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.send_chat(&id, false, window, cx);
                     cx.notify();

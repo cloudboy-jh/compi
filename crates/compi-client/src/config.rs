@@ -24,7 +24,8 @@ use crate::{
     arrangement::{MAX_NAMED_PRESETS, Shape, valid_preset_name},
     font_catalog::{TerminalFontPreset, UiFontPreset},
     theme::{
-        AppearanceMode, BackgroundEffect, FocusIndicator, SpinnerStyle, ThemeId, WorkspaceDensity,
+        AppearanceMode, BackgroundEffect, FocusIndicator, MotionPreference, SpinnerStyle, ThemeId,
+        WorkspaceDensity,
     },
 };
 
@@ -1053,6 +1054,9 @@ pub struct LoadedConfig {
     /// How working indicators spin; see [`SpinnerStyle`].
     #[serde(default)]
     pub spinner: SpinnerStyle,
+    /// Interface motion; see [`MotionPreference`].
+    #[serde(default)]
+    pub motion: MotionPreference,
     /// When the workspace tab bar is visible.
     #[serde(default)]
     pub tab_bar_visibility: TabBarVisibility,
@@ -1132,6 +1136,7 @@ impl Default for LoadedConfig {
             confirm_close: false,
             focus_indicator: FocusIndicator::default(),
             spinner: SpinnerStyle::default(),
+            motion: MotionPreference::default(),
             tab_bar_visibility: TabBarVisibility::default(),
             group_projects: true,
             chat_text_size: DEFAULT_CHAT_TEXT_SIZE,
@@ -1271,6 +1276,18 @@ impl LoadedConfig {
             style => set_table_value(table, "spinner", style.id().into()),
         })?;
         self.spinner = style;
+        Ok(())
+    }
+
+    /// Persist interface motion; Snappy, the default, removes it.
+    pub fn save_motion(&mut self, motion: MotionPreference) -> Result<(), String> {
+        update_table(&self.path, "workspace", |table| match motion {
+            MotionPreference::Snappy => {
+                table.remove("motion");
+            }
+            motion => set_table_value(table, "motion", motion.id().into()),
+        })?;
+        self.motion = motion;
         Ok(())
     }
 
@@ -3306,6 +3323,17 @@ fn apply_source(source: &str, loaded: &mut LoadedConfig) {
                 ),
             }
         }
+        if let Some(value) = workspace.get("motion") {
+            match value.as_str().and_then(MotionPreference::parse) {
+                Some(motion) => loaded.motion = motion,
+                None => invalid(
+                    loaded,
+                    "workspace.motion",
+                    "\"snappy\" or \"off\"",
+                    "configuration",
+                ),
+            }
+        }
         if let Some(value) = workspace.get("tab_bar_visibility") {
             match value.as_str().and_then(TabBarVisibility::parse) {
                 Some(visibility) => loaded.tab_bar_visibility = visibility,
@@ -4652,6 +4680,43 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|message| message.contains("workspace.spinner"))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn motion_defaults_to_snappy_round_trips_and_rejects_unknown_values() {
+        let root = std::env::temp_dir().join(format!(
+            "compi-motion-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.toml");
+        fs::write(&path, "version = 1\n[workspace]\nconfirm_close = true\n").unwrap();
+
+        let mut loaded = load(Some(&path), FontOverrides::default());
+        assert_eq!(loaded.motion, MotionPreference::Snappy);
+        loaded.save_motion(MotionPreference::Off).unwrap();
+        let reloaded = load(Some(&path), FontOverrides::default());
+        assert_eq!(reloaded.motion, MotionPreference::Off);
+        assert!(reloaded.confirm_close);
+        loaded.save_motion(MotionPreference::Snappy).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("motion"));
+
+        let invalid = parse(
+            "version = 1\n[workspace]\nmotion = 'natural'",
+            FontOverrides::default(),
+        );
+        assert_eq!(invalid.motion, MotionPreference::Snappy);
+        assert!(
+            invalid
+                .diagnostics
+                .iter()
+                .any(|message| message.contains("workspace.motion"))
         );
         fs::remove_dir_all(root).unwrap();
     }

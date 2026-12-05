@@ -532,8 +532,8 @@ impl CompiApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .rounded_sm()
-                            .when(selected, |entry| entry.bg(color(colors.selection)))
+                            .rounded(px(RADIUS_CONTROL))
+                            .when(selected, |entry| entry.bg(color(colors.selected)))
                             .when(!selected, |entry| {
                                 entry.hover(move |style| style.bg(color(colors.surface_hover)))
                             })

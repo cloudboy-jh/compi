@@ -14,7 +14,6 @@ const SHEET_HEIGHT: f32 = 560.0;
 /// A narrower sheet leaves the preview out.
 const PREVIEW_MIN_WIDTH: f32 = 640.0;
 const PREVIEW_WIDTH: f32 = 340.0;
-const ROW_HEIGHT: f32 = 30.0;
 /// Sessions Page Up and Page Down move the highlight by.
 const PAGE_ROWS: usize = 10;
 /// The most characters of a row's label and detail.
@@ -805,7 +804,7 @@ impl CompiApp {
             .child(
                 div()
                     .flex_none()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .child("Resume a session"),
             )
             .child(
@@ -938,17 +937,9 @@ impl CompiApp {
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
         let note = |text: String, action: Option<AnyElement>| {
-            div()
+            controls::empty_state(text, action, cx)
                 .flex_1()
-                .p_4()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .text_color(muted)
-                .child(div().text_center().child(text))
-                .children(action)
+                .min_h_0()
                 .into_any_element()
         };
         let items = match &sheet.listing {
@@ -961,7 +952,10 @@ impl CompiApp {
                         cx.notify();
                     },
                 ));
-                return note(error.clone(), Some(retry.into_any_element()));
+                return note(
+                    format!("Could not read sessions: {error}"),
+                    Some(retry.into_any_element()),
+                );
             }
             Listing::Listed(items) if items.is_empty() => {
                 return note("No earlier sessions in this project".to_owned(), None);
@@ -1005,13 +999,13 @@ impl CompiApp {
                     .map(|row| match rows[row] {
                         SheetRow::Heading(day) => div()
                             .id(("chat-sessions-heading", row))
-                            .h(ui_rems(ROW_HEIGHT))
+                            .h(ui_rems(HEIGHT_ROW))
                             .px_2()
                             .pb_1()
                             .flex()
                             .items_end()
                             .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(muted)
                             .child(day.title())
                             .into_any_element(),
@@ -1019,24 +1013,26 @@ impl CompiApp {
                             let item = &items[index];
                             let lit = Some(row) == highlighted;
                             let here = current.as_deref() == Some(item.info.id.as_str());
-                            // Lit rows take the accent's text color.
                             let dim = |text: gpui::Div| {
                                 text.text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                                    .when(!lit, |text| text.text_color(muted))
+                                    .text_color(muted)
                             };
                             let age = item.age(now);
                             let id = id.clone();
                             controls::menu_row(("chat-session", row), lit, false, cx)
                                 .w_full()
-                                .h(ui_rems(ROW_HEIGHT))
+                                .h(ui_rems(HEIGHT_ROW))
                                 .gap_x_2()
-                                .child(div().flex_none().w(ui_rems(12.0)).when(here, |mark| {
-                                    mark.child(
-                                        gpui_component::Icon::new(IconName::Check)
-                                            .with_size(Size::XSmall)
-                                            .when(!lit, |check| check.text_color(muted)),
-                                    )
-                                }))
+                                .child(div().flex_none().w(ui_rems(ICON_GLYPH)).when(
+                                    here,
+                                    |mark| {
+                                        mark.child(
+                                            gpui_component::Icon::new(IconName::Check)
+                                                .with_size(Size::XSmall)
+                                                .text_color(muted),
+                                        )
+                                    },
+                                ))
                                 .child(div().min_w_0().truncate().child(item.label.clone()))
                                 .child(
                                     dim(div().flex_1().min_w_0().truncate())
@@ -1053,7 +1049,7 @@ impl CompiApp {
                                         .child(
                                             gpui_component::Icon::new(IconName::GitBranch)
                                                 .with_size(Size::XSmall)
-                                                .when(!lit, |icon| icon.text_color(muted)),
+                                                .text_color(muted),
                                         )
                                         .child(div().min_w_0().truncate().child(place))
                                 }))
@@ -1106,7 +1102,7 @@ impl CompiApp {
                     .child(
                         div()
                             .text_color(muted)
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .child(name),
                     )
                     .child(div().child(text.trim().to_owned()))
@@ -1141,7 +1137,7 @@ impl CompiApp {
             .child(
                 div()
                     .text_size(ui_rems(UI_BODY_TEXT_SIZE))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .child(item.label.clone()),
             )
             .child(

@@ -77,9 +77,9 @@ impl CompiApp {
         );
         let close = div()
             .id("whats-new-dismiss")
-            .size(ui_rems(24.0))
+            .size(ui_rems(HEIGHT_CONTROL))
             .flex_none()
-            .rounded_sm()
+            .rounded(ui_rems(RADIUS_CONTROL))
             .flex()
             .items_center()
             .justify_center()
@@ -118,23 +118,23 @@ impl CompiApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded_md()
+            // The sidebar's own surface, edged: no fill of its own.
+            .rounded(ui_rems(RADIUS_CARD))
             .border_1()
             .border_color(color(colors.border))
-            .bg(color(blend_rgb(colors.surface, colors.foreground, 0.04)))
             .child(
                 div()
                     .flex_none()
                     .pl_3()
                     .pr_1()
                     .pt_1()
-                    .min_h(ui_rems(25.0))
+                    .min_h(ui_rems(HEIGHT_CONTROL))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .child(
                         div()
                             .min_w_0()
@@ -163,7 +163,7 @@ impl CompiApp {
         let colors = *self.colors();
         let (text, code) = release_notes::inline(line);
         let family = self.typography.font.family.clone();
-        let tint = color(blend_rgb(colors.surface, colors.foreground, 0.1));
+        let tint = color(colors.selected);
         StyledText::new(text)
             .with_highlights(code.iter().map(|range| {
                 (
@@ -186,9 +186,11 @@ impl CompiApp {
         let colors = *self.colors();
         div()
             .id(id)
+            .h(ui_rems(HEIGHT_CONTROL))
             .px_2()
-            .py_1()
-            .rounded_sm()
+            .flex()
+            .items_center()
+            .rounded(ui_rems(RADIUS_CONTROL))
             .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
             .text_color(color(colors.foreground))
             .hover(move |style| style.bg(color(colors.surface_hover)).cursor_pointer())
@@ -244,7 +246,7 @@ impl CompiApp {
                         .child(
                             div()
                                 .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(color(modal_text_color(colors.muted, &colors)))
                                 .child(section.title.to_uppercase()),
                         )

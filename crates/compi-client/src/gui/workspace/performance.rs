@@ -167,7 +167,7 @@ impl CompiApp {
             .right(px(10.0))
             .px_2()
             .py_1()
-            .rounded_sm()
+            .rounded(px(RADIUS_CONTROL))
             .border_1()
             .border_color(color(colors.border))
             .bg(color(colors.surface))

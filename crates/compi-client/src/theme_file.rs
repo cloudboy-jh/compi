@@ -41,10 +41,76 @@ pub enum ThemeAppearance {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedTheme {
     /// Background, surface, hover, border, foreground, muted, accent, error, selection,
-    /// added, removed, modified.
-    pub application: [u32; 12],
+    /// added, removed, modified, pressed, selected. The chrome roles are computed by
+    /// [`derive_chrome`], not copied from the theme.
+    pub application: [u32; 14],
     /// Background, foreground, selection, cursor, then ANSI 0 through 15.
     pub terminal: [u32; 20],
+}
+
+/// How far hover, selected and pressed fills, and the edge, move from the surface
+/// toward the text: the chrome's only three strengths.
+pub const HOVER_MIX: f32 = 0.06;
+pub const SELECTED_MIX: f32 = 0.10;
+pub const PRESSED_MIX: f32 = 0.14;
+/// Chrome text may be tinted, never loud: its chroma is capped at this.
+const TEXT_MAX_CHROMA: u32 = 64;
+/// Contrast floors on the background, the surface and selected fills.
+pub const TEXT_CONTRAST: f32 = 4.5;
+pub const MUTED_CONTRAST: f32 = 3.0;
+pub const ACCENT_CONTRAST: f32 = 3.0;
+/// Muted text must be at least this much fainter than body text to read as muted.
+pub const MUTED_STEP: f32 = 1.25;
+
+/// Replaces a theme's chrome colors with ones computed from its background, surface,
+/// text and accent, so a loud theme cannot reach Compi's borders, fills or text.
+/// Text is desaturated and made readable; muted text keeps the theme's own when it is
+/// readable and fainter than the text; the accent keeps the theme's when it is
+/// visible. Hover, selected, pressed and the edge are the text over the surface at
+/// fixed strengths. Error, selection and the diff colors are kept.
+fn derive_chrome(application: &mut [u32; 14]) {
+    use super::color_math::{
+        blend_rgb, composite_rgb, contrast_ratio, desaturate, minimum_contrast, readable,
+    };
+    let base = application[0] & 0x00ff_ffff;
+    let surface = application[1];
+    let surface_rgb = composite_rgb(surface, base);
+    let mut foreground = readable(
+        desaturate(composite_rgb(application[4], surface_rgb), TEXT_MAX_CHROMA),
+        &[base, surface_rgb],
+        TEXT_CONTRAST,
+    );
+    // Text sits on selected and pressed fills, which move toward the text itself.
+    for _ in 0..3 {
+        let pressed = composite_rgb(blend_rgb(surface, foreground, PRESSED_MIX), base);
+        foreground = readable(foreground, &[base, surface_rgb, pressed], TEXT_CONTRAST);
+    }
+    let backdrops = [base, surface_rgb];
+    let muted_hint = desaturate(composite_rgb(application[5], surface_rgb), TEXT_MAX_CHROMA);
+    let fainter = |muted: u32| {
+        contrast_ratio(foreground, surface_rgb) / contrast_ratio(muted, surface_rgb) >= MUTED_STEP
+    };
+    let muted = if minimum_contrast(muted_hint, &backdrops) >= MUTED_CONTRAST && fainter(muted_hint)
+    {
+        muted_hint
+    } else {
+        readable(
+            blend_rgb(foreground, surface_rgb, 0.45),
+            &backdrops,
+            MUTED_CONTRAST,
+        )
+    };
+    application[2] = blend_rgb(surface, foreground, HOVER_MIX);
+    application[3] = blend_rgb(surface, foreground, PRESSED_MIX);
+    application[4] = foreground;
+    application[5] = muted;
+    application[6] = readable(
+        composite_rgb(application[6], surface_rgb),
+        &backdrops,
+        ACCENT_CONTRAST,
+    );
+    application[12] = blend_rgb(surface, foreground, PRESSED_MIX);
+    application[13] = blend_rgb(surface, foreground, SELECTED_MIX);
 }
 
 /// Parse and validate every variant before accepting any part of a family.
@@ -428,9 +494,7 @@ impl ThemeFamily {
     /// Resolve using the first non-null field in each chain:
     ///
     /// - background; surface.background -> elevated_surface.background -> background
-    /// - element.hover -> ghost_element.hover -> surface
-    /// - border -> border.variant; text -> editor.foreground
-    /// - text.muted -> text.placeholder -> foreground
+    /// - text -> editor.foreground; text.muted -> text.placeholder -> foreground
     /// - text.accent -> icon.accent -> border.focused; error -> deleted
     /// - element.selected -> ghost_element.selected
     /// - created -> terminal green; deleted -> terminal red; modified -> terminal yellow
@@ -442,6 +506,9 @@ impl ThemeFamily {
     /// defaults. Each ANSI entry falls back independently to its appearance
     /// default. Explicit transparent colors are values, not missing fields.
     /// Window material settings are validated but do not override Compi settings.
+    /// The theme's own hover and border colors are not read: [`derive_chrome`] computes
+    /// them, and adjusts text, muted text and the accent; the terminal keeps the
+    /// theme's colors as they are.
     pub fn resolve(&self, index: usize) -> Result<ResolvedTheme, String> {
         let variant = self
             .themes
@@ -451,8 +518,7 @@ impl ThemeFamily {
         let (defaults, ansi) = match variant.appearance {
             ThemeAppearance::Dark => (
                 [
-                    0x18191b, 0x222326, 0x2d2f33, 0x4c5057, 0xe9eaec, 0xaeb2b9, 0x99baf0, 0xf18b93,
-                    0x35445c,
+                    0x18191b, 0x222326, 0xe9eaec, 0xaeb2b9, 0x99baf0, 0xf18b93, 0x35445c,
                 ],
                 [
                     0x222326, 0xe58b92, 0x9fbd99, 0xd4bd88, 0x99baf0, 0xbdabdc, 0x8cbfc3, 0xd8dade,
@@ -461,8 +527,7 @@ impl ThemeFamily {
             ),
             ThemeAppearance::Light => (
                 [
-                    0xeff1f5, 0xe6e9ef, 0xccd0da, 0x9ca0b0, 0x4c4f69, 0x6c6f85, 0x8839ef, 0xd20f39,
-                    0xccd0da,
+                    0xeff1f5, 0xe6e9ef, 0x4c4f69, 0x6c6f85, 0x8839ef, 0xd20f39, 0xccd0da,
                 ],
                 [
                     0x5c5f77, 0xd20f39, 0x40a02b, 0xdf8e1d, 0x1e66f5, 0xea76cb, 0x179299, 0xacb0be,
@@ -481,23 +546,12 @@ impl ThemeFamily {
                 defaults[1]
             },
         )?;
-        let foreground = first(style, &["text", "editor.foreground"], defaults[4])?;
+        let foreground = first(style, &["text", "editor.foreground"], defaults[2])?;
         let mut application = [
             background,
             surface,
-            first(
-                style,
-                &["element.hover", "ghost_element.hover"],
-                if color(style, "surface.background")?.is_some()
-                    || color(style, "elevated_surface.background")?.is_some()
-                    || color(style, "background")?.is_some()
-                {
-                    surface
-                } else {
-                    defaults[2]
-                },
-            )?,
-            first(style, &["border", "border.variant"], defaults[3])?,
+            0,
+            0,
             foreground,
             first(
                 style,
@@ -505,20 +559,22 @@ impl ThemeFamily {
                 if color(style, "text")?.is_some() || color(style, "editor.foreground")?.is_some() {
                     foreground
                 } else {
-                    defaults[5]
+                    defaults[3]
                 },
             )?,
             first(
                 style,
                 &["text.accent", "icon.accent", "border.focused"],
-                defaults[6],
+                defaults[4],
             )?,
-            first(style, &["error", "deleted"], defaults[7])?,
+            first(style, &["error", "deleted"], defaults[5])?,
             first(
                 style,
                 &["element.selected", "ghost_element.selected"],
-                defaults[8],
+                defaults[6],
             )?,
+            0,
+            0,
             0,
             0,
             0,
@@ -551,6 +607,7 @@ impl ThemeFamily {
         application[9] = first(style, &["created"], terminal[4 + 2])?;
         application[10] = first(style, &["deleted"], terminal[4 + 1])?;
         application[11] = first(style, &["modified"], terminal[4 + 3])?;
+        derive_chrome(&mut application);
         Ok(ResolvedTheme {
             application,
             terminal,
@@ -635,8 +692,14 @@ mod tests {
             "terminal.ansi.bright_red": "#abcdef"
         }));
         let resolved = parsed.resolve(0).unwrap();
-        assert_eq!(&resolved.application[..3], &[0x111111, 0x222222, 0x333333]);
-        assert_eq!(resolved.application[4], 0x555555);
+        assert_eq!(&resolved.application[..2], &[0x111111, 0x222222]);
+        // The theme's hover is not read, and its too-dim text is made readable.
+        let foreground = resolved.application[4];
+        assert_eq!(
+            resolved.application[2],
+            crate::color_math::blend_rgb(0x222222, foreground, HOVER_MIX)
+        );
+        assert!(crate::color_math::minimum_contrast(foreground, &[0x111111, 0x222222]) >= 4.5);
         assert_eq!(
             &resolved.terminal[..4],
             &[0x111111, 0x777777, 0xff000000, 0x999999]
