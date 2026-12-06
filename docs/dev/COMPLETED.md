@@ -2,14 +2,22 @@
 
 This is an implementation history with dated verification evidence, not a claim of current cross-platform qualification. The latest recorded Windows handoff is summarized first; unfinished work is tracked in [Next steps](NEXT_STEPS.md).
 
-## Command palette, Keyboard, and notification polish (unreleased)
+## v0.9.9 release qualification
+
+- [Core CI](https://github.com/cloudboy-jh/compi/actions/runs/47710906652) passed on Windows, Linux and macOS at `04e8012`. The [release workflow](https://github.com/cloudboy-jh/compi/actions/runs/47713259694) passed Windows portable smoke, installed Setup migration and its update fixture, and the macOS copied-bundle smoke.
+- Downloaded and hashed all 12 draft assets; verified both updater signatures and the Windows Setup signature, the embedded release notes and exact artifact identities. Public read-back confirmed all 12 assets and signed metadata. Installed 0.9.8 found 0.9.9 with the new notes through `compi update --check`; the installed copy was not changed.
+- A disposable copy of the official 0.9.8 Windows portable package applied the signed 0.9.9 update, restarted its idle daemon and restored its window and data. The update reached `Complete` with a 0.9.9 GUI attachment receipt. Exact 0.9.8 → 0.9.9 activation was not tested on macOS.
+- The worktree session picker merges chats across a project's checkouts for the same agent and environment, labels their branches and reopens the selected thread in its own checkout. Six session-picker tests passed; cross-worktree reopening was not exercised on screen.
+
+## Command palette, Keyboard, and notification polish (v0.9.9)
 
 - **Palette and Keyboard:** The palette opens on commands, with five recent commands saved across restarts and five command families. File, project, and thread lists open separately. Settings → Keyboard edits 50 shortcuts and searches by command or current key. Existing bindings outside the list still work; use `[keybindings]` to change them. The palette offers **Change shortcut** only for those 50.
 - **Notifications:** Needs attention and Finished have independent sound pickers and inherit the old sound on upgrade. Play previews without saving and reports why playback is blocked. Four licensed cues are bundled. Either picker imports local WAV or MP3 clips up to five seconds; removing a clip leaves the original file alone and switches only the alerts using it to Off.
 - **Chrome:** No open tabs keeps its logo, heading, copy, and action order, with visible neutral buttons. Overlay motion, drop zones, scrims, status dots, toast alignment, and group labels use shared treatments.
 - **Checked on Windows:** Formatting and focused command, configuration, notification, and control tests passed. In `cargo dev`, Keyboard search found Open command palette by `Ctrl+Shift+P`; the empty screen, both sound preview paths, and MP3 import, shared discovery, and removal were checked. The picker reported a full-screen playback block without changing the saved sound. Native macOS playback and real per-event audio after restart remain open.
+- **Release check on Windows:** In `cargo dev`, Urgent chime and Soft chime survived a restart, and a background PowerShell program produced both in-app notifications. The Sound controls remained visible in a narrow window. Audible playback and system quiet mode were not verified.
 
-## Audit fixes (unreleased)
+## Audit fixes (v0.9.9)
 
 - **Daemon and security** (2026-12-03, no protocol change). The accept loop retries pipe/socket errors with backoff instead of ending `serve()` and every shell (`accept_connections`); Windows pipes allow 255 instances; macOS raises `RLIMIT_NOFILE` to 10240. The Windows client opens the pipe with `SECURITY_IDENTIFICATION` and refuses a server whose process runs as another user (`pipe::check_server`). GUI paste strips `ESC[201~` from bracketed pastes (`input::encode_paste`).
 - **Data loss.** A draft keeps its approval level across agent/project switches and undo; the close prompt's Save writes again when edits arrived during the save; exited GUI hosts are pruned from `update-gui-hosts-v1` under a `registry.guard` lock, the bound counts live hosts only, and macOS cleans up on quit; the workspace actor always queues observations (resizes coalesce); `mark_newer_kinds` marks terminal views; a failed workspace save retries every second instead of staying read-only; unreadable thread files move to `<id>.json.unreadable-<ms>` and newer-format ones are held, never overwritten; every config setter (and `remember_models`) shares its change with other windows; timed-out git commands kill their process group or job (`process_tree.rs`); staged changes sort first before the 5,000 cut; linked folders list as folders; daemon git drops inherited `GIT_DIR`-style variables.

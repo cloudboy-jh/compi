@@ -2,7 +2,7 @@
 
 Open work only. Product scope and order live in the vault's `feat and bugs.md`; shipped work and its checks are in [Completed work](COMPLETED.md) and [release notes](../user/release-notes.md). Release steps: [Release flow](RELEASE-FLOW.md).
 
-Latest public release: [0.9.8](https://github.com/cloudboy-jh/compi/releases/tag/v0.9.8) (tag `v0.9.8`, `ae8ca73`, published 2026-12-03), daemon protocol 47, workspace format 12. Read back: 12 assets; signed Windows metadata with version 0.9.8, protocol 47, qualified daemon 0.9.8 and the 0.9.8 notes, its package hash matching `SHA256SUMS.txt`. Release workflow passed (Windows, macOS, publish) and Core CI passed at the tag. The installed 0.9.7's `compi update --check` reported 0.9.8 with the new notes. The in-app update itself was not run on this PC.
+Latest public release: [0.9.9](https://github.com/cloudboy-jh/compi/releases/tag/v0.9.9) (`04e8012`, published 2026-12-06), daemon protocol 47, workspace format 12. [Qualification and updater read-back](COMPLETED.md#v099-release-qualification).
 
 ## Next
 
@@ -35,8 +35,8 @@ Not taken: Lua config, Tailscale and phone apps, glass materials, cursor shaders
 - 0.9.6, not seen yet: a spinner during a live chat turn. Two agents at once in worktree threads, Remove worktree with the chat open and a WSL-only repository were checked live on the installed build.
 - 0.9.7, not seen yet: pinning a running window; the provider list and sign-in card in narrow and wide panes. The `/mnt/c` worktree thread (git from WSL, branch renamed after the title, Remove deleting it), the pin after the update and Cua Driver while you type were checked live on the installed build.
 - 0.9.8, not seen yet: **Import…** from the theme list's ⋯ menu end to end; **System** following a Windows light/dark switch while Compi runs; Interface size above 14 on the new Settings rows and previews; any of the Settings redesign on macOS.
-- **Unreleased notification sounds:** On Windows and macOS, select different sounds, restart Compi, and trigger real Needs attention and Finished events. Check delivery with and without system quiet mode; on the signed macOS app, also exercise WAV/MP3 import, preview, and removal. See [completed polish](COMPLETED.md#command-palette-keyboard-and-notification-polish-unreleased) for what was checked in dev.
-- **Palette and narrow Settings:** Check Ctrl+Enter (Cmd+Enter) opens the highlighted editable shortcut, and Backspace from an empty family filter returns to the main list. Try the new Sound controls in a narrow Settings pane.
+- **0.9.9 notification sounds:** Windows dev showed both live in-app notifications after a restart with different sounds saved. Audible playback and system quiet-mode behavior still need checks. On the packaged macOS app, also exercise WAV/MP3 import, preview and removal. See [completed polish](COMPLETED.md#command-palette-keyboard-and-notification-polish-v099).
+- **Palette:** Check Ctrl+Enter (Cmd+Enter) opens the highlighted editable shortcut, and Backspace from an empty family filter returns to the main list.
 
 ## 0.7.4: not seen yet
 
