@@ -1,31 +1,25 @@
-//! The palette: one drop-down list of open tabs and their panes, threads, commands,
-//! visited projects and the focused pane's files. [`choices`] matches and groups them;
-//! the window fills it from its workspace, the daemon's threads (listed off the UI
-//! thread as the palette opens), command registry, project history and a file search
-//! that runs off the UI thread once typing pauses.
+//! The palette: a drop-down list of commands. [`choices`] matches and groups them; the
+//! window fills it from the command registry and the commands run last. Commands only
+//! useful as keys are left out, and families (Arrange, Git, …) are one › row that opens
+//! their commands; a search finds those commands directly.
 //!
 //! Open file…, Find file in project, Jump to project and Threads open the palette scoped
-//! to Files, Project files, Projects or Threads: a chip beside the query that its × or
-//! Backspace in an empty query removes. A thread row's × or Delete (with nothing typed)
-//! deletes the thread. Project files searches every file of the selected tab's project
-//! in the daemon and, with nothing typed, lists the project's files opened last.
+//! to Files, Project files, Projects or Threads, and a family row to its family: a chip
+//! beside the query that its × or Backspace in an empty query removes. A thread row's ×
+//! or Delete (with nothing typed) deletes the thread. Project files searches every file
+//! of the selected tab's project in the daemon and, with nothing typed, lists the
+//! project's files opened last. The folder's files and the threads are listed off the
+//! UI thread.
 
 use super::*;
 use crate::chat::{age_label, thread_status, thread_title};
 use crate::project_history::ProjectHistory;
+use commands::{CommandCategory, CommandFamily, PaletteRole};
 use compi_protocol::chat::ThreadInfo;
 use compi_protocol::{ContentEnvironment, Project};
 
-/// Open tabs listed before anything is typed.
-const RECENT_TABS: usize = 8;
-const MATCHED_TABS: usize = 16;
-/// Visited projects listed before anything is typed.
-const RECENT_PROJECTS: usize = 5;
-const MATCHED_PROJECTS: usize = 8;
 const SCOPED_PROJECTS: usize = 50;
-const MATCHED_FILES: usize = 20;
 const SCOPED_FILES: usize = 50;
-const MATCHED_THREADS: usize = 8;
 const SCOPED_THREADS: usize = 100;
 /// How long to wait before asking again while the daemon still reads a project's files.
 const INDEXING_RETRY: Duration = Duration::from_millis(700);
@@ -43,7 +37,7 @@ pub(super) fn fetch_threads(target: &ConnectionTarget) -> Result<Vec<ThreadInfo>
         .map_err(|error| error.to_string())
 }
 
-/// What the palette lists: everything, or only one kind.
+/// What the palette lists: commands, or only one kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scope {
     Projects,
@@ -51,6 +45,8 @@ pub(super) enum Scope {
     /// Every file of the selected tab's project.
     ProjectFiles,
     Threads,
+    /// The commands behind a family's › row.
+    Family(CommandFamily),
 }
 
 impl Scope {
@@ -60,43 +56,23 @@ impl Scope {
             Self::Files => "Files",
             Self::ProjectFiles => "Project files",
             Self::Threads => "Threads",
+            Self::Family(family) => family.label(),
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum GroupKind {
-    Tabs,
-    Threads,
-    Commands,
-    Projects,
-    Files,
 }
 
 /// What a row does when chosen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Target {
-    Tab(TabId),
-    /// A pane of a tab: the tab is selected and the pane focused.
-    Pane(TabId, PaneId),
     Command(Command),
+    /// A family's › row: the palette lists its commands.
+    Family(CommandFamily),
     /// A visited directory, opened in a new tab.
     Project(String),
     /// An absolute path in the searched folder's environment, opened in the editor.
     File(String),
     /// A thread, by its chat's id: opened in a pane, or its pane focused.
     Thread(String),
-}
-
-/// An open tab, or one pane of a tab with several.
-pub(super) struct TabEntry {
-    pub tab_id: TabId,
-    pub pane_id: Option<PaneId>,
-    pub title: String,
-    pub detail: String,
-    /// The words a query is matched against.
-    pub haystack: String,
-    pub hidden: bool,
 }
 
 pub(super) struct CommandEntry {
@@ -151,9 +127,10 @@ pub(super) enum ProjectFiles<'a> {
 }
 
 pub(super) struct Sources<'a> {
-    pub tabs: &'a [TabEntry],
-    /// Every command the palette offers, in registry order.
+    /// Every command, in registry order.
     pub commands: &'a [CommandEntry],
+    /// The commands run last from the palette, most recent first.
+    pub recent: &'a [Command],
     pub projects: &'a ProjectHistory,
     /// Why a new tab cannot open now, which disables project rows.
     pub project_reason: Option<&'a str>,
@@ -187,158 +164,175 @@ pub(super) struct Row {
 }
 
 pub(super) struct Group {
-    pub kind: GroupKind,
     pub label: &'static str,
     pub rows: Vec<Row>,
     /// A line in place of rows still to come, or why there are none.
     pub note: Option<String>,
 }
 
-/// The palette's groups for `query`, in order Tabs, Threads, Commands, Projects, Files;
-/// only non-empty ones. Threads and Files wait for a query unless scoped. A scope lists
-/// its one kind, with a note when it has no rows.
+/// The palette's groups for `query`. Unscoped it lists commands: with nothing typed, the
+/// commands run last, then each category's commands that can run now with its families'
+/// › rows; typed, every listed command and family member that matches, and the families
+/// whose name does. A scope lists its one kind, with a note when it has no rows.
 pub(super) fn choices(query: &str, scope: Option<Scope>, sources: &Sources) -> Vec<Group> {
     let query = query.trim();
     let mut groups = Vec::new();
-    if scope.is_none() {
-        let tabs: Vec<Row> = sources
-            .tabs
+    let listed = || {
+        sources
+            .commands
             .iter()
-            .filter(|entry| {
-                if query.is_empty() {
-                    entry.pane_id.is_none() && !entry.hidden
-                } else {
-                    words_match(&entry.haystack, query)
-                }
-            })
-            .take(if query.is_empty() {
-                RECENT_TABS
-            } else {
-                MATCHED_TABS
-            })
-            .map(|entry| Row {
-                title: entry.title.clone(),
-                detail: entry.detail.clone(),
-                reason: None,
-                target: match &entry.pane_id {
-                    Some(pane_id) => Target::Pane(entry.tab_id.clone(), pane_id.clone()),
-                    None => Target::Tab(entry.tab_id.clone()),
-                },
-            })
-            .collect();
-        push_group(&mut groups, GroupKind::Tabs, "Tabs", tabs, None);
-    }
-    if scope.is_none_or(|scope| scope == Scope::Threads) && (scope.is_some() || !query.is_empty()) {
-        let (rows, note) = thread_rows(query, scope.is_some(), sources);
-        push_group(&mut groups, GroupKind::Threads, "Threads", rows, note);
-    }
-    if scope.is_none() {
-        for category in commands::CommandCategory::ALL {
-            let rows: Vec<Row> = sources
-                .commands
+            .filter(|entry| entry.command.palette_role() != PaletteRole::ShortcutOnly)
+    };
+    match scope {
+        None if query.is_empty() => {
+            let recent = sources
+                .recent
                 .iter()
-                .filter(|entry| {
-                    entry.command.category() == category
-                        && entry.command.spec().matches_query(query)
-                })
-                .map(|entry| Row {
-                    title: entry.title.clone(),
-                    detail: entry.shortcut.clone(),
-                    reason: entry.reason.clone(),
-                    target: Target::Command(entry.command),
-                })
+                .filter_map(|command| listed().find(|entry| entry.command == *command))
+                .filter(|entry| entry.reason.is_none())
+                .map(command_row)
                 .collect();
-            if query.is_empty() {
-                push_group(
-                    &mut groups,
-                    GroupKind::Commands,
-                    category_label(category),
-                    rows,
-                    None,
-                );
-            } else if !rows.is_empty() {
-                match groups.last_mut() {
-                    Some(group) if group.kind == GroupKind::Commands => group.rows.extend(rows),
-                    _ => push_group(&mut groups, GroupKind::Commands, "Commands", rows, None),
-                }
+            push_group(&mut groups, "Recent", recent, None);
+            for category in CommandCategory::ALL {
+                let rows = listed()
+                    .filter(|entry| {
+                        entry.command.category() == category
+                            && entry.command.palette_role() == PaletteRole::Top
+                            && entry.reason.is_none()
+                    })
+                    .map(command_row)
+                    .chain(
+                        CommandFamily::ALL
+                            .into_iter()
+                            .filter(|family| family.category() == category)
+                            .map(family_row),
+                    )
+                    .collect();
+                push_group(&mut groups, category.label(), rows, None);
             }
         }
-    }
-    if scope.is_none_or(|scope| scope == Scope::Projects) {
-        let limit = match (scope, query.is_empty()) {
-            (Some(_), _) => SCOPED_PROJECTS,
-            (None, true) => RECENT_PROJECTS,
-            (None, false) => MATCHED_PROJECTS,
-        };
-        // An empty query ranks by frecency alone; only typed text is fuzzy-matched, to the
-        // folder or the name its project goes by. Pinned projects come first, before the
-        // limit; archived ones are left out.
-        let mut found: Vec<(&str, ProjectLook)> = sources
-            .projects
-            .search_named(query, |path| (sources.project_look)(path).name)
-            .into_iter()
-            .map(|path| (path, (sources.project_look)(path)))
-            .filter(|(_, look)| !look.archived)
-            .collect();
-        found.sort_by_key(|(_, look)| !look.pinned);
-        let rows: Vec<Row> = found
-            .into_iter()
-            .take(limit)
-            .map(|(path, look)| Row {
-                title: look.name.unwrap_or_else(|| concise_path_title(path)),
-                detail: path.to_owned(),
-                reason: sources.project_reason.map(str::to_owned),
-                target: Target::Project(path.to_owned()),
-            })
-            .collect();
-        let note = (scope.is_some() && rows.is_empty()).then(|| {
-            if query.is_empty() {
-                "No visited folders yet; Compi lists the folders your shells visit".to_owned()
-            } else {
-                format!("No visited folder matches “{query}”")
-            }
-        });
-        push_group(&mut groups, GroupKind::Projects, "Projects", rows, note);
-    }
-    if scope.is_none_or(|scope| scope == Scope::Files) && (scope.is_some() || !query.is_empty()) {
-        let limit = if scope.is_some() {
-            SCOPED_FILES
-        } else {
-            MATCHED_FILES
-        };
-        let (rows, note) = match sources.files {
-            Files::Unavailable => (Vec::new(), None),
-            Files::Idle => (
-                Vec::new(),
-                scope
-                    .is_some()
-                    .then(|| "Type to search this folder's files".to_owned()),
-            ),
-            Files::Searching => (Vec::new(), Some("Searching files…".to_owned())),
-            Files::Failed(error) => (Vec::new(), Some(format!("Could not search files: {error}"))),
-            Files::Found(hits) => {
-                let rows: Vec<Row> = hits
-                    .iter()
-                    .take(limit)
-                    .map(|hit| Row {
-                        title: content::file_name(&hit.path).to_owned(),
-                        detail: hit.relative.clone(),
-                        reason: None,
-                        target: Target::File(hit.path.clone()),
-                    })
-                    .collect();
-                let note = (scope.is_some() && rows.is_empty())
-                    .then(|| format!("No file matches “{query}”"));
-                (rows, note)
-            }
-        };
-        push_group(&mut groups, GroupKind::Files, "Files", rows, note);
-    }
-    if scope == Some(Scope::ProjectFiles) {
-        let (rows, note) = project_file_rows(query, sources.project_files);
-        push_group(&mut groups, GroupKind::Files, "Project files", rows, note);
+        None => {
+            let rows: Vec<Row> = CommandFamily::ALL
+                .into_iter()
+                .filter(|family| family.matches_query(query))
+                .map(family_row)
+                .chain(
+                    listed()
+                        .filter(|entry| entry.command.spec().matches_query(query))
+                        .map(command_row),
+                )
+                .collect();
+            let note = rows
+                .is_empty()
+                .then(|| format!("No command matches “{query}”"));
+            push_group(&mut groups, "Commands", rows, note);
+        }
+        Some(Scope::Family(family)) => {
+            let rows: Vec<Row> = listed()
+                .filter(|entry| {
+                    entry.command.palette_role() == PaletteRole::Member(family)
+                        && entry.command.spec().matches_query(query)
+                })
+                .map(command_row)
+                .collect();
+            let note = rows
+                .is_empty()
+                .then(|| format!("No command matches “{query}”"));
+            push_group(&mut groups, family.label(), rows, note);
+        }
+        Some(Scope::Threads) => {
+            let (rows, note) = thread_rows(query, sources);
+            push_group(&mut groups, "Threads", rows, note);
+        }
+        Some(Scope::Projects) => {
+            // An empty query ranks by frecency alone; only typed text is fuzzy-matched,
+            // to the folder or the name its project goes by. Pinned projects come
+            // first, before the limit; archived ones are left out.
+            let mut found: Vec<(&str, ProjectLook)> = sources
+                .projects
+                .search_named(query, |path| (sources.project_look)(path).name)
+                .into_iter()
+                .map(|path| (path, (sources.project_look)(path)))
+                .filter(|(_, look)| !look.archived)
+                .collect();
+            found.sort_by_key(|(_, look)| !look.pinned);
+            let rows: Vec<Row> = found
+                .into_iter()
+                .take(SCOPED_PROJECTS)
+                .map(|(path, look)| Row {
+                    title: look.name.unwrap_or_else(|| concise_path_title(path)),
+                    detail: path.to_owned(),
+                    reason: sources.project_reason.map(str::to_owned),
+                    target: Target::Project(path.to_owned()),
+                })
+                .collect();
+            let note = rows.is_empty().then(|| {
+                if query.is_empty() {
+                    "No visited folders yet; Compi lists the folders your shells visit".to_owned()
+                } else {
+                    format!("No visited folder matches “{query}”")
+                }
+            });
+            push_group(&mut groups, "Projects", rows, note);
+        }
+        Some(Scope::Files) => {
+            let (rows, note) = match sources.files {
+                Files::Unavailable => (
+                    Vec::new(),
+                    Some("This pane has no folder to search".to_owned()),
+                ),
+                Files::Idle => (
+                    Vec::new(),
+                    Some("Type to search this folder's files".to_owned()),
+                ),
+                Files::Searching => (Vec::new(), Some("Searching files…".to_owned())),
+                Files::Failed(error) => {
+                    (Vec::new(), Some(format!("Could not search files: {error}")))
+                }
+                Files::Found(hits) => {
+                    let rows: Vec<Row> = hits
+                        .iter()
+                        .take(SCOPED_FILES)
+                        .map(|hit| Row {
+                            title: content::file_name(&hit.path).to_owned(),
+                            detail: hit.relative.clone(),
+                            reason: None,
+                            target: Target::File(hit.path.clone()),
+                        })
+                        .collect();
+                    let note = rows
+                        .is_empty()
+                        .then(|| format!("No file matches “{query}”"));
+                    (rows, note)
+                }
+            };
+            push_group(&mut groups, "Files", rows, note);
+        }
+        Some(Scope::ProjectFiles) => {
+            let (rows, note) = project_file_rows(query, sources.project_files);
+            push_group(&mut groups, "Project files", rows, note);
+        }
     }
     groups
+}
+
+/// A command's row: its name, and its shortcut for the right end.
+fn command_row(entry: &CommandEntry) -> Row {
+    Row {
+        title: entry.title.clone(),
+        detail: entry.shortcut.clone(),
+        reason: entry.reason.clone(),
+        target: Target::Command(entry.command),
+    }
+}
+
+fn family_row(family: CommandFamily) -> Row {
+    Row {
+        title: family.label().to_owned(),
+        detail: String::new(),
+        reason: None,
+        target: Target::Family(family),
+    }
 }
 
 /// The Project files group's rows: the file's name, then its folder within the project;
@@ -386,16 +380,13 @@ fn project_file_rows(query: &str, files: ProjectFiles) -> (Vec<Row>, Option<Stri
     }
 }
 
-/// The Threads group's rows for `query` and, when `scoped`, the note in place of rows
-/// still to come or none matching.
-fn thread_rows(query: &str, scoped: bool, sources: &Sources) -> (Vec<Row>, Option<String>) {
+/// The Threads scope's rows for `query`, and the note in place of rows still to come or
+/// none matching.
+fn thread_rows(query: &str, sources: &Sources) -> (Vec<Row>, Option<String>) {
     let threads = match sources.threads {
-        Threads::Listing => return (Vec::new(), scoped.then(|| "Listing threads…".to_owned())),
+        Threads::Listing => return (Vec::new(), Some("Listing threads…".to_owned())),
         Threads::Failed(error) => {
-            return (
-                Vec::new(),
-                scoped.then(|| format!("Could not list threads: {error}")),
-            );
+            return (Vec::new(), Some(format!("Could not list threads: {error}")));
         }
         Threads::Listed(threads) => threads,
     };
@@ -408,11 +399,7 @@ fn thread_rows(query: &str, scoped: bool, sources: &Sources) -> (Vec<Row>, Optio
                     query,
                 )
         })
-        .take(if scoped {
-            SCOPED_THREADS
-        } else {
-            MATCHED_THREADS
-        })
+        .take(SCOPED_THREADS)
         .map(|thread| Row {
             title: thread_title(thread).to_owned(),
             detail: format!(
@@ -425,7 +412,7 @@ fn thread_rows(query: &str, scoped: bool, sources: &Sources) -> (Vec<Row>, Optio
             target: Target::Thread(thread.chat.id.clone()),
         })
         .collect();
-    let note = (scoped && rows.is_empty()).then(|| {
+    let note = rows.is_empty().then(|| {
         if query.is_empty() {
             "No threads yet; New chat starts one".to_owned()
         } else {
@@ -435,36 +422,9 @@ fn thread_rows(query: &str, scoped: bool, sources: &Sources) -> (Vec<Row>, Optio
     (rows, note)
 }
 
-fn push_group(
-    groups: &mut Vec<Group>,
-    kind: GroupKind,
-    label: &'static str,
-    rows: Vec<Row>,
-    note: Option<String>,
-) {
+fn push_group(groups: &mut Vec<Group>, label: &'static str, rows: Vec<Row>, note: Option<String>) {
     if !rows.is_empty() || note.is_some() {
-        groups.push(Group {
-            kind,
-            label,
-            rows,
-            note,
-        });
-    }
-}
-
-/// A command category's heading while every command is listed; distinct from the
-/// palette's own Tabs and Files groups.
-fn category_label(category: commands::CommandCategory) -> &'static str {
-    use commands::CommandCategory::*;
-    match category {
-        Tabs => "Tab commands",
-        Panes => "Pane commands",
-        Files => "File commands",
-        Workspaces => "Workspace commands",
-        Terminal => "Terminal commands",
-        Window => "Window commands",
-        Appearance => "Appearance commands",
-        System => "System commands",
+        groups.push(Group { label, rows, note });
     }
 }
 
@@ -545,8 +505,8 @@ enum ProjectFileState {
 }
 
 impl CompiApp {
-    /// Opens the palette, scoped to one kind or listing everything, and lists the
-    /// daemon's threads.
+    /// Opens the palette, scoped to one kind or listing commands; the Threads scope
+    /// lists the daemon's threads.
     pub(super) fn open_palette(&mut self, scope: Option<Scope>, cx: &mut Context<Self>) {
         self.open_overlay(Overlay::Palette, "");
         let files = self.file_scope().ok().and_then(|scope| {
@@ -576,7 +536,9 @@ impl CompiApp {
             project,
             ..PaletteState::default()
         };
-        self.list_palette_threads(cx);
+        if scope == Some(Scope::Threads) {
+            self.list_palette_threads(cx);
+        }
     }
 
     /// Lists the daemon's threads off the UI thread; what is listed stays shown until
@@ -689,7 +651,7 @@ impl CompiApp {
         self.palette.scope
     }
 
-    /// Removes the scope chip: the palette lists everything again.
+    /// Removes the scope chip: the palette lists commands again.
     pub(super) fn clear_palette_scope(&mut self) {
         if self.palette.scope.take().is_some() {
             self.overlay_index = 0;
@@ -698,11 +660,21 @@ impl CompiApp {
         }
     }
 
+    /// A family's › row was chosen: the palette lists its commands, with nothing typed.
+    pub(super) fn open_palette_family(&mut self, family: commands::CommandFamily) {
+        self.palette.scope = Some(Scope::Family(family));
+        self.ime_text.clear();
+        self.ime_marked_range = None;
+        self.ime_selected_range = 0..0;
+        self.overlay_index = 0;
+        self.overlay_scroll.set_offset(point(px(0.0), px(0.0)));
+    }
+
     /// Searches the folder, or in the Project files scope the project, for the new query
     /// once typing pauses; a reply to an older query is dropped.
     pub(super) fn palette_query_changed(&mut self) {
         self.search_palette_project();
-        let wants_files = self.palette.scope.is_none_or(|scope| scope == Scope::Files);
+        let wants_files = self.palette.scope == Some(Scope::Files);
         let query = self.ime_text.trim().to_owned();
         let Some(search) = self.palette.files.as_mut() else {
             return;
@@ -871,8 +843,7 @@ impl CompiApp {
                     group: Some(label),
                     reason: row.reason,
                     action: match row.target {
-                        Target::Tab(tab_id) => ChoiceAction::Tab(tab_id),
-                        Target::Pane(tab_id, pane_id) => ChoiceAction::Pane(tab_id, pane_id),
+                        Target::Family(family) => ChoiceAction::Family(family),
                         Target::Command(command) => ChoiceAction::Command(command),
                         Target::Project(path) => ChoiceAction::Project(path),
                         Target::File(path) => ChoiceAction::File(path),
@@ -889,7 +860,7 @@ impl CompiApp {
         let context = self.command_context(cx);
         let commands: Vec<CommandEntry> = commands::REGISTRY
             .iter()
-            .filter(|spec| spec.command != Command::OpenPalette)
+            .filter(|spec| spec.command.palette_role() != PaletteRole::ShortcutOnly)
             .map(|spec| CommandEntry {
                 command: spec.command,
                 title: self.command_label(spec.command).into(),
@@ -897,7 +868,13 @@ impl CompiApp {
                 reason: spec.command.disabled_reason(&context).map(str::to_owned),
             })
             .collect();
-        let tabs = self.palette_tab_entries();
+        let recent_commands: Vec<Command> = self
+            .state
+            .recent_commands
+            .iter()
+            .filter_map(|id| commands::REGISTRY.iter().find(|spec| spec.id == id))
+            .map(|spec| spec.command)
+            .collect();
         let files = match self.palette.files.as_ref().map(|search| &search.state) {
             None => Files::Unavailable,
             Some(FileState::Idle) => Files::Idle,
@@ -936,8 +913,8 @@ impl CompiApp {
             &self.ime_text,
             self.palette.scope,
             &Sources {
-                tabs: &tabs,
                 commands: &commands,
+                recent: &recent_commands,
                 projects: &self.state.project_history,
                 project_reason: Command::NewTab.disabled_reason(&context),
                 project_look: &|path| {
@@ -957,102 +934,23 @@ impl CompiApp {
         )
     }
 
-    /// Every tab, the selected workspace's first, each followed by its panes when it
-    /// has several.
-    fn palette_tab_entries(&self) -> Vec<TabEntry> {
-        let Some(workspace) = &self.workspace else {
-            return Vec::new();
+    /// Ctrl+Enter on an editable command row opens Settings → Keyboard on its shortcut.
+    pub(super) fn change_palette_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ChoiceAction::Command(command)) = self
+            .palette_choices(cx)
+            .0
+            .into_iter()
+            .nth(self.overlay_index)
+            .map(|choice| choice.action)
+        else {
+            return;
         };
-        let selected = self
-            .state
-            .selected_session(workspace)
-            .map(|session| &session.id);
-        let sessions = workspace
-            .sessions
+        if let Some(index) = commands::REGISTRY
             .iter()
-            .filter(|session| Some(&session.id) == selected)
-            .chain(
-                workspace
-                    .sessions
-                    .iter()
-                    .filter(|session| Some(&session.id) != selected),
-            );
-        let mut entries = Vec::new();
-        for session in sessions {
-            for tab in &session.tabs {
-                let panes = self.tab_panes(tab);
-                let label = self.tab_label(tab);
-                let hidden = self.state.hidden_tabs.contains(&tab.id);
-                // The workspace, and the tab's group, give the tab its context.
-                let context = match tab.group.as_ref().and_then(|id| session.group(id)) {
-                    Some(group) => {
-                        format!(
-                            "{} · {}",
-                            session.label,
-                            super::tab_groups::group_title(group)
-                        )
-                    }
-                    None => session.label.clone(),
-                };
-                let mut haystack = format!("{context} {label}");
-                for pane in &panes {
-                    haystack.push(' ');
-                    haystack.push_str(&pane.title);
-                    if let Some(directory) = &pane.directory {
-                        haystack.push(' ');
-                        haystack.push_str(directory);
-                    }
-                }
-                let status = self.tab_status(tab);
-                entries.push(TabEntry {
-                    tab_id: tab.id.clone(),
-                    pane_id: None,
-                    title: label.clone(),
-                    detail: if status.is_empty() {
-                        context
-                    } else {
-                        format!("{context} · {status}")
-                    },
-                    haystack,
-                    hidden,
-                });
-                if panes.len() < 2 {
-                    continue;
-                }
-                for pane in panes {
-                    let haystack = match &pane.directory {
-                        Some(directory) => format!("{} {directory}", pane.title),
-                        None => pane.title.clone(),
-                    };
-                    entries.push(TabEntry {
-                        tab_id: tab.id.clone(),
-                        detail: match &pane.directory {
-                            Some(directory) => format!("{label} · {directory}"),
-                            None => label.clone(),
-                        },
-                        pane_id: Some(pane.pane_id),
-                        title: pane.title,
-                        haystack,
-                        hidden,
-                    });
-                }
-            }
+            .position(|spec| spec.command == command && spec.shortcut_editable())
+        {
+            self.open_shortcut_setting(index, window, cx);
         }
-        entries
-    }
-
-    /// Selects a tab and focuses one of its panes.
-    pub(super) fn open_palette_pane(
-        &mut self,
-        tab_id: TabId,
-        pane_id: PaneId,
-        window: &mut Window,
-    ) {
-        if self.selected_tab().is_none_or(|tab| tab.id != tab_id) {
-            self.select_terminal(tab_id, true);
-            self.rebuild_layout(window, true);
-        }
-        self.focus_pane(pane_id);
     }
 
     /// Opens a found file in the editor beside the pane the palette searched from; a
@@ -1150,32 +1048,9 @@ impl CompiApp {
 mod tests {
     use super::*;
 
-    fn tab(id: &str, title: &str, hidden: bool) -> TabEntry {
-        TabEntry {
-            tab_id: TabId::new(id),
-            pane_id: None,
-            title: title.into(),
-            detail: String::new(),
-            haystack: format!("Work {title}"),
-            hidden,
-        }
-    }
-
-    fn pane(tab_id: &str, id: &str, title: &str, directory: &str) -> TabEntry {
-        TabEntry {
-            tab_id: TabId::new(tab_id),
-            pane_id: Some(PaneId::new(id)),
-            title: title.into(),
-            detail: String::new(),
-            haystack: format!("{title} {directory}"),
-            hidden: false,
-        }
-    }
-
     fn commands() -> Vec<CommandEntry> {
         commands::REGISTRY
             .iter()
-            .filter(|spec| spec.command != Command::OpenPalette)
             .map(|spec| CommandEntry {
                 command: spec.command,
                 title: spec.label.into(),
@@ -1193,132 +1068,160 @@ mod tests {
         history
     }
 
-    fn kinds(groups: &[Group]) -> Vec<GroupKind> {
-        let mut kinds: Vec<_> = groups.iter().map(|group| group.kind).collect();
-        kinds.dedup();
-        kinds
+    fn labels(groups: &[Group]) -> Vec<&'static str> {
+        groups.iter().map(|group| group.label).collect()
     }
 
-    fn hits() -> Vec<FileHit> {
-        vec![FileHit {
-            path: "/work/compi/src/main.rs".into(),
-            relative: "src/main.rs".into(),
-        }]
+    fn targets(groups: &[Group]) -> Vec<Target> {
+        groups
+            .iter()
+            .flat_map(|group| group.rows.iter().map(|row| row.target.clone()))
+            .collect()
     }
 
-    #[test]
-    fn groups_come_in_order_tabs_commands_projects_files() {
-        let tabs = [tab("t1", "compi build", false)];
-        let commands = commands();
-        let projects = history(&["/work/compi", "/work/other"]);
-        let hits = hits();
-        let sources = Sources {
-            tabs: &tabs,
-            commands: &commands,
-            projects: &projects,
+    fn sources<'a>(
+        commands: &'a [CommandEntry],
+        recent: &'a [Command],
+        projects: &'a ProjectHistory,
+    ) -> Sources<'a> {
+        Sources {
+            commands,
+            recent,
+            projects,
             project_reason: None,
             project_look: &|_| ProjectLook::default(),
-            files: Files::Found(&hits),
+            files: Files::Unavailable,
             threads: Threads::Listing,
             project_files: ProjectFiles::NoProject,
             now_ms: 0,
-        };
-        // "compi" names a tab, Quit Compi, Restart Compi, a project and (in this search)
-        // a file.
-        let groups = choices("compi", None, &sources);
-        assert_eq!(
-            kinds(&groups),
-            [
-                GroupKind::Tabs,
-                GroupKind::Commands,
-                GroupKind::Projects,
-                GroupKind::Files
-            ]
-        );
-        let commands: Vec<_> = groups[1].rows.iter().map(|row| &row.target).collect();
-        assert!(commands.contains(&&Target::Command(Command::Quit)));
-        assert!(commands.contains(&&Target::Command(Command::RestartCompi)));
-        let groups = choices("tab", None, &sources);
-        assert_eq!(kinds(&groups), [GroupKind::Commands, GroupKind::Files]);
-        // With a query, commands are one group.
-        assert_eq!(
-            groups
-                .iter()
-                .filter(|group| group.kind == GroupKind::Commands)
-                .count(),
-            1
-        );
-        assert_eq!(groups[0].label, "Commands");
-        let groups = choices("build", None, &sources);
-        assert_eq!(kinds(&groups), [GroupKind::Tabs, GroupKind::Files]);
-        assert!(groups.iter().all(|group| group.note.is_none()));
-        assert_eq!(
-            groups.last().unwrap().rows[0].target,
-            Target::File("/work/compi/src/main.rs".into())
-        );
-        assert_eq!(groups.last().unwrap().rows[0].title, "main.rs");
-        assert_eq!(groups.last().unwrap().rows[0].detail, "src/main.rs");
+        }
     }
 
     #[test]
-    fn empty_query_lists_open_tabs_every_command_and_recent_projects() {
-        let mut tabs: Vec<_> = (0..12)
-            .map(|index| tab(&format!("t{index}"), &format!("tab {index}"), index == 0))
-            .collect();
-        tabs.push(pane("t1", "p1", "server", "/work/api"));
-        let commands = commands();
-        let projects = history(&["/a", "/b", "/c", "/d", "/e", "/f", "/g"]);
-        let groups = choices(
-            "  ",
-            None,
-            &Sources {
-                tabs: &tabs,
-                commands: &commands,
-                projects: &projects,
-                project_reason: Some("Select a workspace first"),
-                project_look: &|_| ProjectLook::default(),
-                files: Files::Searching,
-                threads: Threads::Listing,
-                project_files: ProjectFiles::NoProject,
-                now_ms: 0,
-            },
+    fn nothing_typed_lists_recent_then_each_categorys_commands_and_families() {
+        let mut commands = commands();
+        for entry in &mut commands {
+            if entry.command == Command::RenameTab {
+                entry.reason = Some("No tab is selected".into());
+            }
+        }
+        let projects = ProjectHistory::default();
+        // A shortcut-only command and one that can't run now are left out of Recent; a
+        // family member run last is there.
+        let recent = [
+            Command::Quit,
+            Command::Copy,
+            Command::RenameTab,
+            Command::LayoutGrid,
+        ];
+        let groups = choices(" ", None, &sources(&commands, &recent, &projects));
+        assert_eq!(groups[0].label, "Recent");
+        assert_eq!(
+            targets(&groups[..1]),
+            [
+                Target::Command(Command::Quit),
+                Target::Command(Command::LayoutGrid)
+            ]
         );
         assert_eq!(
-            kinds(&groups),
-            [GroupKind::Tabs, GroupKind::Commands, GroupKind::Projects]
+            labels(&groups[1..]),
+            CommandCategory::ALL.map(CommandCategory::label)
         );
-        // Hidden tabs and pane rows wait for a query; at most eight tabs.
-        let tab_rows = &groups[0].rows;
-        assert_eq!(tab_rows.len(), RECENT_TABS);
-        assert_eq!(tab_rows[0].target, Target::Tab(TabId::new("t1")));
-        assert!(
-            tab_rows
-                .iter()
-                .all(|row| matches!(row.target, Target::Tab(_)))
+        let listed = targets(&groups[1..]);
+        for family in CommandFamily::ALL {
+            assert!(listed.contains(&Target::Family(family)), "{family:?}");
+        }
+        // Under the categories: only top-level commands that can run now.
+        for target in &listed {
+            if let Target::Command(command) = target {
+                assert_eq!(command.palette_role(), PaletteRole::Top, "{command:?}");
+            }
+        }
+        assert!(!listed.contains(&Target::Command(Command::RenameTab)));
+        assert!(listed.contains(&Target::Command(Command::NewTab)));
+        let panes = groups.iter().find(|group| group.label == "Panes").unwrap();
+        assert!(panes.rows.iter().any(|row| {
+            row.target == Target::Family(CommandFamily::Arrange) && row.title == "Arrange"
+        }));
+    }
+
+    #[test]
+    fn a_query_finds_family_members_and_families_but_never_shortcut_only_commands() {
+        let mut commands = commands();
+        for entry in &mut commands {
+            if entry.command == Command::GitPush {
+                entry.reason = Some("This folder is not a Git repository".into());
+            }
+        }
+        let projects = ProjectHistory::default();
+        let search = |query| choices(query, None, &sources(&commands, &[], &projects));
+
+        let groups = search("grid");
+        assert_eq!(labels(&groups), ["Commands"]);
+        assert!(targets(&groups).contains(&Target::Command(Command::LayoutGrid)));
+        assert_eq!(
+            targets(&search("arrange"))[0],
+            Target::Family(CommandFamily::Arrange)
         );
-        // Every command, under its category.
-        let command_groups: Vec<_> = groups
+        // Found while it can't run, with why.
+        let groups = search("git push");
+        let push = groups[0]
+            .rows
             .iter()
-            .filter(|group| group.kind == GroupKind::Commands)
-            .collect();
-        assert!(command_groups.len() > 1);
-        assert_eq!(command_groups[0].label, "Tab commands");
+            .find(|row| row.target == Target::Command(Command::GitPush))
+            .unwrap();
         assert_eq!(
-            command_groups
-                .iter()
-                .map(|group| group.rows.len())
-                .sum::<usize>(),
-            commands.len()
+            push.reason.as_deref(),
+            Some("This folder is not a Git repository")
         );
-        // The most recent projects; the reason disables them.
-        let projects = groups.last().unwrap();
-        assert_eq!(projects.rows.len(), RECENT_PROJECTS);
-        assert_eq!(projects.rows[0].target, Target::Project("/g".into()));
-        assert_eq!(projects.rows[0].title, "g");
+        for query in [
+            "focus pane left",
+            "go to sidebar card",
+            "copy selection",
+            "open command palette",
+        ] {
+            let shortcut_only = targets(&search(query)).into_iter().any(|target| {
+                matches!(
+                    target,
+                    Target::Command(command) if command.palette_role() == PaletteRole::ShortcutOnly
+                )
+            });
+            assert!(!shortcut_only, "{query}");
+        }
+        let groups = search("zzzz");
+        assert!(groups[0].rows.is_empty());
+        assert_eq!(groups[0].note.as_deref(), Some("No command matches “zzzz”"));
+    }
+
+    #[test]
+    fn a_family_scope_lists_its_commands() {
+        let commands = commands();
+        let projects = ProjectHistory::default();
+        let scoped = |query| {
+            choices(
+                query,
+                Some(Scope::Family(CommandFamily::Git)),
+                &sources(&commands, &[], &projects),
+            )
+        };
+        let groups = scoped("");
+        assert_eq!(labels(&groups), ["Git"]);
         assert_eq!(
-            projects.rows[0].reason.as_deref(),
-            Some("Select a workspace first")
+            targets(&groups),
+            [
+                Command::GitFetch,
+                Command::GitPull,
+                Command::GitPush,
+                Command::SwitchBranch,
+                Command::CreateBranch
+            ]
+            .map(Target::Command)
         );
+        assert_eq!(
+            targets(&scoped("push")),
+            [Target::Command(Command::GitPush)]
+        );
+        assert!(scoped("zzzz")[0].note.is_some());
     }
 
     #[test]
@@ -1334,15 +1237,8 @@ mod tests {
                 query,
                 Some(Scope::Projects),
                 &Sources {
-                    tabs: &[],
-                    commands: &[],
-                    projects: &projects,
-                    project_reason: None,
                     project_look: &look,
-                    files: Files::Unavailable,
-                    threads: Threads::Listing,
-                    project_files: ProjectFiles::NoProject,
-                    now_ms: 0,
+                    ..sources(&[], &[], &projects)
                 },
             );
             groups[0]
@@ -1365,147 +1261,59 @@ mod tests {
     }
 
     #[test]
-    fn a_query_matches_panes_and_hidden_tabs() {
-        let tabs = [
-            tab("t1", "editor", true),
-            pane("t1", "p1", "server", "/work/api"),
-            pane("t1", "p2", "shell", "/work/web"),
-        ];
-        let projects = ProjectHistory::default();
-        let groups = choices(
-            "api",
-            None,
-            &Sources {
-                tabs: &tabs,
-                commands: &[],
-                projects: &projects,
-                project_reason: None,
-                project_look: &|_| ProjectLook::default(),
-                files: Files::Unavailable,
-                threads: Threads::Listing,
-                project_files: ProjectFiles::NoProject,
-                now_ms: 0,
-            },
-        );
-        assert_eq!(kinds(&groups), [GroupKind::Tabs]);
-        assert_eq!(
-            groups[0]
-                .rows
-                .iter()
-                .map(|row| row.target.clone())
-                .collect::<Vec<_>>(),
-            [Target::Pane(TabId::new("t1"), PaneId::new("p1"))]
-        );
-        let groups = choices(
-            "editor",
-            None,
-            &Sources {
-                tabs: &tabs,
-                commands: &[],
-                projects: &projects,
-                project_reason: None,
-                project_look: &|_| ProjectLook::default(),
-                files: Files::Unavailable,
-                threads: Threads::Listing,
-                project_files: ProjectFiles::NoProject,
-                now_ms: 0,
-            },
-        );
-        assert_eq!(groups[0].rows[0].target, Target::Tab(TabId::new("t1")));
-    }
-
-    #[test]
-    fn scope_chips_list_one_kind() {
-        let tabs = [tab("t1", "compi", false)];
-        let commands = commands();
+    fn project_and_file_scopes_list_one_kind_with_notes() {
         let projects = history(&["/work/compi", "/work/other"]);
-        let hits = hits();
-        let sources = |files| Sources {
-            tabs: &tabs,
-            commands: &commands,
-            projects: &projects,
-            project_reason: None,
-            project_look: &|_| ProjectLook::default(),
+        let hits = [FileHit {
+            path: "/work/compi/src/main.rs".into(),
+            relative: "src/main.rs".into(),
+        }];
+        let with = |files| Sources {
             files,
-            threads: Threads::Listing,
-            project_files: ProjectFiles::NoProject,
-            now_ms: 0,
+            project_reason: Some("Select a workspace first"),
+            ..sources(&[], &[], &projects)
         };
-        let groups = choices("", Some(Scope::Projects), &sources(Files::Found(&hits)));
-        assert_eq!(kinds(&groups), [GroupKind::Projects]);
-        assert_eq!(groups[0].rows.len(), 2);
-        let groups = choices("zzz", Some(Scope::Projects), &sources(Files::Idle));
-        assert_eq!(kinds(&groups), [GroupKind::Projects]);
+        // `fuzzy_score` panics on an empty query; reaching these rows proves blank
+        // queries never call it.
+        for query in ["", " ", "\t  "] {
+            let groups = choices(query, Some(Scope::Projects), &with(Files::Idle));
+            assert_eq!(labels(&groups), ["Projects"]);
+            assert_eq!(groups[0].rows.len(), 2, "{query:?}");
+        }
+        let groups = choices("", Some(Scope::Projects), &with(Files::Idle));
+        assert_eq!(
+            groups[0].rows[0].reason.as_deref(),
+            Some("Select a workspace first")
+        );
+        let groups = choices("zzz", Some(Scope::Projects), &with(Files::Idle));
         assert!(groups[0].rows.is_empty());
         assert!(groups[0].note.is_some());
 
-        let groups = choices("", Some(Scope::Files), &sources(Files::Idle));
-        assert_eq!(kinds(&groups), [GroupKind::Files]);
+        let note = |query, files| {
+            choices(query, Some(Scope::Files), &with(files))[0]
+                .note
+                .clone()
+        };
         assert_eq!(
-            groups[0].note.as_deref(),
+            note("", Files::Idle).as_deref(),
             Some("Type to search this folder's files")
         );
-        let groups = choices("main", Some(Scope::Files), &sources(Files::Searching));
-        assert_eq!(groups[0].note.as_deref(), Some("Searching files…"));
-        let groups = choices("main", Some(Scope::Files), &sources(Files::Found(&hits)));
-        assert_eq!(kinds(&groups), [GroupKind::Files]);
-        assert_eq!(groups[0].rows.len(), 1);
-        let groups = choices("main", Some(Scope::Files), &sources(Files::Found(&[])));
-        assert!(groups[0].note.is_some());
-    }
-
-    #[test]
-    fn files_need_a_query_and_a_searchable_folder() {
-        let commands = commands();
-        let projects = ProjectHistory::default();
-        let sources = |files| Sources {
-            tabs: &[],
-            commands: &commands,
-            projects: &projects,
-            project_reason: None,
-            project_look: &|_| ProjectLook::default(),
-            files,
-            threads: Threads::Listing,
-            project_files: ProjectFiles::NoProject,
-            now_ms: 0,
-        };
-        // Nothing typed: no file group, even with a pending or finished search.
-        for files in [Files::Idle, Files::Searching, Files::Found(&[])] {
-            let groups = choices("", None, &sources(files));
-            assert!(!kinds(&groups).contains(&GroupKind::Files));
-        }
-        let groups = choices("qqq", None, &sources(Files::Searching));
-        assert_eq!(kinds(&groups), [GroupKind::Files]);
-        assert_eq!(groups[0].note.as_deref(), Some("Searching files…"));
-        assert!(choices("qqq", None, &sources(Files::Unavailable)).is_empty());
-        assert!(choices("qqq", None, &sources(Files::Found(&[]))).is_empty());
-    }
-
-    #[test]
-    fn empty_and_blank_queries_never_fuzzy_match_projects() {
-        // `fuzzy_score` panics on an empty query; reaching these rows proves it was
-        // never called with one.
-        let projects = history(&["/work/compi", "/work/other"]);
-        for query in ["", " ", "\t  "] {
-            for scope in [None, Some(Scope::Projects)] {
-                let groups = choices(
-                    query,
-                    scope,
-                    &Sources {
-                        tabs: &[],
-                        commands: &[],
-                        projects: &projects,
-                        project_reason: None,
-                        project_look: &|_| ProjectLook::default(),
-                        files: Files::Unavailable,
-                        threads: Threads::Listing,
-                        project_files: ProjectFiles::NoProject,
-                        now_ms: 0,
-                    },
-                );
-                assert_eq!(groups[0].rows.len(), 2, "{query:?} {scope:?}");
-            }
-        }
+        assert_eq!(
+            note("main", Files::Unavailable).as_deref(),
+            Some("This pane has no folder to search")
+        );
+        assert_eq!(
+            note("main", Files::Searching).as_deref(),
+            Some("Searching files…")
+        );
+        assert!(note("main", Files::Found(&[])).is_some());
+        let groups = choices("main", Some(Scope::Files), &with(Files::Found(&hits)));
+        assert_eq!(labels(&groups), ["Files"]);
+        assert_eq!(
+            groups[0].rows[0].target,
+            Target::File("/work/compi/src/main.rs".into())
+        );
+        assert_eq!(groups[0].rows[0].title, "main.rs");
+        assert_eq!(groups[0].rows[0].detail, "src/main.rs");
     }
 
     #[test]
@@ -1553,7 +1361,7 @@ mod tests {
     }
 
     #[test]
-    fn threads_match_a_query_or_fill_their_scope() {
+    fn the_threads_scope_lists_threads_newest_first_with_notes() {
         use compi_protocol::chat::ThreadActivity;
         let now = 100 * 3_600_000;
         let threads = [
@@ -1574,39 +1382,21 @@ mod tests {
                 false,
             ),
         ];
-        let tabs = [tab("t1", "api server", false)];
         let projects = ProjectHistory::default();
-        let sources = |threads| Sources {
-            tabs: &tabs,
-            commands: &[],
-            projects: &projects,
-            project_reason: None,
-            project_look: &|_| ProjectLook::default(),
-            files: Files::Unavailable,
+        let with = |threads| Sources {
             threads,
-            project_files: ProjectFiles::NoProject,
             now_ms: now,
+            ..sources(&[], &[], &projects)
         };
-        let listed = sources(Threads::Listed(&threads));
-        // Unscoped, threads wait for a query and follow the tabs.
-        assert!(!kinds(&choices("", None, &listed)).contains(&GroupKind::Threads));
-        let groups = choices("build", None, &listed);
-        assert_eq!(kinds(&groups), [GroupKind::Threads]);
-        assert_eq!(groups[0].rows[0].target, Target::Thread("c1".into()));
-        assert_eq!(groups[0].rows[0].title, "Fix the build");
-        assert_eq!(groups[0].rows[0].detail, "…/proj/compi · 5m · Working");
-        let groups = choices("api", None, &listed);
-        assert_eq!(kinds(&groups), [GroupKind::Tabs, GroupKind::Threads]);
-        assert!(groups[1].note.is_none());
-        // Still listing, an unscoped query shows no threads and no note.
-        assert_eq!(
-            kinds(&choices("api", None, &sources(Threads::Listing))),
-            [GroupKind::Tabs]
+        let listed = with(Threads::Listed(&threads));
+        // Unscoped, the palette lists commands only.
+        assert!(
+            targets(&choices("build", None, &listed))
+                .iter()
+                .all(|target| !matches!(target, Target::Thread(_)))
         );
-
-        // The scope lists every thread, newest first, with nothing typed.
         let groups = choices("", Some(Scope::Threads), &listed);
-        assert_eq!(kinds(&groups), [GroupKind::Threads]);
+        assert_eq!(labels(&groups), ["Threads"]);
         assert_eq!(
             groups[0]
                 .rows
@@ -1619,9 +1409,10 @@ mod tests {
             ]
         );
         assert!(groups[0].note.is_none());
+        let groups = choices("build", Some(Scope::Threads), &listed);
+        assert_eq!(targets(&groups), [Target::Thread("c1".into())]);
         let note = |query, threads| {
-            let groups = choices(query, Some(Scope::Threads), &sources(threads));
-            assert_eq!(kinds(&groups), [GroupKind::Threads]);
+            let groups = choices(query, Some(Scope::Threads), &with(threads));
             assert!(groups[0].rows.is_empty());
             groups[0].note.clone().unwrap()
         };
@@ -1642,23 +1433,17 @@ mod tests {
 
     #[test]
     fn project_files_list_recent_files_then_matches_with_notes() {
-        let tabs = [tab("t1", "compi build", false)];
-        let commands = commands();
         let projects = history(&["/work/compi"]);
-        let sources = |project_files| Sources {
-            tabs: &tabs,
-            commands: &commands,
-            projects: &projects,
-            project_reason: None,
-            project_look: &|_| ProjectLook::default(),
-            files: Files::Unavailable,
-            project_files,
-            threads: Threads::Listing,
-            now_ms: 0,
-        };
         let scoped = |query, project_files| {
-            let groups = choices(query, Some(Scope::ProjectFiles), &sources(project_files));
-            assert_eq!(kinds(&groups), [GroupKind::Files]);
+            let groups = choices(
+                query,
+                Some(Scope::ProjectFiles),
+                &Sources {
+                    project_files,
+                    ..sources(&[], &[], &projects)
+                },
+            );
+            assert_eq!(labels(&groups), ["Project files"]);
             let rows = groups[0]
                 .rows
                 .iter()
@@ -1728,24 +1513,5 @@ mod tests {
             scoped("gui", ProjectFiles::Failed("gone")).1.as_deref(),
             Some("Could not search files: gone")
         );
-        // A file hit opens the file; other scopes and the full list leave project files out.
-        let groups = choices(
-            "gui",
-            Some(Scope::ProjectFiles),
-            &sources(ProjectFiles::Recent(&recent)),
-        );
-        assert_eq!(
-            groups[0].rows[0].target,
-            Target::File("/work/compi/crates/client/src/gui.rs".into())
-        );
-        let groups = choices(
-            "gui",
-            None,
-            &sources(ProjectFiles::Found {
-                hits: &recent,
-                indexing: false,
-            }),
-        );
-        assert!(groups.iter().all(|group| group.label != "Project files"));
     }
 }

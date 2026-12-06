@@ -61,6 +61,71 @@ impl CommandCategory {
     }
 }
 
+/// Where the palette offers a command. This does not affect shortcut editing or CLI access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteRole {
+    /// A row of its own.
+    Top,
+    /// Only useful as a key (a direction, a numbered card, copy and paste): never listed.
+    ShortcutOnly,
+    /// Listed under its family's › row, and found by a search.
+    Member(CommandFamily),
+}
+
+/// Commands the palette lists behind one › row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CommandFamily {
+    Arrange,
+    NewChatWith,
+    Appearance,
+    TabGroup,
+    Git,
+}
+
+impl CommandFamily {
+    pub const ALL: [Self; 5] = [
+        Self::Arrange,
+        Self::NewChatWith,
+        Self::Appearance,
+        Self::TabGroup,
+        Self::Git,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Arrange => "Arrange",
+            Self::NewChatWith => "New chat with",
+            Self::Appearance => "Light or dark",
+            Self::TabGroup => "Tab group",
+            Self::Git => "Git",
+        }
+    }
+
+    /// The category whose list the family's row closes.
+    pub const fn category(self) -> CommandCategory {
+        match self {
+            Self::Arrange | Self::NewChatWith => CommandCategory::Panes,
+            Self::Appearance => CommandCategory::Appearance,
+            Self::TabGroup => CommandCategory::Tabs,
+            Self::Git => CommandCategory::Files,
+        }
+    }
+
+    /// Every query word occurs in the family's name or the words for what it holds.
+    pub fn matches_query(self, query: &str) -> bool {
+        let words = match self {
+            Self::Arrange => "layout columns rows grid arrangement",
+            Self::NewChatWith => "agent ai chat",
+            Self::Appearance => "appearance theme mode system",
+            Self::TabGroup => "group tabs",
+            Self::Git => "branch fetch pull push",
+        };
+        query.split_whitespace().all(|word| {
+            contains_ignore_case(self.label(), word) || contains_ignore_case(words, word)
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct CommandSpec {
     pub command: Command,
@@ -279,6 +344,29 @@ impl CommandSpec {
             Platform::Windows | Platform::Linux => self.windows_shortcut,
         }
     }
+
+    /// Whether Settings → Keyboard lets users edit this command's shortcut.
+    pub fn shortcut_editable(&self) -> bool {
+        use Command::*;
+        self.command.sidebar_card().is_none()
+            && (self.mac_shortcut.is_some()
+                || self.windows_shortcut.is_some()
+                || matches!(
+                    self.command,
+                    SwitchTab
+                        | NewTerminalTab
+                        | NewThreadTab
+                        | OpenChat
+                        | Threads
+                        | JumpProject
+                        | ShowFiles
+                        | ShowChanges
+                        | TogglePaneZoom
+                        | TogglePaneFloat
+                        | OpenBrowser
+                ))
+    }
+
     pub fn configured_shortcut<'a>(
         &'static self,
         platform: Platform,
@@ -485,6 +573,39 @@ impl Command {
             | OpenNotificationSettings
             | TestNotification
             | Quit => CommandCategory::System,
+        }
+    }
+
+    /// Where the palette offers the command.
+    pub const fn palette_role(self) -> PaletteRole {
+        use Command::*;
+        match self {
+            OpenPalette | SidebarCard1 | SidebarCard2 | SidebarCard3 | SidebarCard4
+            | SidebarCard5 | SidebarCard6 | SidebarCard7 | SidebarCard8 | SidebarCard9
+            | PreviousTab | NextTab | MoveTabLeft | MoveTabRight | FocusLeft | FocusRight
+            | FocusUp | FocusDown | ResizeSplitDecrease | ResizeSplitIncrease | SwapPaneLeft
+            | SwapPaneRight | SwapPaneUp | SwapPaneDown | ToggleFloatingFocus
+            | NextFloatingPane | Copy | Paste | SelectAll | ZoomIn | ZoomOut | ZoomReset
+            | BrowserBack | BrowserForward | BrowserReload | FocusAddressBar | NextChange
+            | PreviousChange => PaletteRole::ShortcutOnly,
+            LayoutColumns | LayoutRows | LayoutGrid | LayoutMainSide | LayoutMainTop
+            | LayoutEqualize | MirrorArrangement | FlipArrangement | RestoreArrangement
+            | SaveArrangement => PaletteRole::Member(CommandFamily::Arrange),
+            OpenChatWith(_) => PaletteRole::Member(CommandFamily::NewChatWith),
+            ToggleThemeAppearance | AppearanceSystem | AppearanceLight | AppearanceDark => {
+                PaletteRole::Member(CommandFamily::Appearance)
+            }
+            GroupTab
+            | RemoveTabFromGroup
+            | RenameTabGroup
+            | ToggleTabGroupFold
+            | UngroupTabGroup
+            | CloseTabGroup
+            | MoveTabGroupToNewWindow => PaletteRole::Member(CommandFamily::TabGroup),
+            GitFetch | GitPull | GitPush | SwitchBranch | CreateBranch => {
+                PaletteRole::Member(CommandFamily::Git)
+            }
+            _ => PaletteRole::Top,
         }
     }
 
@@ -1541,6 +1662,41 @@ fn is_modifier(part: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_catalog_has_fifty_commands_including_platform_only_defaults() {
+        assert_eq!(
+            REGISTRY
+                .iter()
+                .filter(|spec| spec.shortcut_editable())
+                .count(),
+            50
+        );
+        assert!(Command::OpenFile.spec().shortcut_editable());
+    }
+
+    #[test]
+    fn configured_sidebar_shortcut_still_resolves_outside_the_editable_catalog() {
+        let context = CommandContext {
+            sidebar_cards: 1,
+            ..ready()
+        };
+        let overrides = HashMap::from([("sidebar_card_1".to_owned(), "ctrl-alt-1".to_owned())]);
+        assert!(!Command::SidebarCard1.spec().shortcut_editable());
+        assert_eq!(
+            resolve_key(
+                Platform::Windows,
+                ShortcutKey {
+                    alt: true,
+                    ..ctrl("1")
+                },
+                InputOwner::Terminal,
+                &context,
+                &overrides,
+            ),
+            KeyRoute::Command(Command::SidebarCard1)
+        );
+    }
 
     #[test]
     fn local_restart_controls_do_not_offer_remote_shutdown() {

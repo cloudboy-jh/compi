@@ -175,6 +175,8 @@ pub struct ReadFile {
 
 /// The most addresses a window remembers for a blank Browser pane's Recent list.
 pub const MAX_RECENT_ADDRESSES: usize = 5;
+/// Palette commands remembered as run last, for the palette's Recent group.
+pub const MAX_RECENT_COMMANDS: usize = 5;
 
 /// The most files a window remembers opening per project, for Find file in project.
 pub const MAX_PROJECT_FILES: usize = 20;
@@ -256,6 +258,10 @@ pub struct ClientState {
     /// selected. Additive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_project: Option<Project>,
+    /// Palette commands run last, by command id, most recent first. Additive; at most
+    /// `MAX_RECENT_COMMANDS`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_commands: Vec<String>,
 }
 
 impl Default for ClientState {
@@ -284,6 +290,7 @@ impl Default for ClientState {
             folded_projects: Vec::new(),
             folded_groups: Vec::new(),
             last_project: None,
+            recent_commands: Vec::new(),
         }
     }
 }
@@ -349,6 +356,14 @@ impl ClientState {
             .iter()
             .find(|files| files.project == *project)
             .map_or(&[], |files| &files.paths)
+    }
+
+    /// Remembers command `id` as the palette command run last, dropping the oldest past
+    /// `MAX_RECENT_COMMANDS`.
+    pub fn remember_command(&mut self, id: &str) {
+        self.recent_commands.retain(|known| known != id);
+        self.recent_commands.insert(0, id.to_owned());
+        self.recent_commands.truncate(MAX_RECENT_COMMANDS);
     }
 
     /// Pins tab `id` after the tabs pinned before it, or unpins it.
@@ -2402,6 +2417,26 @@ mod tests {
                 .iter()
                 .any(|url| url.starts_with("https://example.com"))
         );
+        let expected = slot.state.clone();
+        slot.save().unwrap();
+        drop(slot);
+        let slot = StateSlot::claim_in(&directory.0, &ClientState::default()).unwrap();
+        assert_eq!(slot.state, expected);
+    }
+
+    #[test]
+    fn recent_commands_keep_the_last_run_first_and_survive_restart() {
+        let directory = Directory::new();
+        let mut slot = StateSlot::claim_in(&directory.0, &ClientState::default()).unwrap();
+        for id in ["new_tab", "quit", "git_push", "new_tab"] {
+            slot.state.remember_command(id);
+        }
+        assert_eq!(slot.state.recent_commands, ["new_tab", "git_push", "quit"]);
+        for index in 0..MAX_RECENT_COMMANDS {
+            slot.state.remember_command(&format!("command_{index}"));
+        }
+        assert_eq!(slot.state.recent_commands.len(), MAX_RECENT_COMMANDS);
+        assert!(!slot.state.recent_commands.iter().any(|id| id == "new_tab"));
         let expected = slot.state.clone();
         slot.save().unwrap();
         drop(slot);

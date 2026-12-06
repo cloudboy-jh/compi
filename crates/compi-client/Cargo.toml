@@ -25,6 +25,8 @@ libc = "0.2"
 async-channel.workspace = true
 base64.workspace = true
 smallvec.workspace = true
+symphonia = { version = "=0.6.1", default-features = false, features = ["mp3", "pcm", "wav"] }
+tempfile = "3"
 gpui = { package = "gpui-pre", version = "=0.3.8", default-features = false }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.8" }
 gpui-component = { version = "=0.7.1", default-features = false, features = [
@@ -103,6 +105,10 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 webview2-com = "0.39"
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dev-dependencies]
+symphonia = { version = "=0.6.1", default-features = false, features = ["mp3", "pcm", "wav"] }
+tempfile = "3"
 
 [build-dependencies]
 serde.workspace = true

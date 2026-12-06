@@ -156,6 +156,10 @@
             <RegistryValue Root="HKCU" Key="Software\Classes\Directory\Background\shell\Compi" Name="Icon" Type="string" Value="[INSTALLFOLDER]compi.exe,0" />
             <RegistryValue Root="HKCU" Key="Software\Classes\Directory\Background\shell\Compi\command" Type="string" Value="&quot;[INSTALLFOLDER]compi.exe&quot; --open &quot;%V&quot;" />
           </Component>
+          <Component Id="SoundNotice" Guid="{D8D8A1C7-D714-4CBF-BC03-7430C7B7CC48}">
+            <File Id="SoundNoticeFile" Source="$(var.ProjectDir)\assets\sounds\NOTICE" Name="SOUND-NOTICE.txt" />
+            <RegistryValue Root="HKCU" Key="Software\Compi" Name="SoundNotice" Type="integer" Value="1" KeyPath="yes" />
+          </Component>
           <Directory Id="VersionsFolder" Name="versions">
             <Directory Id="PayloadFolder" Name="$(var.Version)">
               <!-- Running older generations remain runnable across upgrade and rollback.
@@ -221,6 +225,7 @@
 
     <Feature Id="MainFeature" Title="Compi" Level="1">
       <ComponentRef Id="ProductFiles" />
+      <ComponentRef Id="SoundNotice" />
       <ComponentRef Id="PayloadClient" />
       <ComponentRef Id="PayloadDaemon" />
       <ComponentRef Id="PayloadWorker" />

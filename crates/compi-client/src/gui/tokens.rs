@@ -33,6 +33,9 @@ pub(crate) const UI_SMALL_TEXT_SIZE: f32 = 13.0;
 /// Metadata: times, counts, hints, chips.
 pub(crate) const UI_MICRO_TEXT_SIZE: f32 = 12.0;
 pub(crate) const UI_SMALL_LINE_HEIGHT: f32 = 18.0;
+/// A line of body text that leads a row (a toast's or a setting's title); icons beside
+/// it are centred on this line, not on the row.
+pub(crate) const UI_BODY_LINE_HEIGHT: f32 = 20.0;
 /// Dialog and empty-state titles only.
 pub(crate) const UI_TITLE_TEXT_SIZE: f32 = 16.0;
 /// Dashboard figures: Monitor's big readings, the only text above the title size.

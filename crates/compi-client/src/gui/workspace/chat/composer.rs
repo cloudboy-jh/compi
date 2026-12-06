@@ -1498,8 +1498,8 @@ impl CompiApp {
             .child(
                 div()
                     .size_full()
-                    // The accent tint of an active drop target.
-                    .bg(accent.opacity(0.08))
+                    // The accent tint of an active drop target, as a pane drop zone's.
+                    .bg(accent.opacity(super::super::pane_drag::ZONE_FILL_ALPHA))
                     .flex()
                     .flex_col()
                     .items_center()

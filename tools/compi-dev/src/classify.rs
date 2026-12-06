@@ -41,6 +41,7 @@ pub fn classify(path: &str) -> &'static [Component] {
             return &[Daemon];
         }
         "assets/Compi-desktopappicon-v4.ico" => return &[Client, Daemon],
+        "assets/sounds/NOTICE" => return &[Client],
         path if path.starts_with("assets/sounds/") && path.ends_with(".wav") => return &[Client],
         _ => {}
     }
@@ -97,6 +98,8 @@ mod tests {
             "crates/compi-client/fonts/catalog.json",
             "assets/sounds/needs-you.wav",
             "assets/sounds/finished.wav",
+            "assets/sounds/finished-celebration.wav",
+            "assets/sounds/NOTICE",
             "crates/compi-update/src/lib.rs",
         ] {
             assert_eq!(classify(path), &[Client], "{path}");

@@ -5,7 +5,6 @@ use compi_protocol::chat::ThreadActivity;
 use gpui::{Animation, AnimationExt, ease_out_quint};
 use gpui_component::ThemeStyled as _;
 
-const OVERLAY_CLOSE_DURATION: Duration = Duration::from_millis(120);
 /// How far a drop-down list slides down as it opens.
 const DROP_DOWN_SLIDE: f32 = 8.0;
 /// Widest a drop-down list grows.
@@ -13,12 +12,13 @@ const DROP_DOWN_WIDTH: f32 = 620.0;
 /// Tallest a drop-down list's rows grow.
 const DROP_DOWN_LIST_HEIGHT: f32 = 420.0;
 
-/// How long a closing overlay fades out: not at all with reduced motion.
+/// How long a closing overlay fades out: as long as every transition, or not at all
+/// with reduced motion.
 pub(in crate::gui) fn overlay_close_duration() -> Duration {
     if super::motion::reduced() {
         Duration::ZERO
     } else {
-        OVERLAY_CLOSE_DURATION
+        super::motion::TRANSITION
     }
 }
 
@@ -35,7 +35,7 @@ impl CompiApp {
                 1.0
             };
             return wrapper
-                .opacity((1.0 - progress).clamp(0.0, 1.0))
+                .opacity(1.0 - ease_out_quint()(progress.clamp(0.0, 1.0)))
                 .into_any_element();
         }
         if super::motion::reduced() {
@@ -60,15 +60,16 @@ impl CompiApp {
     /// The overlay's choices under their group headings, at most `max_height` tall.
     /// Palette rows lead with their project's icon, their file's language icon or their
     /// kind's; a note (Searching files…) follows the last group's rows.
-    pub(super) fn render_choice_rows(&self, max_height: f32, cx: &Context<Self>) -> AnyElement {
+    fn render_choice_rows(
+        &self,
+        choices: Vec<Choice>,
+        note: Option<(&'static str, String)>,
+        max_height: f32,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let colors = *self.colors();
         let dark = self.theme.is_dark();
         let palette = matches!(self.overlay, Some(Overlay::Palette));
-        let (choices, note) = if palette {
-            self.palette_choices(cx)
-        } else {
-            (self.overlay_choices(cx), None)
-        };
         let muted = color(modal_text_color(colors.muted, &colors));
         let heading = move |group: &'static str| {
             div()
@@ -82,22 +83,22 @@ impl CompiApp {
         };
         let mut rows = Vec::new();
         let mut previous_group = None;
+        // A scoped palette's chip already names its one group.
+        let headings = !(palette && self.palette_scope().is_some());
         for (index, choice) in choices.into_iter().enumerate() {
             let group_heading = if choice.group != previous_group {
                 previous_group = choice.group;
-                choice.group
+                choice.group.filter(|_| headings)
             } else {
                 None
             };
             let selected = index == self.overlay_index;
-            let description = if palette {
-                match &choice.action {
-                    ChoiceAction::Command(command) => command.description(),
-                    _ => None,
-                }
-            } else {
-                None
-            };
+            // Commands and families are one line: a name, then a shortcut or ›.
+            let command = matches!(
+                choice.action,
+                ChoiceAction::Command(_) | ChoiceAction::Family(_)
+            );
+            let family = matches!(choice.action, ChoiceAction::Family(_));
             // A thread row ends with a dot while it works or waits, then × to delete it.
             let thread = match &choice.action {
                 ChoiceAction::Thread(chat) if palette => self.palette_thread(chat),
@@ -110,15 +111,14 @@ impl CompiApp {
             });
             let delete = thread.map(|thread| thread.chat.id.clone());
             // Project rows lead with their project's icon, threads with their agent's
-            // mark, a file with its language's icon, the rest with their kind's.
-            let leading: Option<AnyElement> = if !palette {
+            // mark, a file with its language's icon; commands lead with nothing.
+            let leading: Option<AnyElement> = if !palette || command {
                 None
             } else if let Some(project) = self.palette_row_project(&choice.action) {
                 Some(self.project_icon(Some(&project), ICON_MARK))
             } else {
                 let glyph = |icon| controls::glyph(icon, muted).into_any_element();
                 Some(match &choice.action {
-                    ChoiceAction::Command(_) => glyph(IconName::Command),
                     ChoiceAction::File(path) => {
                         match content::language_icon(content::LanguageHint::Path(path)) {
                             Some(icon) => icon.image(dark).into_any_element(),
@@ -135,10 +135,19 @@ impl CompiApp {
                     _ => glyph(IconName::SquareTerminal),
                 })
             };
-            let (shortcut, detail) = if matches!(&choice.action, ChoiceAction::Command(_)) {
-                ((!choice.detail.is_empty()).then_some(choice.detail), None)
+            // A command that can't run says why where its shortcut would be.
+            let disabled = choice.reason.is_some();
+            let (shortcut, detail, reason) = if command {
+                let trailing = choice.reason.or_else(|| {
+                    (!choice.detail.is_empty()).then(|| controls::key_label(&choice.detail))
+                });
+                (trailing, None, None)
             } else {
-                (None, (!choice.detail.is_empty()).then_some(choice.detail))
+                (
+                    None,
+                    (!choice.detail.is_empty()).then_some(choice.detail),
+                    choice.reason,
+                )
             };
             let line = |text: Option<String>, size: f32| {
                 text.map(|text| {
@@ -157,6 +166,8 @@ impl CompiApp {
                 .min_h(ui_rems(HEIGHT_ROW))
                 .px_2()
                 .py_1p5()
+                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
                 .flex()
                 .items_start()
                 .gap_2()
@@ -164,7 +175,7 @@ impl CompiApp {
                 // The keyboard's row is the list's pick: filled, as a menu's is.
                 .when(selected, |row| row.bg(color(colors.selected)))
                 .text_color(color(modal_text_color(
-                    if choice.reason.is_some() {
+                    if disabled {
                         colors.muted
                     } else {
                         colors.foreground
@@ -188,9 +199,11 @@ impl CompiApp {
                     row.child(
                         div()
                             .flex_none()
+                            .w(ui_rems(ICON_MARK))
                             .h(ui_rems(UI_SMALL_LINE_HEIGHT))
                             .flex()
                             .items_center()
+                            .justify_center()
                             .child(leading),
                     )
                 })
@@ -213,18 +226,25 @@ impl CompiApp {
                                     div()
                                         .min_w_0()
                                         .flex_1()
-                                        .font_weight(FontWeight::MEDIUM)
+                                        .when(!command, |title| {
+                                            title.font_weight(FontWeight::MEDIUM)
+                                        })
                                         .child(choice.title),
                                 )
                                 .when_some(shortcut, |row, shortcut| {
                                     row.child(
                                         div()
                                             .flex_none()
+                                            .max_w(gpui::relative(0.5))
+                                            .truncate()
                                             .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                                             .font_weight(FontWeight::NORMAL)
                                             .text_color(muted)
                                             .child(shortcut),
                                     )
+                                })
+                                .when(family, |row| {
+                                    row.child(controls::glyph(IconName::ChevronRight, muted))
                                 })
                                 .when(dot.is_some() || delete.is_some(), |line| {
                                     line.child(
@@ -274,9 +294,8 @@ impl CompiApp {
                                     )
                                 }),
                         )
-                        .children(line(description.map(str::to_owned), UI_SMALL_TEXT_SIZE))
                         .children(line(detail, UI_SMALL_TEXT_SIZE))
-                        .children(line(choice.reason, UI_MICRO_TEXT_SIZE)),
+                        .children(line(reason, UI_MICRO_TEXT_SIZE)),
                 );
             rows.push(
                 div()
@@ -1066,14 +1085,21 @@ impl CompiApp {
         let top = CHROME_HEIGHT + 6.0;
         let scale = self.ui_scale(crate::config::UiTextArea::Interface);
         let panel_width = (viewport_width - 32.0).clamp(1.0, DROP_DOWN_WIDTH * scale);
-        // Room under the query field, keeping a margin at the window's bottom.
-        let list_height = (overlay_height - top - 64.0 * scale)
+        // Room under the query field (and the palette's footer), keeping a margin at the
+        // window's bottom.
+        let footer = if matches!(self.overlay, Some(Overlay::Palette)) {
+            HEIGHT_ROW
+        } else {
+            0.0
+        };
+        let list_height = (overlay_height - top - (64.0 + footer) * scale)
             .clamp(80.0 * scale, DROP_DOWN_LIST_HEIGHT * scale);
         let scope = self.palette_scope();
         let (placeholder, chip) = match &self.overlay {
             Some(Overlay::Palette) => (
                 match scope {
-                    None => "Search commands, tabs, threads, projects and files",
+                    None => "Search commands",
+                    Some(palette::Scope::Family(_)) => "Search these commands",
                     Some(palette::Scope::Projects) => "Search visited folders",
                     Some(palette::Scope::Files) => "Search this folder's files",
                     Some(palette::Scope::ProjectFiles) => "Search this project's files",
@@ -1096,6 +1122,16 @@ impl CompiApp {
             ),
             _ => ("Search", None),
         };
+        let palette = matches!(self.overlay, Some(Overlay::Palette));
+        let (choices, note) = if palette {
+            self.palette_choices(cx)
+        } else {
+            (self.overlay_choices(cx), None)
+        };
+        let change_shortcut = palette
+            && choices.get(self.overlay_index).is_some_and(|choice| {
+                matches!(choice.action, ChoiceAction::Command(command) if command.spec().shortcut_editable())
+            });
         div()
             .id("overlay-backdrop")
             .absolute()
@@ -1130,8 +1166,44 @@ impl CompiApp {
                     .overflow_hidden()
                     .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                     .child(self.render_drop_down_field(placeholder, chip, cx))
-                    .child(self.render_choice_rows(list_height, cx)),
+                    .child(self.render_choice_rows(choices, note, list_height, cx))
+                    .when(palette, |panel| {
+                        panel.child(self.render_palette_footer(scope, change_shortcut))
+                    }),
             )
+            .into_any_element()
+    }
+
+    /// The palette's keys, including shortcut editing when the selected command offers it.
+    fn render_palette_footer(
+        &self,
+        scope: Option<palette::Scope>,
+        change_shortcut: bool,
+    ) -> AnyElement {
+        let colors = *self.colors();
+        let commands = matches!(scope, None | Some(palette::Scope::Family(_)));
+        let change = if cfg!(target_os = "macos") {
+            "⌘↩ change shortcut"
+        } else {
+            "Ctrl+↩ change shortcut"
+        };
+        let enter = if commands { "↩ run" } else { "↩ open" };
+        let keys = ["↑↓ move", enter]
+            .into_iter()
+            .chain(change_shortcut.then_some(change))
+            .chain(["esc close"]);
+        div()
+            .flex_none()
+            .h(ui_rems(HEIGHT_ROW))
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_4()
+            .border_t_1()
+            .border_color(color(colors.border))
+            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+            .text_color(color(modal_text_color(colors.muted, &colors)))
+            .children(keys.map(|key| div().flex_none().child(key)))
             .into_any_element()
     }
 

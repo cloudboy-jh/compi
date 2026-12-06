@@ -229,6 +229,8 @@ struct ControlPalette {
     /// Outline buttons: rest, hover and pressed backgrounds, and their text.
     outline: [u32; 3],
     outline_text: u32,
+    soft: [u32; 3],
+    soft_text: u32,
     /// Ghost buttons: hover and pressed backgrounds, the selected one, and their text.
     ghost_hover: u32,
     ghost_pressed: u32,
@@ -252,6 +254,8 @@ impl ControlPalette {
     fn derive(colors: &ThemeColors) -> Self {
         let background = colors.background;
         let outline = [colors.surface_hover, colors.selected, colors.pressed];
+        let soft =
+            [0.10, 0.15, 0.20].map(|amount| blend_rgb(background, colors.foreground, amount));
         let ghost_pressed = colors.pressed;
         let opaque = background & 0x00ff_ffff;
         let ghost_backdrops = [
@@ -282,6 +286,8 @@ impl ControlPalette {
         Self {
             outline,
             outline_text: ui_text_color_for(colors.foreground, &outline),
+            soft,
+            soft_text: ui_text_color_for(colors.foreground, &soft),
             ghost_hover: colors.surface_hover,
             ghost_pressed,
             selected: colors.selected,
@@ -409,6 +415,7 @@ impl ControlSize {
 enum Variant {
     Ghost,
     Outline,
+    Soft,
     Primary,
     Danger,
 }
@@ -512,6 +519,19 @@ impl Control {
         self
     }
 
+    /// A roomier, borderless action with a neutral fill.
+    pub(super) fn soft(mut self) -> Self {
+        self.variant = Variant::Soft;
+        self
+    }
+
+    /// A ghost button's label in muted text: an offer in an empty slot (Add shortcut)
+    /// that should not read as a value.
+    pub(super) fn quiet(mut self) -> Self {
+        self.quiet = true;
+        self
+    }
+
     /// Filled with the accent: the one primary action of its surface.
     pub(super) fn primary(mut self) -> Self {
         self.variant = Variant::Primary;
@@ -596,7 +616,11 @@ impl RenderOnce for Control {
         let (_, palette) = control_theme(cx);
         let size = self.size;
         let mut button = Button::new("control")
-            .with_size(size.kit())
+            .with_size(if self.variant == Variant::Soft {
+                Size::Medium
+            } else {
+                size.kit()
+            })
             .tab_stop(self.tab_stop)
             .selected(self.selected)
             .disabled(self.disabled.is_some())
@@ -623,6 +647,18 @@ impl RenderOnce for Control {
                     })),
             ),
             Variant::Outline => button,
+            Variant::Soft => button
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(color(palette.soft[0]))
+                        .foreground(color(palette.soft_text))
+                        .hover(color(palette.soft[1]))
+                        .active(color(palette.soft[2])),
+                )
+                // Kit fades custom backgrounds at rest. Keep the enabled fill visible.
+                .when(self.disabled.is_none(), |button| {
+                    button.bg(color(palette.soft[0]))
+                }),
             Variant::Primary => button.primary(),
             Variant::Danger => button.danger(),
         };
@@ -632,6 +668,7 @@ impl RenderOnce for Control {
             Variant::Ghost if self.quiet => palette.quiet_text,
             Variant::Ghost => palette.ghost_text,
             Variant::Outline => palette.outline_text,
+            Variant::Soft => palette.soft_text,
             Variant::Primary => palette.primary_text,
             Variant::Danger => palette.danger_text,
         });
@@ -1635,6 +1672,8 @@ pub(super) struct SelectOption {
     font: Option<SharedString>,
     disabled: bool,
     preview: Option<OptionPreview>,
+    auditionable: bool,
+    removable: bool,
 }
 
 pub(super) fn select_option(label: impl Into<SharedString>) -> SelectOption {
@@ -1644,6 +1683,8 @@ pub(super) fn select_option(label: impl Into<SharedString>) -> SelectOption {
         font: None,
         disabled: false,
         preview: None,
+        auditionable: false,
+        removable: false,
     }
 }
 
@@ -1672,6 +1713,18 @@ impl SelectOption {
         self.preview = Some(Rc::new(draw));
         self
     }
+
+    /// Offers Play without making the option a selection.
+    pub(super) fn auditionable(mut self) -> Self {
+        self.auditionable = true;
+        self
+    }
+
+    /// Offers Remove without making the option a selection.
+    pub(super) fn removable(mut self) -> Self {
+        self.removable = true;
+        self
+    }
 }
 
 /// A choice among options. Build with [`select`].
@@ -1686,6 +1739,8 @@ pub(super) struct Select {
     anchor: Anchor,
     full_width: bool,
     on_open_change: Option<OpenHandler>,
+    on_audition: Option<Rc<dyn Fn(usize) -> String>>,
+    on_remove: Option<PickHandler>,
     on_pick: Option<PickHandler>,
 }
 
@@ -1709,6 +1764,8 @@ pub(super) fn select(
         anchor: Anchor::TopLeft,
         full_width: false,
         on_open_change: None,
+        on_audition: None,
+        on_remove: None,
         on_pick: None,
     }
 }
@@ -1747,6 +1804,21 @@ impl Select {
         self
     }
 
+    /// Plays an auditionable option and returns the message shown below the list.
+    pub(super) fn on_audition(mut self, handler: impl Fn(usize) -> String + 'static) -> Self {
+        self.on_audition = Some(Rc::new(handler));
+        self
+    }
+
+    /// Removes an option by index without picking it.
+    pub(super) fn on_remove(
+        mut self,
+        handler: impl Fn(&usize, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_remove = Some(Rc::new(handler));
+        self
+    }
+
     /// Runs with the picked option's index; the list closes after it.
     pub(super) fn on_pick(
         mut self,
@@ -1763,6 +1835,7 @@ struct SelectList {
     typed: String,
     typed_at: Option<Instant>,
     scroll: ScrollHandle,
+    audition_result: Option<SharedString>,
 }
 
 /// Where typing `typed` jumps from `from`: the next option starting with it, or for a
@@ -1875,11 +1948,16 @@ impl Select {
                 typed: String::new(),
                 typed_at: None,
                 scroll,
+                audition_result: None,
             }
         });
-        let (highlight, scroll) = {
+        let (highlight, scroll, audition_result) = {
             let list = list.read(cx);
-            (list.highlight, list.scroll.clone())
+            (
+                list.highlight,
+                list.scroll.clone(),
+                list.audition_result.clone(),
+            )
         };
         let pick: PickHandler = {
             let on_pick = self.on_pick.clone();
@@ -1893,9 +1971,22 @@ impl Select {
                 }
             })
         };
+        let audition = self.on_audition.as_ref().map(|handler| -> PickHandler {
+            let handler = handler.clone();
+            let list = list.clone();
+            Rc::new(move |index, _, cx| {
+                let result = handler(*index).into();
+                list.update(cx, |list, cx| {
+                    list.audition_result = Some(result);
+                    cx.notify();
+                });
+            })
+        });
         let options = self.options.clone();
         let on_key: KeyHandler = {
             let list = list.clone();
+            let audition = audition.clone();
+            let remove = self.on_remove.clone();
             let pick = pick.clone();
             Rc::new(move |key, window, cx| {
                 let count = options.len();
@@ -1911,6 +2002,29 @@ impl Select {
                     "enter" => {
                         if options.get(current).is_some_and(|option| !option.disabled) {
                             pick(&current, window, cx);
+                        }
+                        return;
+                    }
+                    "right"
+                        if !key.modifiers.control
+                            && !key.modifiers.alt
+                            && !key.modifiers.platform =>
+                    {
+                        if let Some(audition) = &audition
+                            && options
+                                .get(current)
+                                .is_some_and(|option| option.auditionable && !option.disabled)
+                        {
+                            audition(&current, window, cx);
+                        }
+                        return;
+                    }
+                    "delete" | "backspace" if remove.is_some() => {
+                        if let Some(remove) = &remove
+                            && options[current].removable
+                            && !options[current].disabled
+                        {
+                            remove(&current, window, cx);
                         }
                         return;
                     }
@@ -1945,6 +2059,13 @@ impl Select {
         let rows = self.options.iter().enumerate().map(|(index, option)| {
             let pick = pick.clone();
             let list = list.clone();
+            let play = audition
+                .as_ref()
+                .filter(|_| option.auditionable && !option.disabled);
+            let remove = self
+                .on_remove
+                .as_ref()
+                .filter(|_| option.removable && !option.disabled);
             div()
                 .id(index)
                 .min_h(ui_rems(HEIGHT_MENU_ROW))
@@ -1959,11 +2080,12 @@ impl Select {
                     row.when(index == highlight, |row| row.bg(color(palette.selected)))
                         .cursor_pointer()
                         .on_mouse_move(move |_, _, cx| {
+                            if list.read(cx).highlight == index {
+                                return;
+                            }
                             list.update(cx, |list, cx| {
-                                if list.highlight != index {
-                                    list.highlight = index;
-                                    cx.notify();
-                                }
+                                list.highlight = index;
+                                cx.notify();
                             });
                         })
                         .on_click(move |_, window, cx| {
@@ -1988,6 +2110,7 @@ impl Select {
                 .child(
                     div()
                         .min_w_0()
+                        .when(audition.is_some(), |text| text.flex_1())
                         .flex()
                         .flex_col()
                         .when_some(option.font.clone(), |text, font| text.font_family(font))
@@ -2008,20 +2131,66 @@ impl Select {
                             )
                         }),
                 )
+                .when_some(play, |row, play| {
+                    let play = play.clone();
+                    row.child(
+                        icon_button(
+                            ("option-play", index),
+                            IconName::Play,
+                            format!("Play {}", option.label),
+                        )
+                        .ghost()
+                        .tab_stop(false)
+                        .on_click(move |_, window, cx| play(&index, window, cx)),
+                    )
+                })
+                .when_some(remove, |row, remove| {
+                    let remove = remove.clone();
+                    row.child(
+                        icon_button(
+                            ("option-remove", index),
+                            IconName::X,
+                            format!("Remove {}", option.label),
+                        )
+                        .ghost()
+                        .tab_stop(false)
+                        .on_click(move |_, window, cx| remove(&index, window, cx)),
+                    )
+                })
         });
-        popup_keys(focus, Some(on_key)).child(
-            div()
-                .id(child_id(&self.id, "options"))
-                .min_w(ui_rems(160.0))
-                .max_w(ui_rems(POPUP_MAX_WIDTH))
-                .max_h(ui_rems(POPUP_MAX_HEIGHT))
-                .overflow_y_scroll()
-                .track_scroll(&scroll)
-                .flex()
-                .flex_col()
-                .gap_px()
-                .children(rows),
-        )
+        popup_keys(focus, Some(on_key))
+            .when(audition.is_some(), |panel| {
+                panel.flex().flex_col().max_w(ui_rems(POPUP_MAX_WIDTH))
+            })
+            .child(
+                div()
+                    .id(child_id(&self.id, "options"))
+                    .min_w(ui_rems(160.0))
+                    .max_w(ui_rems(POPUP_MAX_WIDTH))
+                    .max_h(ui_rems(POPUP_MAX_HEIGHT))
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .flex()
+                    .flex_col()
+                    .gap_px()
+                    .children(rows),
+            )
+            .when(audition.is_some(), |panel| {
+                panel.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                        .text_color(color(palette.popup_muted))
+                        .child(audition_result.unwrap_or_else(|| {
+                            if self.options.iter().any(|option| option.removable) {
+                                "→ Play · Enter choose · Delete remove".into()
+                            } else {
+                                "→ Play · Enter choose".into()
+                            }
+                        })),
+                )
+            })
     }
 }
 
@@ -2480,6 +2649,12 @@ mod tests {
                 .outline
                 .iter()
                 .map(|&background| (palette.outline_text, background, "outline"))
+                .chain(
+                    palette
+                        .soft
+                        .iter()
+                        .map(|&background| (palette.soft_text, background, "soft")),
+                )
                 .chain(
                     palette
                         .primary

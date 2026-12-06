@@ -14,14 +14,46 @@
 //! system notification calls must stay unused.
 //!
 //! Native sounds travel in the system notification. Unpackaged Windows apps cannot
-//! attach a custom audio file to a toast: for Compi's own cues we submit a silent
-//! toast and play the WAV only when Windows reports that notifications are unrestricted.
+//! attach a custom audio file to a toast: for custom cues we submit a silent toast
+//! and play the WAV only when Windows reports that notifications are unrestricted.
 //!
 //! On both platforms a successful [`show`] means the OS took the notification,
 //! not that it was presented: the user or a quiet mode may still hide it.
 
 use crate::config::NotificationSound;
 use gpui::App;
+use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+type BundledCue = &'static [u8];
+#[cfg(target_os = "macos")]
+type BundledCue = &'static str;
+
+fn bundled_cue(sound: NotificationSound, finished: bool) -> Option<BundledCue> {
+    macro_rules! cue {
+        ($name:literal) => {{
+            #[cfg(windows)]
+            let cue = include_bytes!(concat!("../../../../assets/sounds/", $name));
+            #[cfg(target_os = "macos")]
+            let cue = $name;
+            Some(cue)
+        }};
+    }
+    match sound {
+        NotificationSound::Compi if finished => cue!("finished.wav"),
+        NotificationSound::Compi => cue!("needs-you.wav"),
+        NotificationSound::AttentionUrgent => cue!("attention-urgent.wav"),
+        NotificationSound::FinishedConfirm => cue!("finished-confirm.wav"),
+        NotificationSound::FinishedSimple => cue!("finished-simple.wav"),
+        NotificationSound::FinishedCelebration => cue!("finished-celebration.wav"),
+        _ => None,
+    }
+}
+
+fn imported_file(path: Option<&Path>) -> Result<&Path, &'static str> {
+    path.filter(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_file()))
+        .ok_or("The imported notification sound file is missing")
+}
 
 /// A notification to post. Posting the same `tag` again replaces the earlier
 /// notification.
@@ -33,6 +65,8 @@ pub(in crate::gui) struct OsNotice {
     pub sound: NotificationSound,
     /// Selects the Finished cue rather than Needs you when `sound` is Compi.
     pub finished: bool,
+    /// Local file for the selected imported sound, if it exists in the catalog.
+    pub imported_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,21 +162,35 @@ pub(in crate::gui) fn status() -> OsStatus {
 pub(in crate::gui) fn play_sound(
     sound: NotificationSound,
     finished: bool,
+    imported_path: Option<&Path>,
 ) -> Result<SoundPlayed, String> {
     let sound = sound.on_this_system();
     #[cfg(windows)]
     {
-        toast::play_sound(sound, finished).map(|()| SoundPlayed::Played)
+        toast::play_sound(sound, finished, imported_path).map(|()| SoundPlayed::Played)
     }
     #[cfg(target_os = "macos")]
     {
-        mac::play_sound(sound, finished)
+        mac::play_sound(sound, finished, imported_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_import_preview_does_not_play_a_fallback() {
+        assert_eq!(
+            play_sound(NotificationSound::Imported(1), false, None),
+            Err("The imported notification sound file is missing".into())
+        );
     }
 }
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use super::{NotificationSound, OsNotice, OsSubmit, SoundPlayed};
+    use super::{NotificationSound, OsNotice, OsSubmit, SoundPlayed, bundled_cue, imported_file};
     use block2::RcBlock;
     use gpui::App;
     use objc2::rc::Retained;
@@ -156,6 +204,7 @@ mod mac {
     };
     use std::cell::RefCell;
     use std::ffi::c_void;
+    use std::path::Path;
 
     pub(super) const NOT_BUNDLED: &str =
         "macOS shows notifications only when Compi runs from its app bundle";
@@ -226,7 +275,14 @@ mod mac {
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(&notice.title));
         content.setBody(&NSString::from_str(&notice.body));
-        content.setSound(notification_sound(notice.sound, notice.finished).as_deref());
+        // An unavailable import leaves the visual notification intact and silent.
+        let sound = notification_sound(
+            notice.sound,
+            notice.finished,
+            notice.imported_path.as_deref(),
+        )
+        .unwrap_or_default();
+        content.setSound(sound.as_deref());
         match post(&notice.tag, &content) {
             Ok(()) => OsSubmit::Submitted,
             Err(why) => OsSubmit::Unavailable(why),
@@ -241,8 +297,9 @@ mod mac {
     pub(super) fn play_sound(
         sound: NotificationSound,
         finished: bool,
+        imported_path: Option<&Path>,
     ) -> Result<SoundPlayed, String> {
-        let Some(notification_sound) = notification_sound(sound, finished) else {
+        let Some(notification_sound) = notification_sound(sound, finished, imported_path)? else {
             return Ok(SoundPlayed::Played);
         };
         if app_active() && in_app_bundle() {
@@ -261,7 +318,7 @@ mod mac {
             });
             return Ok(SoundPlayed::Handed);
         }
-        if sound == NotificationSound::Compi {
+        if sound.is_compi() {
             let why = if in_app_bundle() {
                 "Compi stays quiet for in-app alerts while it is in the background"
             } else {
@@ -275,26 +332,24 @@ mod mac {
         Ok(SoundPlayed::Played)
     }
 
-    /// The system's default notification sound, or an alert sound by its file name.
+    /// The system's default notification sound, or a sound by its file name.
     fn notification_sound(
         sound: NotificationSound,
         finished: bool,
-    ) -> Option<Retained<UNNotificationSound>> {
-        match sound {
-            NotificationSound::Off => None,
-            NotificationSound::Default => Some(UNNotificationSound::defaultSound()),
-            NotificationSound::Compi => {
-                let name = if finished {
-                    "finished.wav"
-                } else {
-                    "needs-you.wav"
-                };
-                Some(UNNotificationSound::soundNamed(&NSString::from_str(name)))
-            }
-            named => Some(UNNotificationSound::soundNamed(&NSString::from_str(
-                named.label(),
-            ))),
-        }
+        imported_path: Option<&Path>,
+    ) -> Result<Option<Retained<UNNotificationSound>>, &'static str> {
+        let name = match sound {
+            NotificationSound::Off => return Ok(None),
+            NotificationSound::Default => return Ok(Some(UNNotificationSound::defaultSound())),
+            NotificationSound::Imported(_) => imported_file(imported_path)?
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("The imported notification sound file name is invalid")?,
+            _ => bundled_cue(sound, finished).unwrap_or_else(|| sound.label()),
+        };
+        Ok(Some(UNNotificationSound::soundNamed(&NSString::from_str(
+            name,
+        ))))
     }
 
     /// `sound` loaded for AudioServices: the alert sound of System Settings for
@@ -444,12 +499,12 @@ mod mac {
 
 #[cfg(windows)]
 mod toast {
-    use super::{NotificationSound, OsNotice, OsStatus, OsSubmit};
+    use super::{NotificationSound, OsNotice, OsStatus, OsSubmit, bundled_cue, imported_file};
     use crate::taskbar::{app_user_model_id, display_name};
     use gpui::App;
     use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
     use windows::UI::Notifications::{
@@ -550,10 +605,15 @@ mod toast {
         }
         match post(&notifier, &notice, clicks, serial) {
             Ok(toast) => {
-                if notice.sound == NotificationSound::Compi {
+                if notice.sound.is_compi() {
                     // Submitted does not mean visible. Don't retry or play another
                     // sound if Windows is quiet, including in Both delivery.
-                    let _ = play_compi(notice.finished, true);
+                    let _ = play_compi(
+                        notice.sound,
+                        notice.finished,
+                        notice.imported_path.as_deref(),
+                        true,
+                    );
                 }
                 STATE.with_borrow_mut(|state| {
                     if let Some(state) = state {
@@ -664,7 +724,7 @@ mod toast {
     /// (`on_this_system`).
     fn sound_event(sound: NotificationSound) -> Option<&'static str> {
         match sound {
-            NotificationSound::Off | NotificationSound::Compi => None,
+            sound if sound == NotificationSound::Off || sound.is_compi() => None,
             NotificationSound::Message => Some("Notification.IM"),
             NotificationSound::Mail => Some("Notification.Mail"),
             NotificationSound::Reminder => Some("Notification.Reminder"),
@@ -675,12 +735,16 @@ mod toast {
 
     /// Plays `sound`'s event of the sound scheme at the system sounds volume, unless
     /// Windows says Compi should keep quiet now.
-    pub(super) fn play_sound(sound: NotificationSound, finished: bool) -> Result<(), String> {
+    pub(super) fn play_sound(
+        sound: NotificationSound,
+        finished: bool,
+        imported_path: Option<&Path>,
+    ) -> Result<(), String> {
         use windows::Win32::Media::Audio::{
             PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT, SND_SYSTEM,
         };
-        if sound == NotificationSound::Compi {
-            return play_compi(finished, false);
+        if sound.is_compi() {
+            return play_compi(sound, finished, imported_path, false);
         }
         let Some(event) = sound_event(sound) else {
             return Ok(());
@@ -706,11 +770,21 @@ mod toast {
     }
 
     /// Unpackaged desktop toasts can reference system sound events, not WAV files.
-    /// Play the embedded WAV at system sounds volume, failing quiet on Windows
-    /// versions that cannot positively report Focus Assist / Do Not Disturb.
-    fn play_compi(finished: bool, system_banner: bool) -> Result<(), String> {
+    /// Play the WAV at system sounds volume, failing quiet on Windows versions that
+    /// cannot positively report Focus Assist / Do Not Disturb.
+    fn play_compi(
+        sound: NotificationSound,
+        finished: bool,
+        imported_path: Option<&Path>,
+        system_banner: bool,
+    ) -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt;
         use windows::Win32::Media::Audio::{
-            PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_SYSTEM,
+            PlaySoundW, SND_ASYNC, SND_FILENAME, SND_MEMORY, SND_NODEFAULT, SND_SYSTEM,
+        };
+        let file = match sound {
+            NotificationSound::Imported(_) => Some(imported_file(imported_path)?),
+            _ => None,
         };
         if let Some(reason) = quiet(true) {
             return Err(reason);
@@ -729,19 +803,17 @@ mod toast {
                 .and_then(|manager| manager.NotificationMode())
                 .ok(),
         )?;
-        let wav: &'static [u8] = if finished {
-            include_bytes!("../../../../assets/sounds/finished.wav")
+        let flags = SND_ASYNC | SND_SYSTEM | SND_NODEFAULT;
+        let played = if let Some(file) = file {
+            let name: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: SND_FILENAME takes a NUL-terminated filename, not audio
+            // memory. The filename is valid for the duration of the call.
+            unsafe { PlaySoundW(PCWSTR(name.as_ptr()), None, SND_FILENAME | flags) }
         } else {
-            include_bytes!("../../../../assets/sounds/needs-you.wav")
-        };
-        // SAFETY: SND_MEMORY takes a complete WAV, not a UTF-16 string. Both
-        // buffers are static and remain valid until asynchronous playback finishes.
-        let played = unsafe {
-            PlaySoundW(
-                PCWSTR(wav.as_ptr().cast()),
-                None,
-                SND_MEMORY | SND_ASYNC | SND_SYSTEM | SND_NODEFAULT,
-            )
+            let wav = bundled_cue(sound, finished).expect("embedded Compi sound");
+            // SAFETY: The complete embedded WAV has static storage and remains
+            // valid until asynchronous playback finishes.
+            unsafe { PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, SND_MEMORY | flags) }
         };
         if played.as_bool() {
             Ok(())
@@ -950,19 +1022,30 @@ mod toast {
 
         #[test]
         fn compi_toasts_do_not_also_request_a_system_sound() -> windows::core::Result<()> {
-            let document = toast_document(&OsNotice {
-                tag: "pane".into(),
-                title: "Needs you".into(),
-                body: String::new(),
-                sound: NotificationSound::Compi,
-                finished: false,
-            })?;
-            assert_eq!(
-                document
-                    .SelectNodes(h!("/toast/audio[@silent='true' and not(@src)]"))?
-                    .Length()?,
-                1
-            );
+            for sound in [
+                NotificationSound::Compi,
+                NotificationSound::AttentionUrgent,
+                NotificationSound::FinishedConfirm,
+                NotificationSound::FinishedSimple,
+                NotificationSound::FinishedCelebration,
+                NotificationSound::Imported(1),
+            ] {
+                let document = toast_document(&OsNotice {
+                    tag: "pane".into(),
+                    title: "Needs you".into(),
+                    body: String::new(),
+                    sound,
+                    finished: false,
+                    imported_path: None,
+                })?;
+                assert_eq!(
+                    document
+                        .SelectNodes(h!("/toast/audio[@silent='true' and not(@src)]"))?
+                        .Length()?,
+                    1,
+                    "{sound:?}"
+                );
+            }
             Ok(())
         }
 

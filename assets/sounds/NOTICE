@@ -1,0 +1,14 @@
+Material Design sound resources by Google, licensed under CC BY 4.0.
+License: https://creativecommons.org/licenses/by/4.0/
+Source: https://web.archive.org/web/20191118135809/https://material.io/design/sound/sound-resources.html
+Original WAV archive mirror: https://archive.org/details/material-design-sound-resources
+
+Bundled adaptations (original -> Compi filename):
+notification_high-intensity.wav -> attention-urgent.wav
+state-change_confirm-up.wav -> finished-confirm.wav
+notification_simple-02.wav -> finished-simple.wav
+hero_simple-celebration-03.wav -> finished-celebration.wav
+
+Changes: renamed and converted to mono, 48 kHz, 16-bit PCM WAV;
+trimmed silence at the start and tail, faded the tail, and normalized
+sample peaks to -3 dBFS.

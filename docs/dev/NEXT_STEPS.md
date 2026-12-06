@@ -35,6 +35,8 @@ Not taken: Lua config, Tailscale and phone apps, glass materials, cursor shaders
 - 0.9.6, not seen yet: a spinner during a live chat turn. Two agents at once in worktree threads, Remove worktree with the chat open and a WSL-only repository were checked live on the installed build.
 - 0.9.7, not seen yet: pinning a running window; the provider list and sign-in card in narrow and wide panes. The `/mnt/c` worktree thread (git from WSL, branch renamed after the title, Remove deleting it), the pin after the update and Cua Driver while you type were checked live on the installed build.
 - 0.9.8, not seen yet: **Import…** from the theme list's ⋯ menu end to end; **System** following a Windows light/dark switch while Compi runs; Interface size above 14 on the new Settings rows and previews; any of the Settings redesign on macOS.
+- **Unreleased notification sounds:** On Windows and macOS, select different sounds, restart Compi, and trigger real Needs attention and Finished events. Check delivery with and without system quiet mode; on the signed macOS app, also exercise WAV/MP3 import, preview, and removal. See [completed polish](COMPLETED.md#command-palette-keyboard-and-notification-polish-unreleased) for what was checked in dev.
+- **Palette and narrow Settings:** Check Ctrl+Enter (Cmd+Enter) opens the highlighted editable shortcut, and Backspace from an empty family filter returns to the main list. Try the new Sound controls in a narrow Settings pane.
 
 ## 0.7.4: not seen yet
 

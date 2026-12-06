@@ -488,8 +488,10 @@ pub(super) enum Popup {
     NotificationDelivery,
     /// Settings → Notifications → Focused pane.
     NotificationFocusedPane,
-    /// Settings → Notifications → Notification sound.
-    NotificationSound,
+    /// Settings → Notifications: the sound picker for one event.
+    NotificationSound {
+        finished: bool,
+    },
     /// Settings → Agents → Approvals.
     ChatApproval,
     ChatEnter,
@@ -964,6 +966,7 @@ impl CompiApp {
             Window::window_handle(window).window_id(),
             window.is_window_active(),
             &target,
+            &config.path,
             cx,
         );
         let mut this = Self {
@@ -4001,6 +4004,12 @@ impl CompiApp {
                     self.dismiss_overlay();
                     window.focus(&self.focus_handle, cx);
                 }
+                "enter"
+                    if (key.modifiers.control || key.modifiers.platform)
+                        && matches!(self.overlay, Some(Overlay::Palette)) =>
+                {
+                    self.change_palette_shortcut(window, cx);
+                }
                 "enter" => {
                     self.activate_overlay(window, cx);
                 }
@@ -5017,9 +5026,21 @@ impl CompiApp {
                         self.global_error = Some(reason);
                         return;
                     }
+                    if let ChoiceAction::Family(family) = &choice.action {
+                        self.open_palette_family(*family);
+                        cx.notify();
+                        return;
+                    }
                     self.dismiss_overlay();
                     match choice.action {
-                        ChoiceAction::Command(command) => self.execute(command, window, cx),
+                        ChoiceAction::Command(command) => {
+                            if matches!(other, Overlay::Palette) {
+                                self.state.remember_command(command.spec().id);
+                                self.save_state();
+                            }
+                            self.execute(command, window, cx);
+                        }
+                        ChoiceAction::Family(_) => {}
                         ChoiceAction::Workspace(id) => {
                             if let Some(workspace) = &self.workspace {
                                 self.state.select_session(workspace, &id);
@@ -5028,9 +5049,6 @@ impl CompiApp {
                             self.save_state();
                         }
                         ChoiceAction::Tab(id) => self.select_terminal(id, true),
-                        ChoiceAction::Pane(tab_id, pane_id) => {
-                            self.open_palette_pane(tab_id, pane_id, window);
-                        }
                         ChoiceAction::Project(path) => self.create_terminal(Some(path)),
                         ChoiceAction::File(path) => self.open_palette_file(path, window, cx),
                         ChoiceAction::Thread(chat) => {
@@ -5068,8 +5086,8 @@ enum ChoiceAction {
     Command(Command),
     Workspace(SessionId),
     Tab(TabId),
-    /// A pane of a tab, from the palette: the tab is selected and the pane focused.
-    Pane(TabId, PaneId),
+    /// A family's › row, from the palette: the palette lists its commands.
+    Family(commands::CommandFamily),
     /// A visited directory, from the palette, opened in a new tab.
     Project(String),
     /// A found file, from the palette, opened in the editor.
@@ -5847,7 +5865,7 @@ impl CompiApp {
         label: &'static str,
         command: Command,
         cx: &Context<Self>,
-    ) -> AnyElement {
+    ) -> controls::Control {
         let reason = command
             .disabled_reason(&self.command_context(cx))
             .map(str::to_owned);
@@ -5858,7 +5876,6 @@ impl CompiApp {
                 this.execute(command, window, cx);
                 cx.stop_propagation();
             }))
-            .into_any_element()
     }
 
     fn command_icon_button(
@@ -6583,38 +6600,66 @@ impl CompiApp {
                 return element;
             }
             let hidden = !self.state.hidden_tabs.is_empty();
+            let mark_tint = color(colors.muted);
+            let action = |id, label, command| self.command_button(id, label, command, cx).soft();
             let actions = div()
                 .flex()
                 .flex_wrap()
                 .justify_center()
                 .gap_2()
-                .child(self.command_button("empty-new-terminal", "New tab", Command::NewTab, cx))
-                .child(self.command_button(
+                .child(action("empty-new-terminal", "New tab", Command::NewTab))
+                .child(action(
                     "empty-new-workspace",
                     "New workspace",
                     Command::CreateWorkspace,
-                    cx,
                 ))
                 .when(hidden, |actions| {
-                    actions.child(self.command_button(
+                    actions.child(action(
                         "empty-restore",
                         "Restore hidden tab",
                         Command::RestoreHiddenTab,
-                        cx,
                     ))
                 });
             let actions = actions
-                .child(self.command_button("empty-settings", "Settings", Command::OpenSettings, cx))
-                .child(self.command_button("empty-monitor", "Monitor", Command::OpenMonitor, cx));
-            return self.render_empty_island(controls::empty_state(
-                if hidden {
-                    "No open tabs. Hidden tabs keep running."
-                } else {
-                    "No open tabs"
-                },
-                Some(actions.into_any_element()),
-                cx,
-            ));
+                .child(action("empty-settings", "Settings", Command::OpenSettings))
+                .child(action("empty-monitor", "Monitor", Command::OpenMonitor));
+            return self.render_empty_island(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(680.0))
+                            .px_4()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_3()
+                            .text_center()
+                            .child(
+                                canvas(
+                                    |_, _, _| (),
+                                    move |bounds, _, window, _| {
+                                        brand::paint(bounds, mark_tint, window)
+                                    },
+                                )
+                                .size(px(36.0)),
+                            )
+                            .child(div().text_size(px(18.0)).child("No open tabs"))
+                            .child(div().w_full().text_color(color(colors.muted)).child(
+                                if hidden {
+                                    "Start a shell, or bring back a hidden tab. Hidden tabs keep running."
+                                } else {
+                                    "Start a shell to get going."
+                                },
+                            ))
+                            .child(actions),
+                    ),
+            );
         };
         let comfy = self.comfy();
         // Focus needs marking only when there is another pane to tell it apart from.

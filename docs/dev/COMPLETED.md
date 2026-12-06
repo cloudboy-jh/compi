@@ -2,6 +2,13 @@
 
 This is an implementation history with dated verification evidence, not a claim of current cross-platform qualification. The latest recorded Windows handoff is summarized first; unfinished work is tracked in [Next steps](NEXT_STEPS.md).
 
+## Command palette, Keyboard, and notification polish (unreleased)
+
+- **Palette and Keyboard:** The palette opens on commands, with five recent commands saved across restarts and five command families. File, project, and thread lists open separately. Settings → Keyboard edits 50 shortcuts and searches by command or current key. Existing bindings outside the list still work; use `[keybindings]` to change them. The palette offers **Change shortcut** only for those 50.
+- **Notifications:** Needs attention and Finished have independent sound pickers and inherit the old sound on upgrade. Play previews without saving and reports why playback is blocked. Four licensed cues are bundled. Either picker imports local WAV or MP3 clips up to five seconds; removing a clip leaves the original file alone and switches only the alerts using it to Off.
+- **Chrome:** No open tabs keeps its logo, heading, copy, and action order, with visible neutral buttons. Overlay motion, drop zones, scrims, status dots, toast alignment, and group labels use shared treatments.
+- **Checked on Windows:** Formatting and focused command, configuration, notification, and control tests passed. In `cargo dev`, Keyboard search found Open command palette by `Ctrl+Shift+P`; the empty screen, both sound preview paths, and MP3 import, shared discovery, and removal were checked. The picker reported a full-screen playback block without changing the saved sound. Native macOS playback and real per-event audio after restart remain open.
+
 ## Audit fixes (unreleased)
 
 - **Daemon and security** (2026-12-03, no protocol change). The accept loop retries pipe/socket errors with backoff instead of ending `serve()` and every shell (`accept_connections`); Windows pipes allow 255 instances; macOS raises `RLIMIT_NOFILE` to 10240. The Windows client opens the pipe with `SECURITY_IDENTIFICATION` and refuses a server whose process runs as another user (`pipe::check_server`). GUI paste strips `ESC[201~` from bracketed pastes (`input::encode_paste`).

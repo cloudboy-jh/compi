@@ -16,7 +16,6 @@
 //! one button to the Monitor pane.
 use super::catalog::CatalogTarget;
 use super::chat::SECONDARY_KEY;
-use super::notifications::{COMPI_PREVIEWS, SoundPreview};
 use super::project_settings::{PROJECTS_ROW, ProjectControl, ProjectFields};
 use super::*;
 use crate::config::{ChatEnter, ChatOpen, ChatWorktreeMode, DevServer, NewTab, TabBarVisibility};
@@ -29,15 +28,19 @@ use compi_protocol::{PaneContent, Project, SettingsContent, SettingsSection, Win
 use gpui::Entity;
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
+use std::collections::HashMap;
 
 /// A page's widest, at the default size: rows stay short enough that each control sits
 /// near its label.
 const PAGE_MAX_WIDTH: f32 = 720.0;
 /// The right-hand column every row's control sits in, so dropdowns line up down a page.
-const CONTROL_WIDTH: f32 = 200.0;
+pub(super) const CONTROL_WIDTH: f32 = 200.0;
 /// The least height of a setting's row, so rows with and without a description line
 /// up into one rhythm.
 const ROW_MIN_HEIGHT: f32 = 56.0;
+/// Settings → Keyboard's rows: a long list of commands, so tighter than other pages.
+const LIST_ROW_MIN_HEIGHT: f32 = 36.0;
+const LIST_ROW_PADDING: f32 = 6.0;
 /// The narrowest a row's name and description get beside its control.
 const ROW_LABEL_MIN_WIDTH: f32 = 72.0;
 /// The Appearance row of the theme grid.
@@ -73,7 +76,7 @@ pub(super) const RESOURCES_ROW: &str = "compi-resources";
 pub(super) const DIAGNOSTICS_ROW: &str = "performance-diagnostics";
 /// Rebuild renderer.
 pub(super) const REBUILD_ROW: &str = "rebuild-renderer";
-/// Settings → Keyboard: every command and its shortcut.
+/// Settings → Keyboard: shortcuts editable in the app.
 const COMMANDS_ROW: &str = "commands";
 /// Settings → Agents: every agent's card. While shown, the window looks up where each
 /// agent is installed.
@@ -176,7 +179,6 @@ pub(super) enum SettingsAction {
     NotificationAttention,
     OtherShellCommands,
     NotificationFinished,
-    PlayNotificationSound(SoundPreview),
     OpenNotificationSystemSettings,
     TestNotification,
     /// A control of a project's row, or of its detail, on the Projects page.
@@ -299,7 +301,8 @@ impl SettingsPane {
         window: &mut Window,
         cx: &mut Context<CompiApp>,
     ) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(search_placeholder(section)));
         let theme_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search themes"));
         Self {
             over_chat,
@@ -316,6 +319,15 @@ impl SettingsPane {
             scroll: SettingsScroll::default(),
             grid: SettingsScroll::default(),
             projects: ProjectFields::new(pane_id, window, cx),
+        }
+    }
+
+    fn show_section(&mut self, section: SettingsSection, window: &mut Window, cx: &mut App) {
+        if self.section != section {
+            self.section = section;
+            self.search.update(cx, |search, cx| {
+                search.set_placeholder(search_placeholder(section), window, cx);
+            });
         }
     }
 }
@@ -348,6 +360,9 @@ pub(in crate::gui) struct SettingsUi {
     pending: Option<Stop>,
     /// The theme list the next Settings pane drawn opens, for the same command.
     pending_themes: Option<CatalogTarget>,
+    /// The search the next Settings pane drawn, or the one opened now, starts with: a
+    /// command's name when the palette asks to change its shortcut.
+    pending_query: Option<String>,
     /// The terminal Settings was last opened from; the shell prompt group configures
     /// the prompt of its environment.
     pub(super) origin: Option<PaneId>,
@@ -494,6 +509,39 @@ const fn row(
         shown: |_| true,
         stops,
         draw: Draw::Card(render),
+    }
+}
+
+const fn notification_event_row<const FINISHED: bool>(
+    id: &'static str,
+    title: &'static str,
+    description: &'static str,
+    keywords: &'static str,
+) -> Row {
+    grouped(
+        "Events",
+        row(
+            id,
+            SettingsSection::Notifications,
+            title,
+            description,
+            keywords,
+            |_| {
+                vec![
+                    notification_event_action(FINISHED),
+                    SettingsAction::Select(Popup::NotificationSound { finished: FINISHED }),
+                ]
+            },
+            |app, row, cx| app.render_notification_event(row, FINISHED, cx),
+        ),
+    )
+}
+
+const fn notification_event_action(finished: bool) -> SettingsAction {
+    if finished {
+        SettingsAction::NotificationFinished
+    } else {
+        SettingsAction::NotificationAttention
     }
 }
 
@@ -1321,13 +1369,25 @@ static ROWS: &[Row] = &[
         COMMANDS_ROW,
         SettingsSection::Keyboard,
         "Commands",
-        "Every command and its shortcut. Click a shortcut to change it.",
+        "Change or find a keyboard shortcut.",
         "palette shortcuts keys keybindings bindings record reset",
         // The commands the pane's search leaves; see `CompiApp::command_stops`.
         |_| Vec::new(),
         |app, row, _, cx| app.render_commands_page(row, cx),
     ),
-    // Notifications: when and where Compi tells you, then where program status shows.
+    // Notifications: what notifies and how it sounds, then where it goes.
+    notification_event_row::<false>(
+        "notification-attention",
+        "Needs attention",
+        "A program asks for permission, a question's answer or a sign-in.",
+        "notify blocked permission question sign in sound audio",
+    ),
+    notification_event_row::<true>(
+        "notification-finished",
+        "Finished",
+        "A program reports its work done.",
+        "notify done complete sound audio",
+    ),
     grouped(
         "Delivery",
         row(
@@ -1383,47 +1443,7 @@ static ROWS: &[Row] = &[
         ),
     ),
     grouped(
-        "Events",
-        row(
-            "notification-attention",
-            SettingsSection::Notifications,
-            "Needs attention",
-            "A program asks for permission, a question's answer or a sign-in.",
-            "notify blocked permission question sign in osc 7501",
-            |_| vec![SettingsAction::NotificationAttention],
-            |app, row, cx| {
-                app.render_toggle_row(
-                    row,
-                    app.config.notifications.attention,
-                    SettingsAction::NotificationAttention,
-                    row_description("notification-attention"),
-                    cx,
-                )
-            },
-        ),
-    ),
-    grouped(
-        "Events",
-        row(
-            "notification-finished",
-            SettingsSection::Notifications,
-            "Finished",
-            "A program reports its work done.",
-            "notify done complete osc 7501",
-            |_| vec![SettingsAction::NotificationFinished],
-            |app, row, cx| {
-                app.render_toggle_row(
-                    row,
-                    app.config.notifications.finished,
-                    SettingsAction::NotificationFinished,
-                    row_description("notification-finished"),
-                    cx,
-                )
-            },
-        ),
-    ),
-    grouped(
-        "Events",
+        "Delivery",
         row(
             "notification-focused-pane",
             SettingsSection::Notifications,
@@ -1432,42 +1452,6 @@ static ROWS: &[Row] = &[
             "notify idle away active focused current pane typing inactive",
             |_| vec![SettingsAction::Select(Popup::NotificationFocusedPane)],
             |app, row, cx| app.render_notification_focused_pane_row(row, cx),
-        ),
-    ),
-    grouped(
-        "Sound",
-        row(
-            "notification-sound",
-            SettingsSection::Notifications,
-            "Notification sound",
-            "The sound a notification plays, when the system's sound and quiet settings allow it.",
-            "notify audio chime bell play preview compi system",
-            |app| {
-                let mut stops = vec![SettingsAction::Select(Popup::NotificationSound)];
-                if SoundPreview::offers_selected(app.config.notifications.sound) {
-                    stops.push(SettingsAction::PlayNotificationSound(
-                        SoundPreview::Selected,
-                    ));
-                }
-                stops
-            },
-            |app, row, cx| app.render_notification_sound_row(row, cx),
-        ),
-    ),
-    grouped(
-        "Sound",
-        row(
-            "compi-sound-previews",
-            SettingsSection::Notifications,
-            "Preview Compi sounds",
-            "Listen without changing your notification settings.",
-            "notify audio chime bell play needs you attention finished",
-            |_| {
-                COMPI_PREVIEWS
-                    .map(|(_, preview)| SettingsAction::PlayNotificationSound(preview))
-                    .into()
-            },
-            |app, row, cx| app.render_compi_sound_previews(row, cx),
         ),
     ),
     status_row(
@@ -1872,16 +1856,23 @@ fn in_theme_grid(stop: Stop) -> bool {
     )
 }
 
-/// The rows a pane shows for `section` and the lowercased `query`, before `shown`:
-/// with a query, every row it matches in any section, and the command list when it
-/// matches a command; without, `section`'s rows.
+fn search_placeholder(section: SettingsSection) -> &'static str {
+    if section == SettingsSection::Keyboard {
+        "Search by command or key"
+    } else {
+        "Search settings"
+    }
+}
+
+/// Keyboard keeps search local; other sections search all of Settings.
 fn rows_for(section: SettingsSection, query: &str) -> impl Iterator<Item = &'static Row> {
-    let searching = !query.trim().is_empty();
+    let across_sections = section != SettingsSection::Keyboard && !query.trim().is_empty();
     ROWS.iter().filter(move |row| {
-        if searching {
+        if across_sections {
             !row.disclosure
                 && (row.matches(query)
-                    || (row.id == COMMANDS_ROW && commands::search(query).next().is_some()))
+                    || (row.id == COMMANDS_ROW
+                        && commands::search(query).any(commands::CommandSpec::shortcut_editable)))
         } else {
             row.section == section
         }
@@ -1894,36 +1885,47 @@ fn quick(row: &Row) -> bool {
         && (row.header || matches!(row.group, Some("Window" | "Theme")))
 }
 
-/// The commands (indices in `commands::REGISTRY`) the command list shows for the
-/// lowercased `query`: those it matches, or all of them when it matches none (the
-/// list itself matched) or there is none.
-fn shown_commands(query: &str) -> Vec<usize> {
-    let all = || (0..commands::REGISTRY.len()).collect();
-    if query.trim().is_empty() {
-        return all();
-    }
-    let matched: Vec<usize> = commands::REGISTRY
+fn matching_shortcuts<'a>(
+    query: &'a str,
+    platform: commands::Platform,
+    bindings: &'a HashMap<String, String>,
+) -> impl Iterator<Item = (usize, &'static commands::CommandSpec)> + 'a {
+    let query = query.trim();
+    commands::REGISTRY
         .iter()
         .enumerate()
-        .filter(|(_, spec)| spec.matches_query(query))
-        .map(|(index, _)| index)
-        .collect();
-    if matched.is_empty() { all() } else { matched }
+        .filter(move |(_, spec)| {
+            spec.shortcut_editable()
+                && (query.is_empty()
+                    || spec.matches_query(query)
+                    || spec
+                        .configured_shortcut(platform, bindings)
+                        .is_some_and(|binding| {
+                            commands::same_shortcut(binding, query)
+                                || contains_folded(&controls::key_label(binding), query)
+                        }))
+        })
 }
 
-/// `shown_commands(query)` by category, in the palette's category order.
-fn command_groups(query: &str) -> Vec<(commands::CommandCategory, Vec<usize>)> {
-    let shown = shown_commands(query);
-    commands::CommandCategory::ALL
+/// Only editable shortcuts, in the palette's category order.
+fn command_groups(
+    query: &str,
+    platform: commands::Platform,
+    bindings: &HashMap<String, String>,
+) -> Vec<(commands::CommandCategory, Vec<usize>)> {
+    use commands::CommandCategory;
+    let mut groups = CommandCategory::ALL.map(|category| (category, Vec::new()));
+    for (index, spec) in matching_shortcuts(query, platform, bindings) {
+        if let Some((_, entries)) = groups
+            .iter_mut()
+            .find(|(category, _)| *category == spec.category())
+        {
+            entries.push(index);
+        }
+    }
+    groups
         .into_iter()
-        .filter_map(|category| {
-            let group: Vec<usize> = shown
-                .iter()
-                .copied()
-                .filter(|&index| commands::REGISTRY[index].category() == category)
-                .collect();
-            (!group.is_empty()).then_some((category, group))
-        })
+        .filter(|(_, entries)| !entries.is_empty())
         .collect()
 }
 
@@ -2184,7 +2186,7 @@ impl CompiApp {
                 true,
                 rows.iter().map(|row| {
                     if row.id == COMMANDS_ROW {
-                        (row.id, self.command_stops(&pane.query))
+                        (row.id, self.command_stops(pane))
                     } else {
                         (row.id, (row.stops)(self))
                     }
@@ -2458,7 +2460,7 @@ impl CompiApp {
         let mut current = section.unwrap_or_default();
         if let Some(pane) = self.settings.panes.get_mut(&pane_id) {
             if let Some(section) = section {
-                pane.section = section;
+                pane.show_section(section, window, cx);
                 pane.query.clear();
                 pane.search
                     .update(cx, |search, cx| search.set_value("", window, cx));
@@ -2588,6 +2590,7 @@ impl CompiApp {
                     if let Some(target) = self.settings.pending_themes.take() {
                         self.start_theme_session(pane_id.clone(), target, true);
                     }
+                    self.apply_pending_query(window, cx);
                     // Settings opened another way (`compi settings`, a restored pane).
                     if self.settings.chat_agents_asked == 0 {
                         self.read_chat_agents(cx);
@@ -2601,10 +2604,10 @@ impl CompiApp {
                         // The change did not apply; show what the daemon has.
                         pane.sent = None;
                         pane.persisted = daemon;
-                        pane.section = daemon;
+                        pane.show_section(daemon, window, cx);
                     } else if pane.sent.is_none() && daemon != pane.persisted {
                         pane.persisted = daemon;
-                        pane.section = daemon;
+                        pane.show_section(daemon, window, cx);
                     }
                 }
             }
@@ -3335,7 +3338,7 @@ impl CompiApp {
         let Some(pane) = self.settings.panes.get_mut(pane_id) else {
             return;
         };
-        pane.section = section;
+        pane.show_section(section, window, cx);
         self.settings.recording = None;
         self.settings.shortcut_notice = None;
         pane.scroll.handle.set_offset(point(px(0.0), px(0.0)));
@@ -3428,9 +3431,6 @@ impl CompiApp {
                 let mut settings = self.config.notifications;
                 settings.finished = !settings.finished;
                 self.set_notification_settings(settings, cx);
-            }
-            SettingsAction::PlayNotificationSound(preview) => {
-                self.play_notification_sound(preview, cx)
             }
             SettingsAction::OpenNotificationSystemSettings => {
                 if let Some(url) = crate::gui::os_notifications::SETTINGS_URL {
@@ -3822,9 +3822,11 @@ impl CompiApp {
         .into_any_element()
     }
 
-    /// Whether the Settings pane `pane_id` shows its search field: while it has the
-    /// highlight or holds a query. Otherwise the header shows the search icon.
+    /// The header's global search is open while focused or holding a query.
     fn settings_search_open(&self, pane_id: &PaneId, pane: &SettingsPane) -> bool {
+        if pane.section == SettingsSection::Keyboard {
+            return false;
+        }
         !pane.query.is_empty()
             || self.settings.focus.as_ref()
                 == Some(&SettingsFocus {
@@ -4001,14 +4003,18 @@ impl CompiApp {
                     .children(entries),
             )
             .child(
-                controls::icon_button("settings-search", IconName::Search, "Search settings")
-                    .header()
-                    .key("secondary-f")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.set_settings_focus(SettingsHost::Pane(open.clone()), Stop::Search);
-                        this.apply_settings_focus(&open, window, cx);
-                        cx.notify();
-                    })),
+                controls::icon_button(
+                    "settings-search",
+                    IconName::Search,
+                    search_placeholder(pane.section),
+                )
+                .header()
+                .key("secondary-f")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_settings_focus(SettingsHost::Pane(open.clone()), Stop::Search);
+                    this.apply_settings_focus(&open, window, cx);
+                    cx.notify();
+                })),
             )
             .into_any_element()
     }
@@ -4116,10 +4122,22 @@ impl CompiApp {
 
     /// A settings row of its left side (`label`, see `settings_label`) and its control.
     fn settings_row_of(&self, label: Div, control: AnyElement, compact: bool) -> AnyElement {
+        self.settings_row_sized(label, control, compact, ROW_MIN_HEIGHT, 10.0)
+    }
+
+    /// [`Self::settings_row_of`] at least `min_height` tall, `padding` above and below.
+    fn settings_row_sized(
+        &self,
+        label: Div,
+        control: AnyElement,
+        compact: bool,
+        min_height: f32,
+        padding: f32,
+    ) -> AnyElement {
         div()
             .min_w_0()
-            .min_h(ui_rems(ROW_MIN_HEIGHT))
-            .py(ui_rems(10.0))
+            .min_h(ui_rems(min_height))
+            .py(ui_rems(padding))
             .flex()
             .when(compact, |row| {
                 row.flex_col().items_start().gap(ui_rems(10.0))
@@ -4169,7 +4187,7 @@ impl CompiApp {
             .gap_0p5()
             .child(
                 div()
-                    .line_height(ui_rems(20.0))
+                    .line_height(ui_rems(UI_BODY_LINE_HEIGHT))
                     .font_weight(FontWeight::MEDIUM)
                     .child(label.into()),
             )
@@ -4285,6 +4303,55 @@ impl CompiApp {
             .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
             .text_color(color(modal_text_color(tint, &colors)))
             .child(text.into())
+            .into_any_element()
+    }
+
+    fn render_notification_event(
+        &self,
+        row: &RowCx,
+        finished: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let enabled = if finished {
+            self.config.notifications.finished
+        } else {
+            self.config.notifications.attention
+        };
+        let control = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .when(row.compact, |slot| slot.w_full())
+            .when(!row.compact, |slot| {
+                slot.flex_none().w(ui_rems(CONTROL_WIDTH))
+            })
+            .child(self.settings_switch(row, enabled, notification_event_action(finished), cx))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .child(self.notification_sound_select(row, finished, cx)),
+            );
+        let setting = self.settings_row(
+            row.title,
+            row_description(row.row).into(),
+            control.into_any_element(),
+            row.compact,
+        );
+        let feedback = self
+            .notifications
+            .sound_notice
+            .as_ref()
+            .filter(|(event, _)| *event == finished);
+        div()
+            .child(setting)
+            .when_some(feedback, |row, (_, message)| {
+                row.child(
+                    div()
+                        .pb_3()
+                        .child(self.item_detail(message.clone(), self.colors().muted)),
+                )
+            })
             .into_any_element()
     }
 
@@ -4648,7 +4715,7 @@ impl CompiApp {
 
     /// A row's select, `CONTROL_WIDTH` wide so a page's dropdowns line up, or the row's
     /// width under its label when stacked.
-    fn settings_select_slot(
+    pub(super) fn settings_select_slot(
         &self,
         row: &RowCx,
         select: AnyElement,
@@ -6184,10 +6251,21 @@ impl CompiApp {
         .then_some(*command)
     }
 
-    /// The command list's controls for `query`, in the order it draws them: each
-    /// command's shortcut, then its Reset when it has a binding of its own.
-    fn command_stops(&self, query: &str) -> Vec<SettingsAction> {
-        command_groups(query)
+    fn shortcut_groups(&self, pane: &SettingsPane) -> Vec<(commands::CommandCategory, Vec<usize>)> {
+        let platform = commands::Platform::current();
+        let bindings = &self.config.keybindings;
+        let groups = command_groups(&pane.query, platform, bindings);
+        if pane.section != SettingsSection::Keyboard && groups.is_empty() {
+            // Global search found Keyboard itself, not an individual shortcut.
+            command_groups("", platform, bindings)
+        } else {
+            groups
+        }
+    }
+
+    /// The visible shortcuts and their Reset controls, in page order.
+    fn command_stops(&self, pane: &SettingsPane) -> Vec<SettingsAction> {
+        self.shortcut_groups(pane)
             .into_iter()
             .flat_map(|(_, group)| group)
             .flat_map(|index| {
@@ -6216,6 +6294,46 @@ impl CompiApp {
         } else {
             Some((pane, command))
         };
+    }
+
+    /// Settings → Keyboard filtered to the command at `index` in `commands::REGISTRY`,
+    /// its shortcut highlighted, so Enter records new keys: the palette's Ctrl+Enter.
+    pub(super) fn open_shortcut_setting(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.pending_query = Some(commands::REGISTRY[index].label.to_lowercase());
+        self.open_settings(
+            Some(SettingsSection::Keyboard),
+            Some(Stop::Control {
+                row: COMMANDS_ROW,
+                action: SettingsAction::Shortcut(index),
+            }),
+            window,
+            cx,
+        );
+        // A pane already open took the section now; a new one takes the query when drawn.
+        self.apply_pending_query(window, cx);
+    }
+
+    /// Gives the highlighted Settings pane the pending search, once it exists.
+    fn apply_pending_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(SettingsHost::Pane(pane_id)) =
+            self.settings.focus.as_ref().map(|focus| focus.host.clone())
+        else {
+            return;
+        };
+        let Some(pane) = self.settings.panes.get_mut(&pane_id) else {
+            return;
+        };
+        let Some(query) = self.settings.pending_query.take() else {
+            return;
+        };
+        pane.search
+            .update(cx, |search, cx| search.set_value(query.clone(), window, cx));
+        pane.query = query;
     }
 
     /// A key pressed while `command`'s shortcut records: Escape stops, Backspace or
@@ -6363,14 +6481,14 @@ impl CompiApp {
         let SettingsHost::Pane(pane_id) = &row.host else {
             return div().into_any_element();
         };
-        let query = self
-            .settings
-            .panes
-            .get(pane_id)
-            .map_or("", |pane| pane.query.as_str());
+        let Some(pane) = self.settings.panes.get(pane_id) else {
+            return div().into_any_element();
+        };
         let recording = self.recording_shortcut(pane_id);
         let platform = commands::Platform::current();
-        let groups = command_groups(query).into_iter().map(|(category, group)| {
+        let groups = self.shortcut_groups(pane);
+        let no_matches = groups.is_empty();
+        let groups = groups.into_iter().map(|(category, group)| {
             let lines = group.into_iter().enumerate().map(|(position, index)| {
                 let spec = &commands::REGISTRY[index];
                 let custom = self.config.keybindings.contains_key(spec.id);
@@ -6385,7 +6503,7 @@ impl CompiApp {
                     .selected(recording == Some(index))
                     .tab_stop(false);
                 if shortcut.is_none() && recording != Some(index) {
-                    button = button.ghost();
+                    button = button.ghost().quiet();
                 }
                 let reset = custom.then(|| {
                     self.settings_control(
@@ -6426,12 +6544,12 @@ impl CompiApp {
                     .when(position > 0, |line| {
                         line.border_t_1().border_color(color(colors.border))
                     })
-                    .child(self.tinted_settings_row(
-                        spec.label.into(),
-                        detail,
-                        tint,
+                    .child(self.settings_row_sized(
+                        self.settings_label(spec.label, detail, tint),
                         control,
                         row.compact,
+                        LIST_ROW_MIN_HEIGHT,
+                        LIST_ROW_PADDING,
                     ))
             });
             div()
@@ -6447,6 +6565,12 @@ impl CompiApp {
             .flex()
             .flex_col()
             .gap_6()
+            .when(pane.section == SettingsSection::Keyboard, |page| {
+                page.child(Input::new(&pane.search).with_size(gpui_component::Size::Small))
+            })
+            .when(no_matches, |page| {
+                page.child(controls::empty_state("No shortcuts match.", None, cx))
+            })
             .children(groups)
             .into_any_element()
     }
@@ -6633,7 +6757,7 @@ impl CompiApp {
         let stacked = logical_width < STACKED_PANE_WIDTH;
         let margin = if stacked { 16.0 } else { 24.0 };
         let page_width = (logical_width - 2.0 * margin).clamp(1.0, PAGE_MAX_WIDTH) * scale;
-        let searching = !pane.query.trim().is_empty();
+        let searching = pane.section != SettingsSection::Keyboard && !pane.query.trim().is_empty();
         let rows = self.pane_rows(pane);
         let terminal_page = self.theme_list_shown(pane_id);
         let appearance_page = !searching
@@ -6739,11 +6863,15 @@ impl CompiApp {
                     self.render_settings_cards(&host, &rows, false, stacked, page_width, cx);
                 if pane.section != SettingsSection::Projects {
                     let heading = self.render_settings_heading(&host, pane.section, &header, cx);
-                    body.splice(
-                        0..0,
-                        std::iter::once(heading)
-                            .chain(self.render_settings_preview(pane.section, stacked)),
-                    );
+                    body.insert(0, heading);
+                    if let Some(preview) = self.render_settings_preview(pane.section, stacked) {
+                        let index = if pane.section == SettingsSection::Notifications {
+                            body.len()
+                        } else {
+                            1
+                        };
+                        body.insert(index, preview);
+                    }
                 }
                 body
             };
@@ -7062,9 +7190,8 @@ fn opens_strip_group(section: SettingsSection) -> bool {
     )
 }
 
-/// A group's label above its card: small capitals, quiet, so a page reads as its cards.
+/// A group's label above its card: small and quiet, so a page reads as its cards.
 pub(super) fn settings_group_label(label: impl Into<SharedString>, colors: &ThemeColors) -> Div {
-    let label: SharedString = label.into();
     div()
         .min_w_0()
         .px(ui_rems(2.0))
@@ -7072,7 +7199,7 @@ pub(super) fn settings_group_label(label: impl Into<SharedString>, colors: &Them
         .line_height(ui_rems(16.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(color(modal_text_color(colors.muted, colors)))
-        .child(SharedString::from(label.to_uppercase()))
+        .child(label.into())
 }
 
 /// Seconds since the Unix epoch, for the update views' "Checked 5 min ago".
@@ -7417,24 +7544,36 @@ mod tests {
     }
 
     #[test]
-    fn the_command_list_shows_the_commands_a_search_names() {
+    fn keyboard_search_matches_current_keys_not_removed_shortcuts() {
+        let platform = commands::Platform::Windows;
+        let bindings = HashMap::from([
+            ("sidebar_card_1".to_owned(), "ctrl-alt-1".to_owned()),
+            ("switch_tab".to_owned(), "ctrl-alt-f8".to_owned()),
+        ]);
         let names = |query: &str| -> Vec<&str> {
-            shown_commands(query)
-                .into_iter()
-                .map(|index| commands::REGISTRY[index].id)
+            matching_shortcuts(query, platform, &bindings)
+                .map(|(_, spec)| spec.id)
                 .collect()
         };
         assert_eq!(names("font size"), ["zoom_in", "zoom_out", "zoom_reset"]);
-        // Words of the list itself, matching no command, show every command.
-        assert_eq!(names("keybindings").len(), commands::REGISTRY.len());
-        assert_eq!(names("").len(), commands::REGISTRY.len());
+        assert_eq!(names("Ctrl+Alt+F8"), ["switch_tab"]);
+        assert_eq!(names("ctrl-alt-f8"), ["switch_tab"]);
+        assert!(names("ctrl-alt-1").is_empty());
+        assert!(names("restart daemon").is_empty());
         assert!(ids("keybindings").contains(&COMMANDS_ROW));
         assert!(!ids("zebra").contains(&COMMANDS_ROW));
-        // Grouped in the palette's category order, every shown command once.
-        let groups = command_groups("");
-        let mut seen: Vec<usize> = groups.iter().flat_map(|(_, group)| group.clone()).collect();
+        let groups = command_groups("", platform, &bindings);
+        let mut seen: Vec<_> = groups
+            .iter()
+            .flat_map(|(_, group)| group.iter().copied())
+            .collect();
         seen.sort_unstable();
-        assert_eq!(seen, (0..commands::REGISTRY.len()).collect::<Vec<_>>());
+        assert_eq!(
+            seen,
+            matching_shortcuts("", platform, &bindings)
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>(),
+        );
         let order: Vec<_> = groups.iter().map(|(category, _)| *category).collect();
         assert!(order.windows(2).all(|pair| {
             let at = |category| {
@@ -7586,7 +7725,7 @@ mod tests {
         );
         assert_eq!(
             groups(SettingsSection::Notifications),
-            ["Delivery", "Events", "Sound", "Program status"]
+            ["Events", "Delivery", "Program status"]
         );
         assert_eq!(groups(SettingsSection::General), ["New work", "Window"]);
         assert_eq!(groups(SettingsSection::Chat), ["Messages", "Threads"]);

@@ -6,9 +6,7 @@
 use super::chat::{SECONDARY_KEY, harness_mark};
 use super::notifications::{SYSTEM_NAME, channels};
 use super::*;
-use crate::config::{
-    ChatEnter, ChatOpen, ChatWorktreeMode, NewTab, NotificationDelivery, NotificationSound,
-};
+use crate::config::{ChatEnter, ChatOpen, ChatWorktreeMode, NewTab, NotificationDelivery};
 use crate::gui::controls::IconName;
 use compi_protocol::chat::ChatHarness;
 use compi_protocol::program_status::ProgramState;
@@ -572,23 +570,13 @@ impl CompiApp {
         let caption = match settings.delivery {
             NotificationDelivery::Automatic => caption
                 .value("in Compi")
-                .text(" while it's active, ")
-                .value(&system_name)
-                .text(" otherwise"),
+                .text(", else ")
+                .value(&system_name),
             NotificationDelivery::InApp => caption.value("only in Compi"),
-            NotificationDelivery::Os => caption.text("only ").value(&system_name),
+            NotificationDelivery::Os => caption.value(&format!("only {system_name}")),
             NotificationDelivery::Both => {
                 caption.value("in Compi").text(" and ").value(&system_name)
             }
-        };
-        let caption = caption.separator();
-        let caption = match settings.sound {
-            NotificationSound::Off => caption.value("silent"),
-            NotificationSound::Compi => caption.text("with ").value("Compi's own sounds"),
-            sound => caption
-                .text("with the ")
-                .value(sound.on_this_system().label())
-                .text(" sound"),
         };
         (stage, caption)
     }

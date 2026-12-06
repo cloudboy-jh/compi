@@ -8,6 +8,7 @@
 #[cfg(unix)]
 use std::fs::File;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     ffi::OsString,
     fs::{self, OpenOptions},
@@ -847,8 +848,8 @@ impl NotificationDelivery {
     }
 }
 
-/// The sound a notification plays: Compi's own cues or a system sound. Windows offers
-/// sound scheme events, macOS its alert sounds; a foreign system sound plays the default.
+/// A notification's cue: a bundled or imported Compi sound, or an OS sound.
+/// A system sound from another platform plays that platform's default instead.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationSound {
@@ -856,6 +857,11 @@ pub enum NotificationSound {
     Off,
     Default,
     Compi,
+    AttentionUrgent,
+    FinishedConfirm,
+    FinishedSimple,
+    FinishedCelebration,
+    Imported(u64),
     // Windows.
     Message,
     Mail,
@@ -880,6 +886,12 @@ pub enum NotificationSound {
 
 impl NotificationSound {
     const SHARED: [Self; 3] = [Self::Off, Self::Default, Self::Compi];
+    const ATTENTION: [Self; 1] = [Self::AttentionUrgent];
+    const FINISHED: [Self; 3] = [
+        Self::FinishedConfirm,
+        Self::FinishedSimple,
+        Self::FinishedCelebration,
+    ];
     const WINDOWS: [Self; 4] = [Self::Message, Self::Mail, Self::Reminder, Self::TextMessage];
     const MACOS: [Self; 14] = [
         Self::Basso,
@@ -898,38 +910,68 @@ impl NotificationSound {
         Self::Tink,
     ];
 
-    /// Every sound a configuration may name, on any system.
-    pub fn all() -> impl Iterator<Item = Self> {
+    /// The finite catalog of sounds known without reading the local library.
+    fn all() -> impl Iterator<Item = Self> {
         Self::SHARED
             .into_iter()
+            .chain(Self::ATTENTION)
+            .chain(Self::FINISHED)
             .chain(Self::WINDOWS)
             .chain(Self::MACOS)
     }
 
-    /// The cross-platform choices followed by this system's own sounds.
-    pub fn choices() -> impl Iterator<Item = Self> {
+    fn system_choices() -> &'static [Self] {
         let own: &[Self] = if cfg!(target_os = "macos") {
             &Self::MACOS
         } else {
             &Self::WINDOWS
         };
-        Self::SHARED.into_iter().chain(own.iter().copied())
+        own
+    }
+
+    /// Shared and event-specific sounds, followed by this system's own sounds.
+    pub fn choices(finished: bool) -> impl Iterator<Item = Self> {
+        let cues: &[Self] = if finished {
+            &Self::FINISHED
+        } else {
+            &Self::ATTENTION
+        };
+        Self::SHARED
+            .into_iter()
+            .chain(cues.iter().copied())
+            .chain(Self::system_choices().iter().copied())
+    }
+
+    /// Uses the same native quiet policy as the original Compi cues.
+    pub fn is_compi(self) -> bool {
+        matches!(self, Self::Compi | Self::Imported(_))
+            || Self::ATTENTION.contains(&self)
+            || Self::FINISHED.contains(&self)
     }
 
     /// The sound this system plays for `self`: another system's sound plays the default.
     pub fn on_this_system(self) -> Self {
-        if Self::choices().any(|sound| sound == self) {
+        if self == Self::Off
+            || self == Self::Default
+            || self.is_compi()
+            || Self::system_choices().contains(&self)
+        {
             self
         } else {
             Self::Default
         }
     }
 
-    pub const fn id(self) -> &'static str {
-        match self {
+    pub fn id(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
             Self::Off => "off",
             Self::Default => "default",
             Self::Compi => "compi",
+            Self::AttentionUrgent => "attention_urgent",
+            Self::FinishedConfirm => "finished_confirm",
+            Self::FinishedSimple => "finished_simple",
+            Self::FinishedCelebration => "finished_celebration",
+            Self::Imported(id) => return Cow::Owned(format!("imported:{id:016x}")),
             Self::Message => "message",
             Self::Mail => "mail",
             Self::Reminder => "reminder",
@@ -948,7 +990,7 @@ impl NotificationSound {
             Self::Sosumi => "sosumi",
             Self::Submarine => "submarine",
             Self::Tink => "tink",
-        }
+        })
     }
 
     pub const fn label(self) -> &'static str {
@@ -956,6 +998,11 @@ impl NotificationSound {
             Self::Off => "Off",
             Self::Default => "Default",
             Self::Compi => "Compi",
+            Self::AttentionUrgent => "Urgent chime",
+            Self::FinishedConfirm => "Confirm",
+            Self::FinishedSimple => "Soft chime",
+            Self::FinishedCelebration => "Celebration",
+            Self::Imported(_) => "Unavailable imported sound",
             Self::Message => "Message",
             Self::Mail => "Mail",
             Self::Reminder => "Reminder",
@@ -978,6 +1025,11 @@ impl NotificationSound {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
+        if let Some(id) = value.strip_prefix("imported:") {
+            return (id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .then(|| u64::from_str_radix(id, 16).ok().map(Self::Imported))
+                .flatten();
+        }
         Self::all().find(|sound| sound.id() == value)
     }
 }
@@ -994,7 +1046,8 @@ pub struct NotificationSettings {
     pub attention: bool,
     /// A program reporting its work done.
     pub finished: bool,
-    pub sound: NotificationSound,
+    pub attention_sound: NotificationSound,
+    pub finished_sound: NotificationSound,
     /// Seconds without a key press, click or scroll in the active Compi window after
     /// which its focused pane notifies too; 0: the focused pane never does.
     pub focused_pane_after: u32,
@@ -1006,7 +1059,8 @@ impl Default for NotificationSettings {
             delivery: NotificationDelivery::Automatic,
             attention: true,
             finished: false,
-            sound: NotificationSound::Off,
+            attention_sound: NotificationSound::Off,
+            finished_sound: NotificationSound::Off,
             focused_pane_after: 30,
         }
     }
@@ -1193,7 +1247,17 @@ impl LoadedConfig {
             set_table_value(table, "delivery", settings.delivery.id().into());
             set_table_value(table, "attention", settings.attention.into());
             set_table_value(table, "finished", settings.finished.into());
-            set_table_value(table, "sound", settings.sound.id().into());
+            table.remove("sound");
+            set_table_value(
+                table,
+                "attention_sound",
+                settings.attention_sound.id().as_ref().into(),
+            );
+            set_table_value(
+                table,
+                "finished_sound",
+                settings.finished_sound.id().as_ref().into(),
+            );
             set_table_value(
                 table,
                 "focused_pane_after",
@@ -3262,16 +3326,27 @@ fn apply_source(source: &str, loaded: &mut LoadedConfig) {
                 ),
             }
         }
-        if let Some(value) = notifications.get("sound") {
-            match value.as_str().and_then(NotificationSound::parse) {
-                Some(sound) => loaded.notifications.sound = sound,
-                None => invalid(
+        let mut read_sound = |key: &str| {
+            let value = notifications.get(key)?;
+            let sound = value.as_str().and_then(NotificationSound::parse);
+            if sound.is_none() {
+                invalid(
                     loaded,
-                    "notifications.sound",
-                    "\"off\", \"default\", \"compi\" or a Windows or macOS sound name",
+                    &format!("notifications.{key}"),
+                    "a Compi or system sound ID, or an imported sound ID",
                     "configuration",
-                ),
+                );
             }
+            sound
+        };
+        let legacy = read_sound("sound");
+        let attention = read_sound("attention_sound").or(legacy);
+        let finished = read_sound("finished_sound").or(legacy);
+        if let Some(sound) = attention {
+            loaded.notifications.attention_sound = sound;
+        }
+        if let Some(sound) = finished {
+            loaded.notifications.finished_sound = sound;
         }
         if let Some(value) = notifications.get("focused_pane_after") {
             match value
@@ -4571,19 +4646,37 @@ mod tests {
         let defaults = loaded.notifications;
         assert_eq!(defaults.delivery, NotificationDelivery::Automatic);
         assert!(defaults.attention && !defaults.finished);
-        assert_eq!(defaults.sound, NotificationSound::Off);
+        assert_eq!(defaults.attention_sound, NotificationSound::Off);
+        assert_eq!(defaults.finished_sound, NotificationSound::Off);
         assert_eq!(defaults.focused_pane_after, 30);
+        fs::write(
+            &path,
+            "version = 1\n# retain me\n[notifications]\nsound = 'compi'\nfinished_sound = 'off'\ncustom = 'keep'\n",
+        )
+        .unwrap();
+        loaded = load(Some(&path), FontOverrides::default());
+        assert_eq!(
+            loaded.notifications.attention_sound,
+            NotificationSound::Compi
+        );
+        assert_eq!(loaded.notifications.finished_sound, NotificationSound::Off);
         let changed = NotificationSettings {
             delivery: NotificationDelivery::Both,
             attention: false,
             finished: true,
-            sound: NotificationSound::Reminder,
+            attention_sound: NotificationSound::Reminder,
+            finished_sound: NotificationSound::Compi,
             focused_pane_after: 0,
         };
         for changed in [
             changed,
             NotificationSettings {
-                sound: NotificationSound::Compi,
+                attention_sound: NotificationSound::Imported(0xfeed_face_dead_beef),
+                finished_sound: NotificationSound::FinishedCelebration,
+                ..changed
+            },
+            NotificationSettings {
+                finished_sound: NotificationSound::Off,
                 ..changed
             },
         ] {
@@ -4593,10 +4686,15 @@ mod tests {
                 changed
             );
         }
-        assert!(fs::read_to_string(&path).unwrap().contains("# retain me"));
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("# retain me"));
+        let written = written.parse::<toml_edit::DocumentMut>().unwrap();
+        let notifications = written["notifications"].as_table().unwrap();
+        assert!(!notifications.contains_key("sound"));
+        assert_eq!(notifications["custom"].as_str(), Some("keep"));
 
         let invalid = parse(
-            "version = 1\n[notifications]\ndelivery = 'loud'\nfinished = 'yes'\nsound = 'bell'\nattention = false\nfocused_pane_after = 3601",
+            "version = 1\n[notifications]\ndelivery = 'loud'\nfinished = 'yes'\nsound = 'bell'\nattention_sound = false\nfinished_sound = 'bell'\nattention = false\nfocused_pane_after = 3601",
             FontOverrides::default(),
         );
         assert_eq!(
@@ -4604,9 +4702,20 @@ mod tests {
             NotificationDelivery::Automatic
         );
         assert!(!invalid.notifications.finished && !invalid.notifications.attention);
-        assert_eq!(invalid.notifications.sound, NotificationSound::Off);
+        assert_eq!(
+            invalid.notifications.attention_sound,
+            NotificationSound::Off
+        );
+        assert_eq!(invalid.notifications.finished_sound, NotificationSound::Off);
         assert_eq!(invalid.notifications.focused_pane_after, 30);
-        for key in ["delivery", "finished", "sound", "focused_pane_after"] {
+        for key in [
+            "delivery",
+            "finished",
+            "sound",
+            "attention_sound",
+            "finished_sound",
+            "focused_pane_after",
+        ] {
             assert!(
                 invalid
                     .diagnostics
@@ -4619,14 +4728,36 @@ mod tests {
     }
 
     #[test]
-    fn another_systems_sound_is_kept_and_plays_the_default() {
-        let read = |sound: &str| {
+    fn legacy_notification_sound_fills_only_unspecified_event_sounds() {
+        let read = |extra| {
             parse(
-                &format!("version = 1\n[notifications]\nsound = '{sound}'"),
+                &format!("version = 1\n[notifications]\nsound = 'compi'\n{extra}"),
                 FontOverrides::default(),
             )
             .notifications
-            .sound
+        };
+        let legacy = read("");
+        assert_eq!(legacy.attention_sound, NotificationSound::Compi);
+        assert_eq!(legacy.finished_sound, NotificationSound::Compi);
+        let attention_override = read("attention_sound = 'off'");
+        assert_eq!(attention_override.attention_sound, NotificationSound::Off);
+        assert_eq!(attention_override.finished_sound, NotificationSound::Compi);
+        let both_override = read("attention_sound = 'default'\nfinished_sound = 'off'");
+        assert_eq!(both_override.attention_sound, NotificationSound::Default);
+        assert_eq!(both_override.finished_sound, NotificationSound::Off);
+        let invalid_override = read("finished_sound = 'unknown'");
+        assert_eq!(invalid_override.finished_sound, NotificationSound::Compi);
+    }
+
+    #[test]
+    fn another_systems_sound_is_kept_and_plays_the_default() {
+        let read = |sound: &str| {
+            parse(
+                &format!("version = 1\n[notifications]\nattention_sound = '{sound}'"),
+                FontOverrides::default(),
+            )
+            .notifications
+            .attention_sound
         };
         // A configuration shared between systems keeps either system's sound.
         assert_eq!(read("mail"), NotificationSound::Mail);
@@ -4643,7 +4774,34 @@ mod tests {
             NotificationSound::Off.on_this_system(),
             NotificationSound::Off
         );
-        assert!(!NotificationSound::choices().any(|sound| sound == other));
+        assert!(!NotificationSound::choices(false).any(|sound| sound == other));
+    }
+
+    #[test]
+    fn custom_alert_sounds_round_trip_without_changing_event_choices() {
+        assert!(
+            NotificationSound::choices(false)
+                .any(|sound| sound == NotificationSound::AttentionUrgent)
+        );
+        assert!(
+            !NotificationSound::choices(true)
+                .any(|sound| sound == NotificationSound::AttentionUrgent)
+        );
+        assert!(
+            NotificationSound::choices(true)
+                .any(|sound| sound == NotificationSound::FinishedCelebration)
+        );
+        for sound in [
+            NotificationSound::AttentionUrgent,
+            NotificationSound::FinishedConfirm,
+            NotificationSound::FinishedSimple,
+            NotificationSound::FinishedCelebration,
+            NotificationSound::Imported(0xabcd),
+        ] {
+            assert_eq!(NotificationSound::parse(&sound.id()), Some(sound));
+            assert_eq!(sound.on_this_system(), sound);
+        }
+        assert_eq!(NotificationSound::parse("imported:../ding.wav"), None);
     }
 
     #[test]

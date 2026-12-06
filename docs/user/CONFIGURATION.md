@@ -221,25 +221,30 @@ A manual tab label takes precedence over automatic names. Enabled fields follow 
 [program_status]
 tabs = true     # glyph on tab chips
 panes = true    # dot on tiled panes, glyph and progress on floating title strips
-sidebar = true  # dot on sidebar cards, state at the start of the palette status line
+sidebar = true  # dot on sidebar cards, state at the start of each status line in the terminal tab switcher
 ```
 
 ## Notifications
 
-**Settings → Notifications** chooses when programs reporting through OSC 7501 notify you, and where. Changes made in Settings apply to every open window; edits to the file apply when Compi next opens.
+**Settings → Notifications** chooses when programs reporting through OSC 7501 notify you, where, and what each alert sounds like. Changes made in Settings apply to every open window; edits to the file apply when Compi next opens.
 
 ```toml
 [notifications]
 delivery = "automatic"  # "automatic" (in Compi while it is active, else from the system), "in_app", "os" or "both"
 attention = true        # a program is blocked on you: a permission, a question or a sign-in
 finished = false        # a program reports its work done
-sound = "off"           # or "compi" (different cues for Needs you and Finished), "default", or a system sound
+attention_sound = "off" # or "compi", "default", or a system sound
+finished_sound = "off"  # same choices, set independently
 focused_pane_after = 30 # seconds without a key press, click or scroll in Compi before the pane you're in notifies too; 0 never, at most 3600
 ```
 
-**Compi** uses two soft rising notes when a program needs you and one lower, settling tone when it finishes. You can preview both in Settings without turning on **Finished** notifications. Windows also offers `message`, `mail`, `reminder` and `text_message`; macOS offers `basso`, `blow`, `bottle`, `frog`, `funk`, `glass`, `hero`, `morse`, `ping`, `pop`, `purr`, `sosumi`, `submarine` and `tink`. A sound from the other platform plays the system default.
+In the **Needs attention** and **Finished** sound pickers, use **Play** beside a sound or press the Right Arrow key on its highlighted row to preview it. Click the sound name or press Enter to save it. **Off** silences that event without disabling its notification. An existing `sound` setting applies to both events unless an event has its own value.
 
-Compi’s cues stay silent if Windows cannot report Do Not Disturb (including Windows 10); use a system sound there. On macOS, **Automatic** lets Notification Center play the cue when Compi is in the background. **In-app only** stays silent in the background for Compi cues rather than bypassing Focus.
+**Import sound…** copies a WAV or MP3 of up to five seconds onto this device. An imported clip appears in both event pickers. Use the remove button beside it to delete Compi's copy; the original stays put. Any event using that clip switches to **Off**.
+
+The bundled choices include **Urgent chime** (`attention_urgent`) for Needs attention and **Confirm**, **Soft chime**, and **Celebration** (`finished_confirm`, `finished_simple`, `finished_celebration`) for Finished. **Compi** keeps the original two rising notes for Needs attention and the lower, settling tone for Finished. See the [bundled sound credits](../../assets/sounds/NOTICE). Windows also offers `message`, `mail`, `reminder` and `text_message`; macOS offers `basso`, `blow`, `bottle`, `frog`, `funk`, `glass`, `hero`, `morse`, `ping`, `pop`, `purr`, `sosumi`, `submarine` and `tink`. A sound from the other platform plays the system default.
+
+Bundled and imported cues stay silent if Windows cannot report Do Not Disturb (including Windows 10); use a system sound there. On macOS, **Automatic** lets Notification Center play the cue when Compi is in the background. **In-app only** stays silent in the background for custom cues rather than bypassing Focus.
 
 ## Closing tabs and panes
 

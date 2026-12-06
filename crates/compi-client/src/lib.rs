@@ -25,6 +25,8 @@ pub mod listed_models;
 pub mod metadata;
 pub mod monitor;
 pub mod notes;
+#[cfg(any(windows, target_os = "macos", test))]
+mod notification_sounds;
 pub mod onedrive;
 pub mod probe;
 pub mod program_status;

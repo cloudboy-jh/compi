@@ -1669,7 +1669,7 @@ impl CompiApp {
             return slot
                 .child(
                     div()
-                        .size(px(5.0))
+                        .size(px(DOT))
                         .rounded_full()
                         .bg(color(colors.modified))
                         .opacity(OPACITY_DISABLED),

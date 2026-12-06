@@ -19,9 +19,10 @@
 
 use super::settings::{RowCx, SettingsAction, row_description};
 use super::*;
-use crate::config::{NotificationDelivery, NotificationSound};
+use crate::config::{NotificationDelivery, NotificationSettings, NotificationSound};
 use crate::gui::controls::IconName;
 use crate::gui::os_notifications::{self, OsNotice, OsStatus, OsSubmit, SoundPlayed};
+use crate::notification_sounds::{self, ImportedSound};
 use crate::program_status::{display_text, inherited_app};
 use compi_protocol::PaneSide;
 use compi_protocol::program_status::{
@@ -29,6 +30,8 @@ use compi_protocol::program_status::{
 };
 use gpui::WindowId;
 use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
 
 /// How long a toast stays; what still needs the user stays on its tab and pane glyphs.
 const TOAST_LIFETIME: Duration = Duration::from_secs(6);
@@ -64,34 +67,6 @@ pub(in crate::gui) enum NoticeKind {
     /// A note from Compi itself, such as the OneDrive one: shown only in Compi, until
     /// closed.
     Note,
-}
-
-/// A manual preview never changes what actual notifications play.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SoundPreview {
-    Selected,
-    NeedsYou,
-    Finished,
-}
-
-pub(super) const COMPI_PREVIEWS: [(&str, SoundPreview); 2] = [
-    ("Play Needs you", SoundPreview::NeedsYou),
-    ("Play Finished", SoundPreview::Finished),
-];
-
-impl SoundPreview {
-    /// Compi has its own two preview buttons; Off has no selected sound to play.
-    pub(super) fn offers_selected(sound: NotificationSound) -> bool {
-        !matches!(sound, NotificationSound::Off | NotificationSound::Compi)
-    }
-
-    fn resolve(self, selected: NotificationSound) -> (NotificationSound, bool) {
-        match self {
-            Self::Selected => (selected, false),
-            Self::NeedsYou => (NotificationSound::Compi, false),
-            Self::Finished => (NotificationSound::Compi, true),
-        }
-    }
 }
 
 /// What a notification opens: a terminal, or the pane holding a chat.
@@ -130,8 +105,9 @@ pub(in crate::gui) struct NotificationsUi {
     next_id: u64,
     /// What the last test did, for Settings.
     test_result: Option<String>,
-    /// What the last Play did, for Settings.
-    sound_result: Option<(NotificationSound, String)>,
+    sounds: Rc<[ImportedSound]>,
+    sound_importing: bool,
+    pub(super) sound_notice: Option<(bool, String)>,
     os_status: RefCell<Option<(Instant, OsStatus)>>,
     /// The last key press, click or scroll in this window.
     last_input: Instant,
@@ -155,6 +131,7 @@ impl NotificationsUi {
         window_id: WindowId,
         window_active: bool,
         target: &ConnectionTarget,
+        config_path: &Path,
         cx: &mut App,
     ) -> Self {
         let live: Vec<WindowId> = cx
@@ -165,13 +142,19 @@ impl NotificationsUi {
         let windows = &mut cx.default_global::<NotificationWindows>().0;
         windows.retain(|(id, _)| live.contains(id));
         windows.push((window_id, target.clone()));
+        let (sounds, sound_notice) = match notification_sounds::list(config_path) {
+            Ok(sounds) => (sounds.into(), None),
+            Err(error) => (Rc::default(), Some((false, error))),
+        };
         Self {
             window_id,
             window_active,
             toasts: Vec::new(),
             next_id: 0,
             test_result: None,
-            sound_result: None,
+            sounds,
+            sound_importing: false,
+            sound_notice,
             os_status: RefCell::new(None),
             last_input: Instant::now(),
         }
@@ -216,25 +199,71 @@ pub(in crate::gui) fn channels(delivery: NotificationDelivery, app_active: bool)
     }
 }
 
+/// The generic Send test uses the Needs you sound and cue.
+fn delivery_sound(kind: NoticeKind, settings: NotificationSettings) -> (NotificationSound, bool) {
+    match kind {
+        NoticeKind::Finished => (settings.finished_sound, true),
+        NoticeKind::Attention | NoticeKind::Test => (settings.attention_sound, false),
+        NoticeKind::Note => (NotificationSound::Off, false),
+    }
+}
+
 /// Whether Compi plays the notification sound itself: the event asks for one and shows
 /// in Compi, and no system notification carries it (so Both plays it once).
 fn sound_in_compi(wants_sound: bool, in_app: bool, system_sound: bool) -> bool {
     wants_sound && in_app && !system_sound
 }
 
+fn find_imported(sounds: &[ImportedSound], sound: NotificationSound) -> Option<&ImportedSound> {
+    let NotificationSound::Imported(id) = sound else {
+        return None;
+    };
+    sounds.iter().find(|sound| sound.id == id)
+}
+
+fn without_imported_sound(mut settings: NotificationSettings, id: u64) -> NotificationSettings {
+    let removed = NotificationSound::Imported(id);
+    for sound in [&mut settings.attention_sound, &mut settings.finished_sound] {
+        if *sound == removed {
+            *sound = NotificationSound::Off;
+        }
+    }
+    settings
+}
+
 /// Plays the requested cue once and reports what happened, including system quiet checks.
-fn play_sound_line(sound: NotificationSound, finished: bool) -> String {
+fn play_sound_line(
+    sound: NotificationSound,
+    finished: bool,
+    imported: Option<&ImportedSound>,
+) -> String {
     let name = match sound {
         NotificationSound::Compi if finished => "Finished",
         NotificationSound::Compi => "Needs you",
+        NotificationSound::Imported(_) => {
+            imported.map_or(sound.label(), |sound| sound.label.as_str())
+        }
         _ => sound.on_this_system().label(),
     };
-    match os_notifications::play_sound(sound, finished) {
+    match os_notifications::play_sound(sound, finished, imported.map(|sound| sound.path.as_path()))
+    {
         Ok(SoundPlayed::Played) => format!("Played the {name} sound"),
         Ok(SoundPlayed::Handed) => format!(
             "Sent the {name} sound to {SYSTEM_NAME}; Focus or its notification sound setting can keep it quiet"
         ),
-        Err(why) => format!("No sound: {why}"),
+        Err(why) => format!("No sound: {}", lowercase_first(&why)),
+    }
+}
+
+/// `text` with its first letter lowercased, to follow a colon mid-line; a word in
+/// capitals (an acronym) stays as it is.
+fn lowercase_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(first), Some(second)) if first.is_uppercase() && !second.is_uppercase() => {
+            first.to_lowercase().chain([second]).chain(chars).collect()
+        }
+        _ => text.to_owned(),
     }
 }
 
@@ -587,8 +616,8 @@ impl CompiApp {
     /// Sends `notice` where Notifications says, and says what happened.
     fn deliver(&mut self, notice: Notice, cx: &mut Context<Self>) -> String {
         let settings = self.config.notifications;
-        let wants_sound = settings.sound != NotificationSound::Off;
-        let finished = notice.kind == NoticeKind::Finished;
+        let (sound, finished) = delivery_sound(notice.kind, settings);
+        let wants_sound = sound != NotificationSound::Off;
         let active = self.active_compi(cx).is_some();
         let (in_app, os) = channels(settings.delivery, active);
         let mut outcome = Vec::new();
@@ -609,11 +638,13 @@ impl CompiApp {
                 .filter(|line| !line.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n");
+            let imported = find_imported(&self.notifications.sounds, sound);
             let submitted = os_notifications::show(OsNotice {
                 tag,
                 title: notice.title.clone(),
                 body,
-                sound: settings.sound,
+                sound,
+                imported_path: imported.map(|sound| sound.path.clone()),
                 finished,
             });
             outcome.push(match submitted {
@@ -640,9 +671,10 @@ impl CompiApp {
             outcome.push("Shown in Compi".to_owned());
         }
         if sound_in_compi(wants_sound, in_app, system_sound) {
-            outcome.push(play_sound_line(settings.sound, finished));
+            let imported = find_imported(&self.notifications.sounds, sound);
+            outcome.push(play_sound_line(sound, finished, imported));
         }
-        outcome.join(". ")
+        outcome.join(" · ")
     }
 
     /// Another window that shows the tab of `target`; `None` when it is this one, or
@@ -763,6 +795,157 @@ impl CompiApp {
         });
     }
 
+    /// Adds or removes one library entry in all windows sharing this configuration.
+    fn update_imported_sound(
+        &mut self,
+        imported: ImportedSound,
+        remove: bool,
+        cx: &mut Context<Self>,
+    ) {
+        fn update(sounds: &mut Rc<[ImportedSound]>, imported: &ImportedSound, remove: bool) {
+            let mut next: Vec<_> = sounds
+                .iter()
+                .filter(|sound| sound.id != imported.id)
+                .cloned()
+                .collect();
+            if !remove {
+                next.push(imported.clone());
+                next.sort_by(|a, b| a.label.cmp(&b.label).then(a.id.cmp(&b.id)));
+            }
+            *sounds = next.into();
+        }
+        update(&mut self.notifications.sounds, &imported, remove);
+        let own = self.notifications.window_id;
+        let config = self.config.path.clone();
+        cx.defer(move |cx| {
+            for handle in cx.windows() {
+                if handle.window_id() == own {
+                    continue;
+                }
+                if let Some(typed) = handle.downcast::<CompiApp>() {
+                    let _ = typed.update(cx, |app, _, cx| {
+                        if app.config.path == config {
+                            update(&mut app.notifications.sounds, &imported, remove);
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn import_notification_sound(&mut self, finished: bool, cx: &mut Context<Self>) {
+        if self.notifications.sound_importing {
+            return;
+        }
+        self.notifications.sound_importing = true;
+        self.notifications.sound_notice = None;
+        let config = self.config.path.clone();
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import a notification sound (WAV or MP3)".into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = match picker.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(path) => cx
+                        .background_executor()
+                        .spawn(async move { notification_sounds::import(&config, &path).map(Some) })
+                        .await,
+                    None => Ok(None),
+                },
+                Ok(Err(error)) => Err(format!("Could not open sound picker: {error}")),
+                _ => Ok(None),
+            };
+            let _ = weak.update(cx, |this, cx| {
+                this.notifications.sound_importing = false;
+                match result {
+                    Ok(Some(sound)) => {
+                        this.notifications.sound_notice = Some((
+                            finished,
+                            format!("Imported “{}”. Choose it in either picker.", sound.label),
+                        ));
+                        this.update_imported_sound(sound, false, cx);
+                    }
+                    Ok(None) => {}
+                    Err(error) => this.notifications.sound_notice = Some((finished, error)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_remove_notification_sound(
+        &mut self,
+        sound: ImportedSound,
+        finished: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_popup(Popup::NotificationSound { finished }, false);
+        let selected = NotificationSound::Imported(sound.id);
+        let settings = self.config.notifications;
+        let detail = match (
+            settings.attention_sound == selected,
+            settings.finished_sound == selected,
+        ) {
+            (true, true) => "Needs attention and Finished sounds will switch to Off.",
+            (true, false) => "The Needs attention sound will switch to Off.",
+            (false, true) => "The Finished sound will switch to Off.",
+            (false, false) => "This removes the copy in Compi, not the original file.",
+        };
+        let prompt = window.prompt(
+            gpui::PromptLevel::Warning,
+            &format!("Remove “{}”?", sound.label),
+            Some(detail),
+            &[
+                gpui::PromptButton::cancel("Cancel"),
+                gpui::PromptButton::new("Remove"),
+            ],
+            cx,
+        );
+        cx.spawn(async move |weak, cx| {
+            if !matches!(prompt.await, Ok(1)) {
+                return;
+            }
+            let _ = weak.update(cx, |this, cx| {
+                this.remove_notification_sound(sound, finished, cx)
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn remove_notification_sound(
+        &mut self,
+        sound: ImportedSound,
+        finished: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = self.config.notifications;
+        let updated = without_imported_sound(settings, sound.id);
+        if updated != settings {
+            self.set_notification_settings(updated, cx);
+            if self.config.notifications != updated {
+                return;
+            }
+        }
+        match notification_sounds::remove(&sound) {
+            Ok(()) => {
+                self.notifications.sound_notice = None;
+                self.update_imported_sound(sound, true, cx);
+            }
+            Err(error) => {
+                self.notifications.sound_notice = Some((finished, error));
+                cx.notify();
+            }
+        }
+    }
+
     /// Delivery: a dropdown of Automatic, In-app only, System only and Both, each with
     /// what it does.
     pub(super) fn render_notification_delivery_row(
@@ -850,12 +1033,8 @@ impl CompiApp {
             }
             cx.notify();
         }));
-        let control = div()
-            .relative()
-            .flex_none()
-            .child(select)
-            .child(self.settings_focus_anchor(focused, cx))
-            .into_any_element();
+        let control =
+            self.settings_select_slot(row, select.full_width().into_any_element(), focused, cx);
         self.settings_row(
             row.title,
             row_description(row.row).into(),
@@ -864,24 +1043,80 @@ impl CompiApp {
         )
     }
 
-    /// The sound for actual notifications, with Play for a selected system sound.
-    pub(super) fn render_notification_sound_row(
+    /// A sound picker for one event. Play auditions an option; choosing it saves.
+    pub(super) fn notification_sound_select(
         &self,
         row: &RowCx,
+        finished: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let popup = Popup::NotificationSound;
+        let popup = Popup::NotificationSound { finished };
         let action = SettingsAction::Select(popup);
-        let current = self.config.notifications.sound;
+        let settings = self.config.notifications;
+        let current = if finished {
+            settings.finished_sound
+        } else {
+            settings.attention_sound
+        };
         let focused = self.settings_focused(row, action);
         let open_row = row.clone();
+        let library = self.notifications.sounds.clone();
+        let open = focused && self.popup == Some(popup);
+        let choices: Rc<[Option<NotificationSound>]> = if open {
+            std::iter::once(None)
+                .chain(NotificationSound::choices(finished).map(Some))
+                .chain(
+                    library
+                        .iter()
+                        .map(|sound| Some(NotificationSound::Imported(sound.id))),
+                )
+                .collect()
+        } else {
+            Rc::default()
+        };
+        let audition_choices = choices.clone();
+        let remove_choices = choices.clone();
+        let current_label =
+            find_imported(&library, current).map_or(current.label(), |sound| sound.label.as_str());
+        let importing = self.notifications.sound_importing;
         let select = controls::select(
-            "notification-sound-select",
-            NotificationSound::choices().map(|sound| controls::select_option(sound.label())),
-            NotificationSound::choices().position(|sound| sound == current),
-            focused && self.popup == Some(popup),
+            if finished {
+                "finished-sound-select"
+            } else {
+                "attention-sound-select"
+            },
+            choices.iter().map(|sound| {
+                let Some(sound) = *sound else {
+                    let option = controls::select_option("Import sound…");
+                    return if importing {
+                        option.disabled_because("Importing…")
+                    } else {
+                        option.detail("WAV or MP3, up to 5 seconds")
+                    };
+                };
+                if let Some(imported) = find_imported(&library, sound) {
+                    return controls::select_option(imported.label.clone())
+                        .auditionable()
+                        .removable();
+                }
+                let option = controls::select_option(sound.label());
+                if sound == NotificationSound::Off {
+                    option
+                } else if sound == NotificationSound::Default && current.on_this_system() != current
+                {
+                    option.auditionable().detail(format!(
+                        "{} is a {OTHER_SYSTEM_NAME} sound; {SYSTEM_NAME} plays Default instead.",
+                        current.label()
+                    ))
+                } else {
+                    option.auditionable()
+                }
+            }),
+            choices.iter().position(|sound| *sound == Some(current)),
+            open,
         )
-        .placeholder(current.label())
+        .placeholder(current_label.to_owned())
+        .full_width()
         .focused(focused)
         .anchor(if row.compact {
             Anchor::TopLeft
@@ -895,118 +1130,39 @@ impl CompiApp {
             this.set_popup(popup, *open);
             cx.notify();
         }))
+        .on_audition(move |index| {
+            let sound = audition_choices[index].expect("a playable option");
+            play_sound_line(sound, finished, find_imported(&library, sound))
+        })
+        .on_remove(cx.listener(move |this, index: &usize, window, cx| {
+            if let Some(sound) = remove_choices[*index]
+                && let Some(sound) = find_imported(&this.notifications.sounds, sound).cloned()
+            {
+                this.confirm_remove_notification_sound(sound, finished, window, cx);
+            }
+        }))
         .on_pick(cx.listener(move |this, index: &usize, _, cx| {
-            if let Some(sound) = NotificationSound::choices().nth(*index) {
+            if let Some(sound) = choices[*index] {
                 let mut settings = this.config.notifications;
-                settings.sound = sound;
+                if finished {
+                    settings.finished_sound = sound;
+                } else {
+                    settings.attention_sound = sound;
+                }
                 this.set_notification_settings(settings, cx);
-                this.notifications.sound_result = None;
+                this.notifications.sound_notice = None;
+            } else {
+                this.import_notification_sound(finished, cx);
             }
             cx.notify();
         }));
-        let control = div()
+        div()
             .relative()
             .min_w_0()
-            .flex()
-            .when(row.compact, |control| control.w_full().flex_wrap())
-            .items_center()
-            .gap_2()
+            .w_full()
             .child(select)
             .child(self.settings_focus_anchor(focused, cx))
-            .when(SoundPreview::offers_selected(current), |control| {
-                control.child(self.settings_button(
-                    row,
-                    1,
-                    "Play",
-                    SettingsAction::PlayNotificationSound(SoundPreview::Selected),
-                    cx,
-                ))
-            })
-            .into_any_element();
-        let setting = self.settings_row(
-            row.title,
-            row_description(row.row).into(),
-            control,
-            row.compact,
-        );
-        let note = match &self.notifications.sound_result {
-            Some((sound, result))
-                if *sound == current && SoundPreview::offers_selected(current) =>
-            {
-                Some(result.clone())
-            }
-            _ => (current.on_this_system() != current).then(|| {
-                format!(
-                    "{} is a {OTHER_SYSTEM_NAME} sound, so {SYSTEM_NAME} plays its default sound.",
-                    current.label()
-                )
-            }),
-        };
-        match note {
-            Some(note) => div()
-                .child(setting)
-                .child(
-                    div()
-                        .pb_2()
-                        .child(self.item_detail(note, self.colors().muted)),
-                )
-                .into_any_element(),
-            None => setting,
-        }
-    }
-
-    pub(super) fn render_compi_sound_previews(
-        &self,
-        row: &RowCx,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let control =
-            div()
-                .min_w_0()
-                .flex()
-                .gap_2()
-                .when(row.compact, |control| control.w_full().flex_wrap())
-                .children(COMPI_PREVIEWS.into_iter().enumerate().map(
-                    |(index, (label, preview))| {
-                        self.settings_button(
-                            row,
-                            index,
-                            label,
-                            SettingsAction::PlayNotificationSound(preview),
-                            cx,
-                        )
-                    },
-                ))
-                .into_any_element();
-        let setting = self.settings_row(
-            row.title,
-            row_description(row.row).into(),
-            control,
-            row.compact,
-        );
-        match &self.notifications.sound_result {
-            Some((NotificationSound::Compi, result)) => div()
-                .child(setting)
-                .child(
-                    div()
-                        .pb_2()
-                        .child(self.item_detail(result.clone(), self.colors().muted)),
-                )
-                .into_any_element(),
-            _ => setting,
-        }
-    }
-
-    /// Play: the notification sound now, through the same checks as a notification.
-    pub(super) fn play_notification_sound(
-        &mut self,
-        preview: SoundPreview,
-        cx: &mut Context<Self>,
-    ) {
-        let (sound, finished) = preview.resolve(self.config.notifications.sound);
-        let result = format!("{}.", play_sound_line(sound, finished));
-        self.notifications.sound_result = Some((sound, result));
-        cx.notify();
+            .into_any_element()
     }
 
     /// Whether the system shows Compi's notifications, and the way to its settings.
@@ -1055,13 +1211,7 @@ impl CompiApp {
             message: "Programs that need you, or finish, will notify like this.".into(),
             place: String::new(),
         };
-        let mut result = self.deliver(notice, cx);
-        if self.config.notifications.delivery == NotificationDelivery::Automatic {
-            result.push_str(&format!(
-                ". Automatic shows it here while Compi is active, and sends it to {SYSTEM_NAME} while Compi is in the background"
-            ));
-        }
-        result.push('.');
+        let result = self.deliver(notice, cx);
         self.notifications.test_result = Some(result);
         cx.notify();
     }
@@ -1145,9 +1295,16 @@ impl CompiApp {
                     cx.notify();
                 }))
                 .child(
-                    gpui_component::Icon::new(icon)
-                        .size(ui_rems(ICON_MARK))
-                        .text_color(color(tint)),
+                    div()
+                        .flex_none()
+                        .h(ui_rems(UI_BODY_LINE_HEIGHT))
+                        .flex()
+                        .items_center()
+                        .child(
+                            gpui_component::Icon::new(icon)
+                                .size(ui_rems(ICON_MARK))
+                                .text_color(color(tint)),
+                        ),
                 )
                 .child(
                     div()
@@ -1158,6 +1315,7 @@ impl CompiApp {
                         .gap_0p5()
                         .child(
                             div()
+                                .line_height(ui_rems(UI_BODY_LINE_HEIGHT))
                                 .font_weight(FontWeight::MEDIUM)
                                 .overflow_hidden()
                                 .text_ellipsis()
@@ -1187,6 +1345,9 @@ impl CompiApp {
                     div()
                         .id(("dismiss-notification", id as usize))
                         .flex_none()
+                        .h(ui_rems(UI_BODY_LINE_HEIGHT))
+                        .flex()
+                        .items_center()
                         .px_1()
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1350,24 +1511,63 @@ mod tests {
     }
 
     #[test]
-    fn compi_sound_previews_do_not_depend_on_the_selected_sound() {
-        for selected in [
-            NotificationSound::Off,
-            NotificationSound::Glass,
-            NotificationSound::Compi,
-        ] {
-            assert_eq!(
-                SoundPreview::NeedsYou.resolve(selected),
-                (NotificationSound::Compi, false)
-            );
-            assert_eq!(
-                SoundPreview::Finished.resolve(selected),
-                (NotificationSound::Compi, true)
-            );
-        }
+    fn delivery_uses_each_events_sound_and_the_attention_sound_for_the_test() {
+        let settings = NotificationSettings {
+            attention_sound: NotificationSound::Off,
+            finished_sound: NotificationSound::Compi,
+            ..NotificationSettings::default()
+        };
         assert_eq!(
-            SoundPreview::Selected.resolve(NotificationSound::Glass),
-            (NotificationSound::Glass, false)
+            delivery_sound(NoticeKind::Attention, settings),
+            (NotificationSound::Off, false)
+        );
+        assert_eq!(
+            delivery_sound(NoticeKind::Finished, settings),
+            (NotificationSound::Compi, true)
+        );
+        let settings = NotificationSettings {
+            attention_sound: NotificationSound::Default,
+            ..settings
+        };
+        assert_eq!(
+            delivery_sound(NoticeKind::Test, settings),
+            (NotificationSound::Default, false)
+        );
+    }
+
+    #[test]
+    fn removing_an_imported_sound_silences_only_alerts_using_it() {
+        let removed = NotificationSound::Imported(12);
+        let other = NotificationSound::Imported(27);
+        let settings = NotificationSettings {
+            attention_sound: removed,
+            finished_sound: other,
+            finished: true,
+            delivery: NotificationDelivery::Both,
+            ..NotificationSettings::default()
+        };
+        let updated = without_imported_sound(settings, 12);
+        assert_eq!(
+            updated,
+            NotificationSettings {
+                attention_sound: NotificationSound::Off,
+                ..settings
+            }
+        );
+        assert_eq!(without_imported_sound(settings, 99), settings);
+        let both = without_imported_sound(
+            NotificationSettings {
+                finished_sound: removed,
+                ..settings
+            },
+            12,
+        );
+        assert_eq!(
+            both,
+            NotificationSettings {
+                finished_sound: NotificationSound::Off,
+                ..updated
+            }
         );
     }
 

@@ -876,7 +876,7 @@ impl CompiApp {
             .left_0()
             .right_0()
             .p_3()
-            .bg(color(colors.background).opacity(0.8))
+            .bg(color(colors.background).opacity(MODAL_SCRIM_OPACITY))
             .text_color(color(modal_text_color(colors.foreground, &colors)))
             .flex()
             .flex_col()

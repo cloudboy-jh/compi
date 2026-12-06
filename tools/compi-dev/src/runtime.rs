@@ -602,9 +602,16 @@ impl Effects for Dev {
                 std::fs::create_dir_all(&resources)
                     .map_err(|error| format!("{}: {error}", resources.display()))?;
                 let sounds = self.layout.workspace.join("assets/sounds");
-                for cue in ["needs-you.wav", "finished.wav"] {
-                    install(&sounds.join(cue), &resources.join(cue))?;
+                for entry in std::fs::read_dir(&sounds)
+                    .map_err(|error| format!("{}: {error}", sounds.display()))?
+                {
+                    let entry = entry.map_err(|error| format!("{}: {error}", sounds.display()))?;
+                    let path = entry.path();
+                    if path.extension().is_some_and(|ext| ext == "wav") {
+                        install(&path, &resources.join(entry.file_name()))?;
+                    }
                 }
+                install(&sounds.join("NOTICE"), &resources.join("NOTICE"))?;
                 sign(&next)?;
             }
         }

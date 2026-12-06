@@ -248,7 +248,7 @@ impl CompiApp {
                                 .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(color(modal_text_color(colors.muted, &colors)))
-                                .child(section.title.to_uppercase()),
+                                .child(section.title.clone()),
                         )
                         .children(section.bullets.iter().map(|line| bullet(line)))
                 }))
