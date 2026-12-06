@@ -497,6 +497,7 @@ fn run(command: &mut Command, timeout: Duration, want_stdout: bool) -> io::Resul
         });
         return Err(error);
     };
+    #[cfg(windows)]
     drop(tree);
     let grace = Instant::now() + Duration::from_millis(250);
     let collect = |reader: Option<thread::JoinHandle<Vec<u8>>>| {

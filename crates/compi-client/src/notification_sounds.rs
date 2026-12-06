@@ -307,7 +307,7 @@ fn decode(input: &[u8]) -> Result<Vec<u8>, String> {
         wave.resize(end, 0);
         audio.copy_bytes_interleaved_as::<i16, _>(&mut wave[start..]);
         if cfg!(target_endian = "big") {
-            for sample in wave[start..].chunks_exact_mut(2) {
+            for sample in wave[start..].as_chunks_mut::<2>().0 {
                 sample.swap(0, 1);
             }
         }
