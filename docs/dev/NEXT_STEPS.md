@@ -63,8 +63,9 @@ Not taken: Lua config, Tailscale and phone apps, glass materials, cursor shaders
 
 - Chat text overlap after resizing a window (reported 2026-11-09). One cause fixed for 0.7.3: tool rows whose title has line breaks drew over the rows below. Not confirmed to be the reported case; needs a screenshot or steps if it comes back.
 - The Local vs worktree picker for a new thread is partly broken (reported in the vault backlog; no steps recorded yet).
-- The Settings pane always opens in a split, and Settings is not listed in **Open here** in chat mode (reported in the vault backlog).
+- The Settings pane always opens in a split, and Settings is not listed in **Open here** in chat mode (reported in the vault backlog). On installed 0.9.9 (2026-12-07) a new thread's **Open here** lists Settings; opening it in place from a chat is still unchecked.
 - A PowerShell tab in a `\\wsl.localhost` folder does not report it, so splits start in the last Windows folder.
+- Chat tables wrap cell text mid-word ("Workspac / es", "Appearanc / e") even when the column has room for the whole word. Seen 2026-12-07 on installed 0.9.9 in an OpenCode answer's two-column table.
 - `cargo dev` restart often said "did not exit after acknowledged shutdown" and kept the old daemon. The runner now ends its own daemon when that happens; why the daemon outlives its acknowledged shutdown is still unknown.
 - Probe daemon launches from a supervised Compi shell inherit `COMPI_SUPERVISOR_PID` (`cargo dev` now drops it).
 
@@ -74,6 +75,7 @@ Not taken: Lua config, Tailscale and phone apps, glass materials, cursor shaders
 - **Installed in-app update check** timed out on "test GUI attached to the original running shell" in an earlier [dry run](https://github.com/cloudboy-jh/compi/actions/runs/42879581522), before any update. The 0.9.4 release's installed Setup migration and in-app update check passed. Investigate if the timeout recurs: collect `COMPI_PERF_LOG`, the client startup log and a screenshot; add a `workflow_dispatch` that reruns only `smoke-windows-installed-update.ps1`.
 - **Daemon handle-count test** (`repeated_surface_cycles_release_daemon_process_handles`) fails on some Windows runs, about +15 handles each time (225→241). Find the leak before changing the limit.
 - The protocol is still pinned by hand in five release scripts (listed in the [release flow](RELEASE-FLOW.md)); a missed bump previously cost 0.5.0 a rebuild.
+- **compi.dev email obfuscation.** Cloudflare's Scrape Shield → Email Address Obfuscation is on for the compi.dev zone, so `/docs` shows the `dev@example.com` samples as "[email protected]" (2 `cdn-cgi/l/email-protection` references on 2026-12-07). Turn it off for the zone; `curl -sL https://compi.dev/docs | grep -c cdn-cgi/l/email-protection` should print 0.
 
 ## Not yet checked
 

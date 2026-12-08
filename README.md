@@ -4,13 +4,13 @@
 
 **A workspace for you and your agents.**
 
-Compi is a native terminal workspace for Windows (WSL2) and macOS. Run your preferred agents, write instructions in Markdown, review diffs and inspect your app beside its running terminals.
+Compi is a native terminal workspace for Windows (WSL2) and macOS. Run your preferred agents in a native chat or a terminal, write instructions in Markdown, review diffs and inspect your app beside its running terminals.
 
 Close the window and your shells keep running. [Download Compi](https://github.com/cloudboy-jh/compi/releases) or [work with agents](docs/user/AGENT_WORKFLOW.md).
 
 [![Core CI](https://github.com/cloudboy-jh/compi/actions/workflows/core-ci.yml/badge.svg?branch=main)](https://github.com/cloudboy-jh/compi/actions/workflows/core-ci.yml)
 
-![Compi building its own website: OMP in Compi's native chat on the left, the local compi.dev preview in a browser pane at the top right, and below it the diff of the page's index.html changing its title to "A workspace for you and your agents"](assets/compi-workspace.png)
+![Compi updating its own website to 0.9.9: the project sidebar on the left, OMP's native chat in the middle, the built compi.dev page in a browser pane at the top right, and below it the diff of index.html changing Compi 0.9.4 to 0.9.9](assets/compi-workspace.png)
 
 ## Agent control
 

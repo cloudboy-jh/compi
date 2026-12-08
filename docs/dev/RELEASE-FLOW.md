@@ -4,7 +4,7 @@ Small commits, deliberate release batches. A version is an exact source snapshot
 
 ## Working rhythm
 
-Build → commit → choose a useful batch → package and check → publish → post the clips.
+Build → commit → choose a useful batch → package and check → publish → update compi.dev → post the clips.
 
 - Commit coherent changes separately to `main` when authorized. Do not squash unrelated work just to make a release.
 - Release a useful, finished batch without waiting for the entire backlog. A significant bug fix can justify its own release.
@@ -21,7 +21,8 @@ Build → commit → choose a useful batch → package and check → publish →
 6. **Check the draft.** Both platform jobs, package smoke checks, checksums, and metadata signing must succeed. Check the packaged app and the update from the previous published version where native hosts are available. State unavailable checks plainly; do not treat cross-compilation as native qualification.
 7. **Publish deliberately.** Publish the completed draft as a stable release. Do not mark it prerelease if it is intended for the current stable updater.
 8. **Verify discovery.** Read back the published release and its 12 assets (listed in [Packaging and distribution](DISTRIBUTION.md)). Confirm the previous installed version can discover the new version, show the intended signed notes, and follow the expected update path without touching unrelated running work.
-9. **Post.** Show the shipped behavior with short clips/screenshots and point people to the available download. No need to wait for a large launch campaign.
+9. **Update compi.dev.** Bring the site repository (`cloudboy-jh/compi-marketing`) to the release: import the tag's docs, bump the version and downloads, rebuild, check and deploy as its README describes. Recapture its screenshots when the UI they show has changed.
+10. **Post.** Show the shipped behavior with short clips/screenshots and point people to the available download. No need to wait for a large launch campaign.
 
 A failed package/update check is a blocker to investigate, not a reason to invent success or publish incomplete assets. Do not retag published source as a workaround.
 
