@@ -10,7 +10,7 @@ Close the window and your shells keep running. [Download Compi](https://github.c
 
 [![Core CI](https://github.com/cloudboy-jh/compi/actions/workflows/core-ci.yml/badge.svg?branch=main)](https://github.com/cloudboy-jh/compi/actions/workflows/core-ci.yml)
 
-![Compi updating its own website to 0.9.9: the project sidebar on the left, OMP's native chat in the middle, the built compi.dev page in a browser pane at the top right, and below it the diff of index.html changing Compi 0.9.4 to 0.9.9](assets/compi-workspace.png)
+![Compi building its own website: OMP in Compi's native chat on the left, the local compi.dev preview in a browser pane at the top right, and below it the diff of the page's index.html adding a "New in 0.9.9" line under the download buttons](assets/compi-workspace.png)
 
 ## Agent control
 
