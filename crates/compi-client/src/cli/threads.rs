@@ -1,7 +1,8 @@
 //! `compi threads`: the chats the daemon keeps, open in a pane or ended, newest first;
-//! and `compi threads delete ID`, which deletes an ended one.
+//! `compi threads delete ID`, which deletes an ended one; and `compi threads export ID
+//! [FILE]`, which prints one as Markdown or saves it to FILE.
 use super::human::{self, Fit};
-use super::{CliError, Options, Output};
+use super::{CliError, Options, Output, shell_path};
 use crate::DaemonClient;
 use crate::chat::{age_label, now_ms, thread_status, thread_title};
 use compi_protocol::chat::{ChatContent, ThreadInfo};
@@ -31,6 +32,28 @@ pub(super) fn run(client: &mut DaemonClient, options: &Options) -> Result<Output
             Ok(Output::Report {
                 text: format!("Deleted thread {chat}\n"),
                 value: json!({"chat": chat, "deleted": true}),
+            })
+        }
+        Some("export") => {
+            let chat = &options.args[2];
+            let export = client.export_thread(chat)?;
+            let Some(file) = options.args.get(3) else {
+                return Ok(Output::Report {
+                    value: json!({"chat": chat, "title": export.title, "markdown": export.markdown}),
+                    text: export.markdown,
+                });
+            };
+            let path = shell_path(file)?;
+            std::fs::write(&path, &export.markdown).map_err(|error| {
+                CliError::new(
+                    1,
+                    "operation_failed",
+                    format!("couldn't write {}: {error}", path.display()),
+                )
+            })?;
+            Ok(Output::Report {
+                text: format!("Saved thread {chat} to {}\n", path.display()),
+                value: json!({"chat": chat, "title": export.title, "path": path}),
             })
         }
         Some(_) => unreachable!(),

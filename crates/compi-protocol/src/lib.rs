@@ -121,7 +121,8 @@ use std::fmt;
 // Version 47 adds Review: a content kind (`PaneContent::Review`) listing each project's
 // commits since it was last reviewed with the agent that made them (`ReadReview`,
 // `ReviewRead`), and the point each project was reviewed up to (`MarkReviewed`).
-pub const PROTOCOL_VERSION: u32 = 47;
+// Version 48 exports a thread as Markdown (`ExportThread`, answered by `ThreadExported`).
+pub const PROTOCOL_VERSION: u32 = 48;
 pub const CONTROL_FRAME: u8 = 1;
 pub const SCREEN_FRAME: u8 = 2;
 /// A content file of `MAX_CONTENT_FILE_BYTES` stays within this even if JSON escapes every
@@ -634,6 +635,11 @@ pub enum ClientMessage {
     DeleteThread {
         chat: String,
     },
+    /// Thread `chat` as Markdown: a running chat as it is now, else as last saved.
+    /// Answered by `ThreadExported`.
+    ExportThread {
+        chat: String,
+    },
     /// Starts the chat over in `session`, its history replayed, or in a new session
     /// (`None`).
     ResumeChat {
@@ -900,6 +906,9 @@ pub enum ServerMessage {
     },
     Threads {
         threads: Vec<chat::ThreadInfo>,
+    },
+    ThreadExported {
+        export: chat::ThreadExport,
     },
     ReviewRead {
         projects: Vec<review::ProjectReview>,

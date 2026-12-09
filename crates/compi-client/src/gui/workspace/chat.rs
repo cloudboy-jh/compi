@@ -43,6 +43,7 @@ use std::rc::Rc;
 
 mod composer;
 mod draft;
+mod export;
 mod models;
 mod rows;
 mod scroller;
@@ -896,6 +897,19 @@ impl CompiApp {
 
     fn focused_chat(&self) -> Option<&ChatModel> {
         self.pane_chat(self.focused_pane()?)
+    }
+
+    /// The ID of the chat the focused pane holds, when the daemon keeps it as a thread.
+    pub(super) fn focused_chat_thread(&self) -> Option<String> {
+        let pane = self.focused_pane()?;
+        let chat = self.pane_chat_content(pane)?;
+        self.chat
+            .chats
+            .get(&chat.id)?
+            .state
+            .as_ref()
+            .filter(|state| state.thread)
+            .map(|_| chat.id.clone())
     }
 
     /// Whether the focused pane shows a chat, as a content pane or a terminal's view: Zoom

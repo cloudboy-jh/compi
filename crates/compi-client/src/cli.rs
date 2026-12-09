@@ -1825,6 +1825,7 @@ fn validate(
         ("chat", Some("send")) => (4, 4, &[], &[]),
         ("threads", None) => (1, 1, &[], &[]),
         ("threads", Some("delete")) => (3, 3, &[], &[]),
+        ("threads", Some("export")) => (3, 4, &[], &[]),
         ("notes", Some("search" | "backlinks")) => (3, 4, &[], &[]),
         ("notes", _) => (1, 2, &[], &["--edit"]),
         // `diff [PATH]` and `diff COMMIT [PATH]`.

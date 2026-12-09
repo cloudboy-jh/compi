@@ -330,6 +330,7 @@ registry! {
     OpenBrowser, "open_browser", "Open browser", None, None;
     OpenChat, "open_chat", "New chat", None, None;
     Threads, "threads", "Threads", None, None;
+    ExportThread, "export_thread", "Export thread as Markdown", None, None;
     BrowserBack, "browser_back", "Back", None, None;
     BrowserForward, "browser_forward", "Forward", None, None;
     BrowserReload, "browser_reload", "Reload page", None, None;
@@ -497,6 +498,8 @@ pub struct CommandContext {
     /// Cards the sidebar shows outside folded workspaces: what Go to sidebar card 1–9
     /// reach.
     pub sidebar_cards: usize,
+    /// The focused pane shows a chat the daemon keeps as a thread: one sent a message.
+    pub chat_thread: bool,
 }
 
 impl Command {
@@ -538,7 +541,7 @@ impl Command {
             | LayoutEqualize | MirrorArrangement | FlipArrangement | RestoreArrangement
             | SplitMergedTabs | SaveArrangement | SwapPaneLeft | SwapPaneRight | SwapPaneUp
             | SwapPaneDown | RemovePane | OpenBrowser | OpenChat | OpenChatWith(_) | Threads
-            | BrowserBack | BrowserForward | BrowserReload | FocusAddressBar => {
+            | ExportThread | BrowserBack | BrowserForward | BrowserReload | FocusAddressBar => {
                 CommandCategory::Panes
             }
             ShowFiles | ShowChanges | OpenReview | DiffThisFile | ToggleMarkdownRead
@@ -755,6 +758,9 @@ impl Command {
             Threads => Some(
                 "Lists your chats with agents, open or ended; an ended one reopens in a pane on its session, × deletes it.",
             ),
+            ExportThread => Some(
+                "Saves this chat as Markdown in your Downloads folder: each prompt and reply, and a line per tool call. Compi writes it from its own copy; no agent is asked.",
+            ),
             SendSelectionToChat => Some(
                 "Puts the selected terminal text at the end of a chat's message box: the terminal's own chat, else the tab's, else a new one.",
             ),
@@ -836,6 +842,9 @@ impl Command {
             OpenChat => CHAT_WORDS.open_chat,
             OpenChatWith(agent) => CHAT_WORDS.open_chat_with[agent as usize],
             Threads => CHAT_WORDS.threads,
+            ExportThread => {
+                "chat thread conversation transcript save download markdown md file copy"
+            }
             SendSelectionToChat => CHAT_WORDS.send_selection,
             BrowserBack | BrowserForward => "browser web page history navigate",
             BrowserReload => "browser web page refresh stop",
@@ -974,6 +983,7 @@ impl Command {
                         | SwitchBranch
                         | CreateBranch
                         | Threads
+                        | ExportThread
                 ))
         {
             return Some("Reconnect to the server first");
@@ -1227,6 +1237,7 @@ impl Command {
                     c.chat_reason
                 }
             }
+            ExportThread => (!c.chat_thread).then_some("Focus a chat that has a message first"),
             Copy => (!c.has_selection).then_some("Select terminal text to copy"),
             SendSelectionToChat => (!c.has_selection).then_some("Select terminal text to send"),
             Paste | SelectAll | ClearScrollback if c.content_pane => Some(CONTENT_PANE_REASON),

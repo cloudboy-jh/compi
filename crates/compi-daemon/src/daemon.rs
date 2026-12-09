@@ -1088,6 +1088,17 @@ fn handle_connection(
                     )?,
                     Err(error) => send_actor_error(&sink, request_id, &error),
                 },
+                ClientMessage::ExportThread { chat } => {
+                    match crate::chat::hub().export_thread(&chat) {
+                        Ok(export) => sink.send_control(&ServerControl {
+                            request_id: Some(request_id),
+                            message: ServerMessage::ThreadExported { export },
+                        })?,
+                        Err(message) => {
+                            send_error(&sink, Some(request_id), ErrorCode::InvalidRequest, &message)
+                        }
+                    }
+                }
                 ClientMessage::ResumeChat {
                     chat,
                     session,

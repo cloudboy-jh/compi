@@ -3847,6 +3847,7 @@ impl CompiApp {
                 .is_some_and(|tab| tab.previous_layout.is_some() || tab.merge.is_some()),
             has_merged_tabs: tab.is_some_and(|tab| tab.merge.is_some()),
             sidebar_cards: self.sidebar_card_count(),
+            chat_thread: self.focused_chat_thread().is_some(),
         }
     }
 
@@ -4668,6 +4669,11 @@ impl CompiApp {
                 self.open_chat(agent, window, cx);
             }
             Command::Threads => self.open_palette(Some(palette::Scope::Threads), cx),
+            Command::ExportThread => {
+                if let Some(chat) = self.focused_chat_thread() {
+                    self.export_thread(&chat, cx);
+                }
+            }
             Command::SendSelectionToChat => self.send_selection_to_chat(window, cx),
             Command::BrowserBack => self.browser_navigate(browser::Navigation::Back),
             Command::BrowserForward => self.browser_navigate(browser::Navigation::Forward),

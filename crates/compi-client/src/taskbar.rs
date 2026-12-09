@@ -245,7 +245,7 @@ pub fn repair_shortcuts(root: &Path) -> Result<(), String> {
     }
 }
 
-fn known_folder(id: &GUID) -> Option<PathBuf> {
+pub(crate) fn known_folder(id: &GUID) -> Option<PathBuf> {
     // SAFETY: `id` is a known folder ID; the returned string is freed below.
     let path = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok()?;
     // SAFETY: `path` is a NUL-terminated string the shell allocated.

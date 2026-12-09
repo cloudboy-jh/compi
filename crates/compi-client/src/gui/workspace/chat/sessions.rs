@@ -1,10 +1,11 @@
-//! The header's ⋯ menu (New session, Resume…, Restart) and the session picker Resume…
-//! and `/resume` open over the pane: the harness's sessions in the chat's folder, and
-//! the sessions of the project's threads in its other checkouts (its worktrees, or the
-//! main checkout from a worktree), which the harness lists only by their own folders;
-//! newest first under the day they last changed, kept to every word of the search, the
-//! current one checked, with a preview of the highlighted one. Enter, a double click or a
-//! click on the highlighted one resumes it; another checkout's session opens its thread.
+//! The header's ⋯ menu (New session, Resume…, Restart, Export as Markdown) and the
+//! session picker Resume… and `/resume` open over the pane: the harness's sessions in the
+//! chat's folder, and the sessions of the project's threads in its other checkouts (its
+//! worktrees, or the main checkout from a worktree), which the harness lists only by their
+//! own folders; newest first under the day they last changed, kept to every word of the
+//! search, the current one checked, with a preview of the highlighted one. Enter, a double
+//! click or a click on the highlighted one resumes it; another checkout's session opens
+//! its thread. Export saves the highlighted session as Markdown when a thread holds it.
 use super::*;
 use compi_protocol::chat::ThreadInfo;
 
@@ -178,6 +179,9 @@ struct SessionItem {
     thread: Option<ChatContent>,
     /// That checkout: its worktree's branch, else its folder's name.
     place: Option<SharedString>,
+    /// The thread whose transcript holds it, which Export writes out; none for a session
+    /// Compi never ran.
+    saved: Option<String>,
 }
 
 impl SessionItem {
@@ -206,6 +210,7 @@ impl SessionItem {
             info,
             thread: None,
             place: None,
+            saved: None,
         }
     }
 
@@ -222,6 +227,7 @@ impl SessionItem {
                 .unwrap_or_default()
                 .to_owned(),
         };
+        let saved = Some(thread.chat.id.clone());
         let mut item = Self::new(ChatSessionInfo {
             id: session,
             title: thread.title,
@@ -236,6 +242,7 @@ impl SessionItem {
         item.text.push_str(&place.to_lowercase());
         item.place = Some(place.into());
         item.thread = Some(thread.chat);
+        item.saved = saved;
         item
     }
 
@@ -466,11 +473,25 @@ impl CompiApp {
                         (|| -> crate::Result<_> { target.connect()?.chat_sessions(&asked) })()
                             .map_err(|error| error.to_string())?;
                     // Without the threads the harness's own listing still stands.
-                    let others = crate::gui::workspace::palette::fetch_threads(&target)
+                    let threads = crate::gui::workspace::palette::fetch_threads(&target).ok();
+                    let others = threads
+                        .clone()
                         .map(|threads| other_checkouts(threads, &asked, &sessions))
                         .unwrap_or_default();
-                    let mut items: Vec<SessionItem> =
-                        sessions.into_iter().map(SessionItem::new).collect();
+                    let mut items: Vec<SessionItem> = sessions
+                        .into_iter()
+                        .map(|info| {
+                            let mut item = SessionItem::new(info);
+                            item.saved = threads
+                                .iter()
+                                .flatten()
+                                .find(|thread| {
+                                    thread.chat.session.as_deref() == Some(item.info.id.as_str())
+                                })
+                                .map(|thread| thread.chat.id.clone());
+                            item
+                        })
+                        .collect();
                     items.extend(others);
                     items.sort_by_key(|item| std::cmp::Reverse(item.updated));
                     Ok::<_, String>(items)
@@ -546,6 +567,22 @@ impl CompiApp {
             None if resume => self.resume_chat(chat, Some(session), window, cx),
             None => {}
         }
+    }
+
+    /// Exports the highlighted session of chat `chat`'s picker as Markdown, the picker
+    /// staying open.
+    fn export_highlighted_session(&mut self, chat: &str, cx: &mut Context<Self>) {
+        let Some(thread) = self
+            .chat
+            .chats
+            .get(chat)
+            .and_then(|model| model.sessions.as_ref())
+            .and_then(SessionSheet::highlighted)
+            .and_then(|item| item.saved.clone())
+        else {
+            return;
+        };
+        self.export_thread(&thread, cx);
     }
 
     /// A click on row `row` of chat `chat`'s picker: highlights its session, and resumes
@@ -689,6 +726,15 @@ impl CompiApp {
                 this.set_chat_menu(chat, ChatMenu::Header, false);
                 this.restart_chat(chat, window, cx);
             })
+            .into(),
+            item("Export as Markdown", |this, chat, _, cx| {
+                this.set_chat_menu(chat, ChatMenu::Header, false);
+                this.export_thread(chat, cx);
+            })
+            .disabled_because(
+                (!model.state.as_ref().is_some_and(|state| state.thread))
+                    .then_some("Nothing to export before the first message"),
+            )
             .into(),
         ];
         if chat.worktree.is_some() {
@@ -844,7 +890,19 @@ impl CompiApp {
             .when_some(highlighted.filter(|_| sheet.wide), |body, item| {
                 body.child(self.render_session_preview(item))
             });
-        let (close, new, resume) = (chat.id.clone(), chat.id.clone(), chat.id.clone());
+        let (close, new, resume, export) = (
+            chat.id.clone(),
+            chat.id.clone(),
+            chat.id.clone(),
+            chat.id.clone(),
+        );
+        let export_reason = match highlighted {
+            None => Some("Pick a session first"),
+            Some(item) if item.saved.is_none() => {
+                Some("Compi didn't run this session, so it keeps no copy to export")
+            }
+            Some(_) => None,
+        };
         let foot = div()
             .flex_none()
             .flex()
@@ -864,6 +922,14 @@ impl CompiApp {
                 )),
             )
             .child(div().flex_1())
+            .child(
+                text_button("chat-sessions-export", "Export")
+                    .disabled_because(export_reason)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.export_highlighted_session(&export, cx);
+                        cx.notify();
+                    })),
+            )
             .child(
                 text_button("chat-sessions-close", "Close")
                     .key("escape")

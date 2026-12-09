@@ -19,7 +19,7 @@ use compi_protocol::chat::{
     ChatDelivery, ChatEntry, ChatEvent, ChatHarness, ChatImage, ChatLogin, ChatLoginStep,
     ChatPicks, ChatQueued, ChatSessionInfo, ChatState, ChatStatus, ChatTool, ChatToolStatus,
     ChatWorktree, MAX_CHAT_ATTACHMENTS, MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES,
-    MAX_CHAT_PROMPT_BYTES, MAX_CHAT_QUEUED, ThreadActivity, ThreadInfo,
+    MAX_CHAT_PROMPT_BYTES, MAX_CHAT_QUEUED, ThreadActivity, ThreadExport, ThreadInfo,
 };
 use compi_protocol::program_status::{BlockedKind, ProgramState, ProgramStatusRecord};
 use compi_protocol::{ContentEnvironment, LayoutNode, Project, SurfaceId, WorkspaceSnapshot};
@@ -36,6 +36,7 @@ mod acp;
 mod claude;
 mod codex;
 mod commits;
+mod export;
 mod handoff;
 mod launch;
 mod login;
@@ -536,6 +537,49 @@ impl ChatHub {
         self.threads.delete(id);
         lock(&self.commits).remove(id);
         Ok(())
+    }
+
+    /// Thread `id` as Markdown: a running chat as it is now, else as last saved.
+    pub fn export_thread(&self, id: &str) -> Result<ThreadExport, String> {
+        let running = lock(&self.chats).get(id).cloned();
+        if let Some(chat) = running {
+            let inner = lock(&chat.inner);
+            let title = threads::thread_title(inner.state.title.as_deref(), &inner.state.entries);
+            // A draft has no thread until its first prompt.
+            let (created_ms, updated_ms) = inner
+                .thread
+                .map(|times| (times.created_ms, times.updated_ms))
+                .ok_or("This chat has nothing to export yet")?;
+            let content = ChatContent {
+                worktree: inner.state.worktree.clone(),
+                ..chat.content.clone()
+            };
+            return Ok(ThreadExport {
+                markdown: export::markdown(
+                    title.as_deref(),
+                    &content,
+                    Some((created_ms, updated_ms)),
+                    &inner.state.entries,
+                ),
+                title,
+                updated_ms,
+            });
+        }
+        let record = self
+            .threads
+            .load(id)
+            .ok_or_else(|| format!("there is no thread {id}"))?;
+        let title = threads::thread_title(record.title.as_deref(), &record.entries);
+        Ok(ThreadExport {
+            markdown: export::markdown(
+                title.as_deref(),
+                &record.chat,
+                Some((record.created_ms, record.updated_ms)),
+                &record.entries,
+            ),
+            title,
+            updated_ms: record.updated_ms,
+        })
     }
 
     fn get(&self, id: &str) -> Result<Arc<Chat>, String> {

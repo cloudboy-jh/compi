@@ -504,6 +504,14 @@ const CATALOGUE: &[Entry] = &[
         example: "compi threads delete chat-18c2f0a91b2-1f40-0",
     },
     Entry {
+        command: "threads",
+        action: Some("export"),
+        usage: "threads export ID [FILE]",
+        summary: "Export a thread as Markdown",
+        detail: "Print thread ID (from compi threads) as Markdown: its title, agent, folder and dates, each prompt and reply in full, and a line per tool call, folded under each reply. The model's reasoning and the tools' output are left out. With FILE, save it there instead; FILE is relative to the calling shell's directory and is replaced if it exists. An open thread exports as it is now. Compi writes it from its own copy of the thread; no agent or model is asked.",
+        example: "compi threads export chat-18c2f0a91b2-1f40-0 thread.md",
+    },
+    Entry {
         command: "settings",
         action: None,
         usage: "settings [SECTION]",

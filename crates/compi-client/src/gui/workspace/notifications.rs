@@ -21,6 +21,7 @@ use super::settings::{RowCx, SettingsAction, row_description};
 use super::*;
 use crate::config::{NotificationDelivery, NotificationSettings, NotificationSound};
 use crate::gui::controls::IconName;
+use crate::gui::open_with;
 use crate::gui::os_notifications::{self, OsNotice, OsStatus, OsSubmit, SoundPlayed};
 use crate::notification_sounds::{self, ImportedSound};
 use crate::program_status::{display_text, inherited_app};
@@ -30,7 +31,7 @@ use compi_protocol::program_status::{
 };
 use gpui::WindowId;
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// How long a toast stays; what still needs the user stays on its tab and pane glyphs.
@@ -67,6 +68,9 @@ pub(in crate::gui) enum NoticeKind {
     /// A note from Compi itself, such as the OneDrive one: shown only in Compi, until
     /// closed.
     Note,
+    /// Compi saved a file, such as an exported thread: shown only in Compi; a click
+    /// shows the file in the system's file manager.
+    Saved,
 }
 
 /// What a notification opens: a terminal, or the pane holding a chat.
@@ -80,13 +84,15 @@ pub(in crate::gui) enum NoticeTarget {
 #[derive(Clone, Debug)]
 pub(in crate::gui) struct Notice {
     kind: NoticeKind,
-    /// None for a test or a note.
+    /// None for a test, a note or a saved file.
     target: Option<NoticeTarget>,
     title: String,
     /// The program's message, bounded; may be empty.
     message: String,
     /// The tab and pane it comes from.
     place: String,
+    /// The file a saved notice shows in the system's file manager.
+    file: Option<PathBuf>,
 }
 
 struct Toast {
@@ -204,7 +210,7 @@ fn delivery_sound(kind: NoticeKind, settings: NotificationSettings) -> (Notifica
     match kind {
         NoticeKind::Finished => (settings.finished_sound, true),
         NoticeKind::Attention | NoticeKind::Test => (settings.attention_sound, false),
-        NoticeKind::Note => (NotificationSound::Off, false),
+        NoticeKind::Note | NoticeKind::Saved => (NotificationSound::Off, false),
     }
 }
 
@@ -377,7 +383,7 @@ fn notice_text(
         (NoticeKind::Attention, None) => format!("{who} needs you"),
         (NoticeKind::Finished, _) => format!("{who} finished"),
         (NoticeKind::Test, _) => "Compi notification test".into(),
-        (NoticeKind::Note, _) => who,
+        (NoticeKind::Note | NoticeKind::Saved, _) => who,
     };
     let message = record.message.as_deref().map(bounded).unwrap_or_default();
     (title, message)
@@ -574,6 +580,7 @@ impl CompiApp {
             title,
             message,
             place,
+            file: None,
         };
         self.deliver(notice, cx);
     }
@@ -1210,6 +1217,7 @@ impl CompiApp {
             title: "Compi notification test".into(),
             message: "Programs that need you, or finish, will notify like this.".into(),
             place: String::new(),
+            file: None,
         };
         let result = self.deliver(notice, cx);
         self.notifications.test_result = Some(result);
@@ -1228,6 +1236,21 @@ impl CompiApp {
             title: crate::onedrive::TITLE.into(),
             message: crate::onedrive::MESSAGE.into(),
             place: String::new(),
+            file: None,
+        };
+        self.push_toast(notice, cx);
+    }
+
+    /// Says in this window's corner that `file` was saved; a click on it shows the file in
+    /// the system's file manager.
+    pub(super) fn note_saved(&mut self, title: String, file: PathBuf, cx: &mut Context<Self>) {
+        let notice = Notice {
+            kind: NoticeKind::Saved,
+            target: None,
+            title,
+            message: file.display().to_string(),
+            place: open_with::REVEAL_LABEL.to_owned(),
+            file: Some(file),
         };
         self.push_toast(notice, cx);
     }
@@ -1269,8 +1292,10 @@ impl CompiApp {
                 NoticeKind::Finished => (IconName::CircleCheck, colors.added),
                 NoticeKind::Test => (IconName::Bell, muted),
                 NoticeKind::Note => (IconName::Info, muted),
+                NoticeKind::Saved => (IconName::CircleCheck, colors.added),
             };
             let target = notice.target.clone();
+            let file = notice.file.clone();
             div()
                 .id(("notification-toast", id as usize))
                 .w(ui_rems(300.0))
@@ -1285,12 +1310,17 @@ impl CompiApp {
                 .border_color(color(colors.border))
                 .bg(color(colors.surface))
                 .shadow_lg()
-                .when(target.is_some(), |toast| toast.cursor_pointer())
+                .when(target.is_some() || file.is_some(), |toast| {
+                    toast.cursor_pointer()
+                })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.notifications.toasts.retain(|toast| toast.id != id);
                     if let Some(target) = &target {
                         this.open_notice_target(target, window, cx);
+                    }
+                    if let Some(file) = &file {
+                        this.open_natively(file.clone(), open_with::Action::Reveal, cx);
                     }
                     cx.notify();
                 }))

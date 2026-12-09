@@ -1205,6 +1205,18 @@ pub struct ThreadInfo {
     pub project: Option<crate::Project>,
 }
 
+/// A thread as Markdown (`ExportThread`): its prompts and replies in full and a line per
+/// tool call, without the model's reasoning or the tools' output.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThreadExport {
+    /// The session's title, else its first prompt's first line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// When its transcript last changed, in milliseconds since the Unix epoch.
+    pub updated_ms: u64,
+    pub markdown: String,
+}
+
 /// How much of a session's first prompt and last reply its listing carries.
 pub const MAX_CHAT_SESSION_PREVIEW_CHARS: usize = 1200;
 

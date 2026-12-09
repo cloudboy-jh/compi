@@ -919,6 +919,19 @@ impl DaemonClient {
         })
     }
 
+    /// Thread `chat` as Markdown.
+    pub fn export_thread(&mut self, chat: &str) -> Result<crate::chat::ThreadExport> {
+        match self.request_bounded(
+            ClientMessage::ExportThread {
+                chat: chat.to_owned(),
+            },
+            Duration::from_secs(15),
+        )? {
+            ServerMessage::ThreadExported { export } => Ok(export),
+            message => Err(unexpected_response(message)),
+        }
+    }
+
     pub fn attach_console_surface(
         &mut self,
         surface: &SurfaceInfo,
