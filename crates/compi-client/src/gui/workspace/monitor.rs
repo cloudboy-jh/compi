@@ -97,6 +97,8 @@ enum FeedState {
 
 /// One Monitor pane's client state.
 struct MonitorPane {
+    /// Settings owns this view locally; its page and source must never replace its host.
+    embedded: bool,
     /// Keyboard focus of the pane; the search field sits inside it.
     focus: FocusHandle,
     /// The page and source shown. They are sent to the daemon when they differ from
@@ -356,19 +358,35 @@ impl CompiApp {
             return;
         };
         let content_of = |pane: &PaneId| match content::find_pane_content(workspace, pane) {
-            Some(PaneContent::Monitor(monitor)) => Some(monitor.clone()),
+            Some(PaneContent::Monitor(monitor)) => Some(monitor),
             _ => None,
         };
         let moving = self.views.moving_from();
-        self.monitor
-            .panes
-            .retain(|pane, _| content_of(pane).is_some() || moving == Some(pane));
-        let shown: Vec<(PaneId, MonitorContent)> = self
+        let shown: Vec<_> = self
             .shown_content_panes()
-            .filter_map(|pane| Some((pane.clone(), content_of(pane)?)))
+            .filter_map(|id| {
+                let content = content_of(id);
+                (content.is_some() || self.settings_pane_shows(id, SettingsSection::Monitor))
+                    .then(|| (id.clone(), content.cloned()))
+            })
             .collect();
-        for (pane_id, daemon) in &shown {
-            self.sync_monitor_pane(pane_id, daemon, window, cx);
+        self.monitor.panes.retain(|id, pane| {
+            moving == Some(id)
+                || if pane.embedded {
+                    shown
+                        .iter()
+                        .any(|(shown_id, content)| shown_id == id && content.is_none())
+                } else {
+                    content_of(id).is_some()
+                }
+        });
+        for (pane_id, content) in &shown {
+            if let Some(daemon) = content {
+                self.sync_monitor_pane(pane_id, daemon, window, cx);
+            } else if !self.monitor.panes.contains_key(pane_id) {
+                let pane = self.new_monitor_pane(pane_id, None, window, cx);
+                self.monitor.panes.insert(pane_id.clone(), pane);
+            }
         }
         // Per source, whether its totals and its processes are wanted. Overview's Memory
         // by app needs the processes too; resource pages do not.
@@ -462,7 +480,7 @@ impl CompiApp {
         let mutation_pending = self.mutation_pending;
         match self.monitor.panes.get_mut(pane_id) {
             None => {
-                let pane = self.new_monitor_pane(pane_id, daemon.clone(), window, cx);
+                let pane = self.new_monitor_pane(pane_id, Some(daemon.clone()), window, cx);
                 self.monitor.panes.insert(pane_id.clone(), pane);
             }
             Some(pane) => {
@@ -506,12 +524,15 @@ impl CompiApp {
     fn new_monitor_pane(
         &self,
         pane_id: &PaneId,
-        content: MonitorContent,
+        content: Option<MonitorContent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> MonitorPane {
+        let embedded = content.is_none();
+        let content = content.unwrap_or_default();
         let list = self.new_process_list(pane_id, &content.source, window, cx);
         MonitorPane {
+            embedded,
             focus: cx.focus_handle(),
             page: content.page,
             source: content.source.clone(),
@@ -711,7 +732,11 @@ impl CompiApp {
         };
         // Esc that let go of everything shows a terminal's shell again.
         if !handled && !self.handle_app_key(event, window, cx) && key.key == "escape" && plain {
-            self.escape_to_shell(pane_id);
+            if self.settings_pane_shows(pane_id, SettingsSection::Monitor) {
+                self.collapse_settings_search(pane_id, window, cx);
+            } else {
+                self.escape_to_shell(pane_id);
+            }
         }
         // Nothing typed in Monitor reaches a shell.
         cx.stop_propagation();

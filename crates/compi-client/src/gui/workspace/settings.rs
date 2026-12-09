@@ -12,8 +12,8 @@
 //! covers, with the header rows (the scope switch) at its right end. Then come its
 //! cards of rows, each under its group's label. The theme grid (`catalog`) leads the
 //! Appearance page in a scroll of its own and fills Advanced's terminal colors page; it
-//! previews on the real panes until the Apply / Cancel bar decides. Monitor's page is
-//! one button to the Monitor pane.
+//! previews on the real panes until the Apply / Cancel bar decides. Monitor uses the
+//! live Monitor view below the same section strip.
 use super::catalog::CatalogTarget;
 use super::chat::SECONDARY_KEY;
 use super::project_settings::{PROJECTS_ROW, ProjectControl, ProjectFields};
@@ -163,7 +163,7 @@ pub(super) enum SettingsAction {
     /// Starting folder: back to the shell's home.
     StartAtHome,
     OpenSettings,
-    OpenMonitor,
+    MonitorReadings,
     ToggleFps,
     RebuildRenderer,
     CopyPerformance,
@@ -1475,20 +1475,20 @@ static ROWS: &[Row] = &[
         |_| vec![SettingsAction::ProgramStatus(2)],
         |app, row, cx| app.render_status_row(row, 2, cx),
     ),
-    // Monitor: one button to the Monitor pane, which holds the readings.
+    // A search result linking back to the inline Monitor; the section draws its view.
     row(
-        "monitor-open",
+        "monitor-readings",
         SettingsSection::Monitor,
         "Monitor",
         "Every process on this computer and what it uses: CPU, memory, GPU, disk and network.",
         "monitor pane open processes task manager cpu memory gpu graphics disk network apps usage activity",
-        |_| vec![SettingsAction::OpenMonitor],
+        |_| vec![SettingsAction::MonitorReadings],
         |app, row, cx| {
             app.render_button_row(
                 row,
                 row_description(row.row).into(),
-                "Open Monitor",
-                SettingsAction::OpenMonitor,
+                "View readings",
+                SettingsAction::MonitorReadings,
                 false,
                 cx,
             )
@@ -2807,6 +2807,12 @@ impl CompiApp {
         Some(match stop {
             None | Some(Stop::Search) => ui.search.focus_handle(cx),
             Some(Stop::Control {
+                action: SettingsAction::MonitorReadings,
+                ..
+            }) if ui.section == SettingsSection::Monitor && ui.query.trim().is_empty() => {
+                self.monitor_pane_focus(pane).unwrap_or(&ui.focus).clone()
+            }
+            Some(Stop::Control {
                 action: SettingsAction::ThemeSearch,
                 ..
             }) => ui.theme_search.focus_handle(cx),
@@ -3055,6 +3061,13 @@ impl CompiApp {
         let Some(pane) = self.settings.panes.get(pane_id) else {
             return;
         };
+        if self
+            .monitor_pane_focus(pane_id)
+            .is_some_and(|focus| focus.contains_focused(window, cx))
+        {
+            // Monitor's process search handles its own text.
+            return;
+        }
         if pane.search.focus_handle(cx).is_focused(window)
             || pane.theme_search.focus_handle(cx).is_focused(window)
             || pane.projects.has_keyboard(window, cx)
@@ -3306,10 +3319,12 @@ impl CompiApp {
             }
             ("enter" | "space", Some(Stop::Control { action, .. })) => {
                 self.activate_settings_action(action, window, cx);
-                if matches!(action, SettingsAction::Project(_))
-                    && self.settings.focus.as_ref().map(|focus| focus.stop) != current
+                if matches!(
+                    action,
+                    SettingsAction::Project(_) | SettingsAction::MonitorReadings
+                ) && self.settings.focus.as_ref().map(|focus| focus.stop) != current
                 {
-                    // The project control moved the highlight to a different stop.
+                    // The control moved the highlight to a different stop.
                     return true;
                 }
                 current
@@ -3558,7 +3573,12 @@ impl CompiApp {
             SettingsAction::ResetShortcut(command) => {
                 self.change_shortcut(command, None, window, cx)
             }
-            SettingsAction::OpenMonitor => self.execute(Command::OpenMonitor, window, cx),
+            SettingsAction::MonitorReadings => {
+                if let Some(pane) = self.highlighted_pane() {
+                    self.select_settings_section(&pane, SettingsSection::Monitor, window, cx);
+                    self.collapse_settings_search(&pane, window, cx);
+                }
+            }
             SettingsAction::ToggleFps => {
                 self.state.show_fps = !self.state.show_fps;
                 self.save_state();
@@ -3837,7 +3857,12 @@ impl CompiApp {
 
     /// Closes the search field of the Settings pane `pane_id`: the query goes and the
     /// highlight returns to the section shown.
-    fn collapse_settings_search(&mut self, pane_id: &PaneId, window: &mut Window, cx: &mut App) {
+    pub(super) fn collapse_settings_search(
+        &mut self,
+        pane_id: &PaneId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let Some(pane) = self.settings.panes.get_mut(pane_id) else {
             return;
         };
@@ -6766,7 +6791,9 @@ impl CompiApp {
             && self.theme_catalog.as_ref().is_some_and(|catalog| {
                 &catalog.pane == pane_id && catalog.target == CatalogTarget::Both
             });
-        let page = if terminal_page || appearance_page {
+        let page = if !searching && pane.section == SettingsSection::Monitor {
+            self.render_monitor_pane(pane_id, width, cx)
+        } else if terminal_page || appearance_page {
             let grid_row = RowCx {
                 host: host.clone(),
                 row: if terminal_page {
@@ -7492,12 +7519,11 @@ mod tests {
         assert_eq!(settings("opacity"), ["transparency", "opacity"]);
         // Descriptions.
         assert_eq!(settings("foreground process"), ["metadata-process"]);
-        // Compi's performance tools and its restart are Advanced's; Monitor's words find
-        // its button.
+        // Search also reaches the live Monitor section by resource name.
         assert_eq!(settings("rebuild"), [REBUILD_ROW]);
         assert_eq!(settings("fps"), ["show-fps", DIAGNOSTICS_ROW]);
         assert_eq!(settings("frozen"), ["restart-compi"]);
-        assert!(ids("network").contains(&"monitor-open"));
+        assert!(ids("network").contains(&"monitor-readings"));
         // A font can be found by the name shown in its picker, even after it moves.
         for font in TerminalFontPreset::ALL.iter() {
             assert!(settings(font.label()).contains(&"terminal-font"));
@@ -7699,7 +7725,12 @@ mod tests {
             .collect();
         assert_eq!(
             ungrouped,
-            [PROJECTS_ROW, COMMANDS_ROW, "monitor-open", "update-notes"]
+            [
+                PROJECTS_ROW,
+                COMMANDS_ROW,
+                "monitor-readings",
+                "update-notes"
+            ]
         );
         // Each section's labels top to bottom; a page row stands for its own.
         let groups = |section| {
