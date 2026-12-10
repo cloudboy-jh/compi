@@ -1,30 +1,39 @@
-# 0.9.9
+# 0.10.0
 
-- The command palette opens on commands, and 50 shortcuts can be edited in Settings
-- Pick separate notification sounds, preview them, or import your own WAV and MP3 clips
-- Find and reopen chat sessions across a project's main checkout and worktrees
-- Reliability and security fixes for terminals, workspace saves, and agent chats
+- Smooth motion throughout: scrolling glides, menus, panels and panes fade and slide, and hover highlights fade
+- Steer Claude Code and Codex while they work, and see when queued messages will send
+- A lighter look: Inter by default, larger text, roomier sidebar cards and live window resizing on Windows
+- Export any chat as Markdown
 - Updating restarts the local daemon and ends running shells and chats
 
-## Palette and shortcuts
+## Motion
 
-- The palette remembers five recent commands across restarts and groups commands by family. Files, Projects and Threads still have their own pickers.
-- Search **Settings → Keyboard** by command name or current key and edit any of the 50 listed shortcuts. Use **Change shortcut** in the palette to jump to a listed command's binding. Existing custom bindings still work.
+- A mouse wheel notch glides the chat, sidebar, Settings and terminal scrollback over about 200 ms instead of jumping, and **Latest** glides back to the newest message. Trackpads scroll as before. Programs that take the wheel themselves (mouse mode, full-screen apps) get it as before.
+- Replies stream in as they arrive, fade in, and the conversation glides along with them; reading further up stays put. A sent message shows at once and glides into view; if the agent can't take it, it returns to the message box with the error.
+- Menus, popovers, the model pickers, dialogs and the palette fade in and out. Tooltips fade in, and moving along a row of buttons shows the next one at once. Notifications slide in from the right and fade out.
+- Splitting, closing and detaching panes and showing or hiding the sidebar glide panes into place. The selected tab's highlight slides between tabs, new tabs widen in and closed ones collapse, and sidebar projects and groups fold open and shut.
+- Rows, cards, tabs and buttons fade their hover and press highlights, switches slide, and Settings sections cross-fade.
+- **Settings → Appearance → Motion** chooses Smooth (the default), Subtle (shorter) or Off. Off, or the system's reduce-motion setting, keeps everything instant.
 
-## Notification sounds
+## Chats
 
-- Pick and preview sounds independently for **Needs attention** and **Finished** under **Settings → Notifications**. Your previous sound carries over to both.
-- Choose from four bundled cues or import a local WAV or MP3 up to five seconds long. Removing an imported clip leaves the original file alone and turns off only the alerts that used it.
+- A message sent while Claude Code or Codex works steers the running turn, as it already did for OMP and Pi, and shows in the conversation once the agent takes it.
+- Queued messages say when they go ("Queued · sends when Codex finishes"). After **Stop** or a failed turn, the queue shows **Queue paused** with **Send now** and **Clear**.
+- One status line above the message box says what the chat is doing, with one timer and the count of running sub-agents, which click open. It keeps its place, so the conversation no longer jumps when a turn starts or ends.
+- **Export as Markdown** in the chat's ⋯ menu, **Export thread as Markdown** in the palette, **Export** in the session picker, or `compi threads export ID` saves the conversation to your Downloads folder.
+- A new thread's **Open here** list keeps Terminal, Files, Changes, Review and Browser; Monitor and Settings moved to the ⋯ beside its heading.
 
-## Chats and reliability
+## Look and speed
 
-- The session picker shows chats for the same agent and environment across the project's checkouts, labels their branches, and opens the selected chat in its own worktree.
-- Claude Code resume restores conversation history. OMP keeps multiple permission and question requests separate. OpenCode recovers status and pending requests after a dropped connection.
-- Drafts keep their approval choice when switching agents. Saving from the close prompt catches edits made during the save, and failed workspace saves retry rather than leaving the workspace read-only.
-- The daemon recovers from temporary connection errors instead of ending running shells. Idle windows use fewer background resources, and stale window records no longer accumulate and block updates.
+- The interface uses Inter by default, one size larger. Sizes you saved stay as they are, and **Settings → Appearance → Interface font → System default** brings back Segoe UI.
+- Sidebar cards give the title its own line with the model, branch and time under it, a new window's sidebar starts wider, and Comfy panes sit on the canvas without an outline.
+- On Windows, dragging a window edge redraws the window at every size instead of freezing until you let go.
+- Terminal output and streaming chats no longer redraw the sidebar, the tab strip or other chats.
+- One Esc closes the command palette and other pickers. Closing a pane hands the keyboard to the pane taking its place.
 
 ## Updating
 
-- **Save your work first.** The daemon protocol is unchanged, but this release does not qualify the previous daemon. Updating restarts the local daemon after you consent, ending its shells and chats. Remote daemons are not restarted.
-- **From 0.8.0 or 0.8.1 on Windows, use [Compi 0.9.9 Setup](https://github.com/cloudboy-jh/compi/releases/download/v0.9.9/Compi-0.9.9-Setup.exe).** Those versions' in-app updater can hang and roll back. From 0.3.0 or earlier, use Setup once to replace the old update helper.
+- **Save your work first.** The daemon protocol changed, so updating restarts the local daemon after you consent, ending its shells and chats. Remote daemons are not restarted.
+- **From 0.8.0 or 0.8.1 on Windows, use [Compi 0.10.0 Setup](https://github.com/cloudboy-jh/compi/releases/download/v0.10.0/Compi-0.10.0-Setup.exe).** Those versions' in-app updater can hang and roll back. From 0.3.0 or earlier, use Setup once to replace the old update helper.
+- The motion and new look were built and checked on Windows; macOS was not checked on a Mac for this release.
 - Windows packages are not publisher-signed. The macOS app may be ad-hoc signed and not notarized. Signed update metadata does not replace operating-system publisher signing.
