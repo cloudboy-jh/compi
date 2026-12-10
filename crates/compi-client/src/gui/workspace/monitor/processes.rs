@@ -1087,6 +1087,7 @@ impl CompiApp {
                             .text_color(muted)
                             .child(group.members.len().to_string()),
                     )
+                    .tooltip_show_delay(controls::tooltip_delay())
                     .tooltip(controls::tooltip(title, Some(detail), None))
             }
             RowKind::Process(process) => {
@@ -1107,6 +1108,7 @@ impl CompiApp {
                 };
                 let name = listing::display_line(&details.name);
                 cell.child(cell_text(name).ml_1())
+                    .tooltip_show_delay(controls::tooltip_delay())
                     .tooltip(controls::tooltip_until_press(move |window, cx| {
                         let (title, detail) = name_tooltip(&details);
                         controls::tooltip(title, detail, None)(window, cx)
@@ -1137,9 +1139,9 @@ impl CompiApp {
         let muted = color(modal_text_color(colors.muted, &colors));
         // The focused table shows its selection stronger than an unfocused one.
         let selected_fill = if keyboard {
-            color(colors.selected)
+            colors.selected
         } else {
-            color(colors.surface_hover)
+            colors.surface_hover
         };
         let width = columns.len();
         range
@@ -1185,6 +1187,7 @@ impl CompiApp {
                             CellText::Unavailable { withheld: true } => cell
                                 .text_color(muted)
                                 .child(UNAVAILABLE)
+                                .tooltip_show_delay(controls::tooltip_delay())
                                 .tooltip(controls::tooltip(
                                     "Not available",
                                     Some(
@@ -1203,14 +1206,20 @@ impl CompiApp {
                 Some(
                     div()
                         .id(("monitor-row", index))
+                        .relative()
                         .h(px(ROW_HEIGHT))
                         .w_full()
                         .flex()
                         .items_center()
                         .rounded(px(RADIUS_CONTROL))
-                        .when(selected, |row| row.bg(selected_fill))
-                        .when(!selected, |row| {
-                            row.hover(move |style| style.bg(color(colors.surface_hover)))
+                        .child({
+                            let (rest, hover) = if selected {
+                                (selected_fill, selected_fill)
+                            } else {
+                                (controls::CLEAR, colors.surface_hover)
+                            };
+                            controls::hover_fill("hover", rest, hover, colors.pressed)
+                                .rounded(px(RADIUS_CONTROL))
                         })
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                             if let Some(ui) = this.monitor.panes.get_mut(&pane) {

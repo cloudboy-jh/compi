@@ -30,7 +30,7 @@ use compi_protocol::program_status::{
     BlockedKind, ChatProgramStatus, ProgramState, ProgramStatusRecord, SurfaceProgramStatus,
 };
 use gpui::WindowId;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -99,6 +99,75 @@ struct Toast {
     id: u64,
     notice: Notice,
     shown: Instant,
+    /// Dismissed or expired: it fades out and its room closes, then it goes.
+    leaving: Option<Instant>,
+    /// Its height when last drawn, for opening and closing its room in the stack.
+    height: Rc<Cell<Option<Pixels>>>,
+}
+
+impl Toast {
+    fn new(id: u64, notice: Notice, now: Instant) -> Self {
+        Self {
+            id,
+            notice,
+            shown: now,
+            leaving: None,
+            height: Rc::default(),
+        }
+    }
+}
+
+/// Shows `toast` last, with the toast it replaces (from the same terminal or chat)
+/// and the oldest past [`MAX_TOASTS`] leaving.
+fn push_toast(toasts: &mut Vec<Toast>, toast: Toast, now: Instant) {
+    for old in toasts.iter_mut() {
+        if old.leaving.is_none() && old.notice.target == toast.notice.target {
+            old.leaving = Some(now);
+        }
+    }
+    toasts.push(toast);
+    let staying = toasts
+        .iter()
+        .filter(|toast| toast.leaving.is_none())
+        .count();
+    for old in toasts
+        .iter_mut()
+        .filter(|toast| toast.leaving.is_none())
+        .take(staying.saturating_sub(MAX_TOASTS))
+    {
+        old.leaving = Some(now);
+    }
+}
+
+/// Toast `id` leaves; with `snap` (reduced motion) at once.
+fn dismiss_toast(toasts: &mut Vec<Toast>, id: u64, now: Instant, snap: bool) {
+    if snap {
+        toasts.retain(|toast| toast.id != id);
+    } else if let Some(toast) = toasts.iter_mut().find(|toast| toast.id == id) {
+        toast.leaving.get_or_insert(now);
+    }
+}
+
+/// Toasts past their time leave, and those that have left go; whether any changed.
+/// A note is shown once ever, so it stays until it is closed.
+fn age_toasts(toasts: &mut Vec<Toast>, now: Instant, snap: bool) -> bool {
+    let mut changed = false;
+    for toast in toasts.iter_mut() {
+        if toast.leaving.is_none()
+            && toast.notice.kind != NoticeKind::Note
+            && now.saturating_duration_since(toast.shown) >= TOAST_LIFETIME
+        {
+            toast.leaving = Some(now);
+            changed = true;
+        }
+    }
+    let before = toasts.len();
+    toasts.retain(|toast| {
+        toast.leaving.is_none_or(|leaving| {
+            !snap && now.saturating_duration_since(leaving) < motion::layout()
+        })
+    });
+    changed || toasts.len() != before
 }
 
 /// This window's toasts and Settings' notification state.
@@ -709,16 +778,10 @@ impl CompiApp {
 
     /// Shows `notice` as a toast, replacing one from the same terminal or chat.
     fn push_toast(&mut self, notice: Notice, cx: &mut Context<Self>) {
-        let toasts = &mut self.notifications.toasts;
-        toasts.retain(|toast| toast.notice.target != notice.target);
-        toasts.push(Toast {
-            id: self.notifications.next_id,
-            notice,
-            shown: Instant::now(),
-        });
+        let now = Instant::now();
+        let toast = Toast::new(self.notifications.next_id, notice, now);
+        push_toast(&mut self.notifications.toasts, toast, now);
         self.notifications.next_id += 1;
-        let excess = toasts.len().saturating_sub(MAX_TOASTS);
-        toasts.drain(..excess);
         cx.notify();
     }
 
@@ -1196,14 +1259,14 @@ impl CompiApp {
         )
     }
 
-    /// Toasts past their time go; runs on the window's timer.
+    /// Toasts past their time leave, and those that have left go; runs on the window's
+    /// timer.
     pub(super) fn expire_toasts(&mut self, cx: &mut Context<Self>) {
-        let before = self.notifications.toasts.len();
-        // A note is shown once ever, so it stays until it is closed.
-        self.notifications.toasts.retain(|toast| {
-            toast.notice.kind == NoticeKind::Note || toast.shown.elapsed() < TOAST_LIFETIME
-        });
-        if self.notifications.toasts.len() != before {
+        if age_toasts(
+            &mut self.notifications.toasts,
+            Instant::now(),
+            motion::reduced(),
+        ) {
             cx.notify();
         }
     }
@@ -1276,120 +1339,19 @@ impl CompiApp {
     }
 
     /// The toasts, bottom right, newest last, above the pasted image cards, then
-    /// "Draft discarded · Undo" while it shows; web pages are cut around them.
+    /// "Draft discarded · Undo" while it shows; web pages are cut around them. A toast
+    /// slides in from the right as its room opens, and fades as its room closes, so
+    /// the others glide to their places.
     pub(super) fn render_toasts(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let discarded = self.render_discard_notice(cx);
         if self.notifications.toasts.is_empty() && discarded.is_none() {
             return None;
         }
-        let colors = *self.colors();
-        let toasts = self.notifications.toasts.iter().map(|toast| {
-            let id = toast.id;
-            let notice = &toast.notice;
-            let muted = modal_text_color(colors.muted, &colors);
-            let (icon, tint) = match notice.kind {
-                NoticeKind::Attention => (IconName::CircleAlert, colors.modified),
-                NoticeKind::Finished => (IconName::CircleCheck, colors.added),
-                NoticeKind::Test => (IconName::Bell, muted),
-                NoticeKind::Note => (IconName::Info, muted),
-                NoticeKind::Saved => (IconName::CircleCheck, colors.added),
-            };
-            let target = notice.target.clone();
-            let file = notice.file.clone();
-            div()
-                .id(("notification-toast", id as usize))
-                .w(ui_rems(300.0))
-                .max_w_full()
-                .text_size(ui_rems(UI_BODY_TEXT_SIZE))
-                .p_3()
-                .flex()
-                .items_start()
-                .gap_2()
-                .rounded(ui_rems(RADIUS_CARD))
-                .border_1()
-                .border_color(color(colors.border))
-                .bg(color(colors.surface))
-                .shadow_lg()
-                .when(target.is_some() || file.is_some(), |toast| {
-                    toast.cursor_pointer()
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.notifications.toasts.retain(|toast| toast.id != id);
-                    if let Some(target) = &target {
-                        this.open_notice_target(target, window, cx);
-                    }
-                    if let Some(file) = &file {
-                        this.open_natively(file.clone(), open_with::Action::Reveal, cx);
-                    }
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex_none()
-                        .h(ui_rems(UI_BODY_LINE_HEIGHT))
-                        .flex()
-                        .items_center()
-                        .child(
-                            gpui_component::Icon::new(icon)
-                                .size(ui_rems(ICON_MARK))
-                                .text_color(color(tint)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .line_height(ui_rems(UI_BODY_LINE_HEIGHT))
-                                .font_weight(FontWeight::MEDIUM)
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(notice.title.clone()),
-                        )
-                        .when(!notice.message.is_empty(), |text| {
-                            text.child(
-                                div()
-                                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                                    .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
-                                    .text_color(color(muted))
-                                    .child(notice.message.clone()),
-                            )
-                        })
-                        .when(!notice.place.is_empty(), |text| {
-                            text.child(
-                                div()
-                                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                                    .text_color(color(muted))
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(notice.place.clone()),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .id(("dismiss-notification", id as usize))
-                        .flex_none()
-                        .h(ui_rems(UI_BODY_LINE_HEIGHT))
-                        .flex()
-                        .items_center()
-                        .px_1()
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            // Only the toast goes: the status stays on its tab and pane.
-                            this.notifications.toasts.retain(|toast| toast.id != id);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }))
-                        .child(chrome_icon(ChromeIcon::Close, color(colors.muted))),
-                )
-        });
+        let toasts = self
+            .notifications
+            .toasts
+            .iter()
+            .map(|toast| self.render_toast(toast, cx));
         Some(
             div()
                 .relative()
@@ -1398,10 +1360,193 @@ impl CompiApp {
                 .items_end()
                 .gap_2()
                 .children(self.record_browser_float(usize::MAX))
-                .children(toasts)
+                .when(!self.notifications.toasts.is_empty(), |corner| {
+                    // Each toast's room holds the gap above it, so the gap opens and
+                    // closes with it; the first gap is taken back here.
+                    corner.child(
+                        div()
+                            .mt_neg_2()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .children(toasts),
+                    )
+                })
                 .children(discarded)
                 .into_any_element(),
         )
+    }
+
+    /// One toast in its room: the room opens and closes over [`motion::layout()`] while
+    /// the toast slides in from the right and fades in, or fades out as it leaves.
+    fn render_toast(&self, toast: &Toast, cx: &Context<Self>) -> AnyElement {
+        let colors = *self.colors();
+        let id = toast.id;
+        let notice = &toast.notice;
+        let leaving = toast.leaving.is_some();
+        let muted = modal_text_color(colors.muted, &colors);
+        let (icon, tint) = match notice.kind {
+            NoticeKind::Attention => (IconName::CircleAlert, colors.modified),
+            NoticeKind::Finished => (IconName::CircleCheck, colors.added),
+            NoticeKind::Test => (IconName::Bell, muted),
+            NoticeKind::Note => (IconName::Info, muted),
+            NoticeKind::Saved => (IconName::CircleCheck, colors.added),
+        };
+        let target = notice.target.clone();
+        let file = notice.file.clone();
+        let measured = toast.height.clone();
+        let card = div()
+            .id(("notification-toast", id as usize))
+            .relative()
+            .flex_none()
+            .w(ui_rems(300.0))
+            .max_w_full()
+            .text_size(ui_rems(UI_BODY_TEXT_SIZE))
+            .p_3()
+            .flex()
+            .items_start()
+            .gap_2()
+            .rounded(ui_rems(RADIUS_CARD))
+            .border_1()
+            .border_color(color(colors.border))
+            .bg(color(colors.surface))
+            .shadow_lg()
+            .when((target.is_some() || file.is_some()) && !leaving, |toast| {
+                toast.cursor_pointer()
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(!leaving, |toast| {
+                toast.on_click(cx.listener(move |this, _, window, cx| {
+                    dismiss_toast(
+                        &mut this.notifications.toasts,
+                        id,
+                        Instant::now(),
+                        motion::reduced(),
+                    );
+                    if let Some(target) = &target {
+                        this.open_notice_target(target, window, cx);
+                    }
+                    if let Some(file) = &file {
+                        this.open_natively(file.clone(), open_with::Action::Reveal, cx);
+                    }
+                    cx.notify();
+                }))
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .h(ui_rems(UI_BODY_LINE_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .child(
+                        gpui_component::Icon::new(icon)
+                            .size(ui_rems(ICON_MARK))
+                            .text_color(color(tint)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .line_height(ui_rems(UI_BODY_LINE_HEIGHT))
+                            .font_weight(FontWeight::MEDIUM)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(notice.title.clone()),
+                    )
+                    .when(!notice.message.is_empty(), |text| {
+                        text.child(
+                            div()
+                                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                                .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
+                                .text_color(color(muted))
+                                .child(notice.message.clone()),
+                        )
+                    })
+                    .when(!notice.place.is_empty(), |text| {
+                        text.child(
+                            div()
+                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                                .text_color(color(muted))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(notice.place.clone()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id(("dismiss-notification", id as usize))
+                    .flex_none()
+                    .h(ui_rems(UI_BODY_LINE_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .px_1()
+                    .when(!leaving, |close| {
+                        close
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                // Only the toast goes: the status stays on its tab and pane.
+                                dismiss_toast(
+                                    &mut this.notifications.toasts,
+                                    id,
+                                    Instant::now(),
+                                    motion::reduced(),
+                                );
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))
+                    })
+                    .child(chrome_icon(ChromeIcon::Close, color(colors.muted))),
+            );
+        let card = motion::reveal(
+            ("toast-card", id as usize),
+            !leaving,
+            motion::TOAST,
+            card,
+            |card, frame| {
+                // It comes in a card's width from the right and only fades going.
+                let slide = match (frame.closing, frame.size) {
+                    (false, Some(size)) => size.width * (1.0 - frame.progress),
+                    _ => px(0.0),
+                };
+                card.left(slide).opacity(frame.progress).into_any_element()
+            },
+        );
+        // The toast under the gap above it, measured so its room can open and close
+        // with both.
+        let slot = div().relative().flex_none().pt_2().child(card).child(
+            gpui::canvas(
+                move |bounds, _, _| measured.set(Some(bounds.size.height)),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        );
+        let height = toast.height.get();
+        motion::reveal(
+            ("toast-room", id as usize),
+            !leaving,
+            motion::ROOM,
+            slot,
+            move |slot, frame| {
+                let room = div().flex().flex_col().justify_end().items_end();
+                if frame.progress >= 1.0 {
+                    return room.child(slot).into_any_element();
+                }
+                let full = height.unwrap_or_default();
+                room.h(full * frame.progress).child(slot).into_any_element()
+            },
+        )
+        .into_any_element()
     }
 
     /// Settings' line about system notifications.
@@ -1673,5 +1818,76 @@ mod tests {
         assert_ne!(chat, tag(&surface("surface-2")));
         assert_eq!(chat, tag(&NoticeTarget::Chat("surface-2".into())));
         assert!(chat.len() <= 32 && chat.is_ascii());
+    }
+
+    fn notice(kind: NoticeKind, target: Option<NoticeTarget>) -> Notice {
+        Notice {
+            kind,
+            target,
+            title: String::new(),
+            message: String::new(),
+            place: String::new(),
+            file: None,
+        }
+    }
+
+    fn terminal(id: &str) -> Option<NoticeTarget> {
+        Some(NoticeTarget::Surface(SurfaceId::new(id)))
+    }
+
+    fn ids(toasts: &[Toast], leaving: bool) -> Vec<u64> {
+        toasts
+            .iter()
+            .filter(|toast| toast.leaving.is_some() == leaving)
+            .map(|toast| toast.id)
+            .collect()
+    }
+
+    #[test]
+    fn a_replaced_or_crowded_out_toast_leaves_then_goes() {
+        let start = Instant::now();
+        let mut toasts = Vec::new();
+        let finished = notice(NoticeKind::Finished, terminal("a"));
+        push_toast(&mut toasts, Toast::new(0, finished, start), start);
+        let attention = notice(NoticeKind::Attention, terminal("a"));
+        push_toast(&mut toasts, Toast::new(1, attention, start), start);
+        assert_eq!(ids(&toasts, true), [0]);
+        for (id, surface) in [(2, "b"), (3, "c"), (4, "d")] {
+            let notice = notice(NoticeKind::Finished, terminal(surface));
+            push_toast(&mut toasts, Toast::new(id, notice, start), start);
+        }
+        assert_eq!(ids(&toasts, false), [2, 3, 4]);
+        assert_eq!(ids(&toasts, true), [0, 1]);
+        // Leaving toasts keep their place while their room closes, then go.
+        assert!(!age_toasts(
+            &mut toasts,
+            start + motion::layout() / 2,
+            false
+        ));
+        assert_eq!(toasts.len(), 5);
+        assert!(age_toasts(&mut toasts, start + motion::layout(), false));
+        assert_eq!(ids(&toasts, false), [2, 3, 4]);
+        assert!(ids(&toasts, true).is_empty());
+    }
+
+    #[test]
+    fn toasts_expire_and_dismiss_with_a_fade_unless_motion_is_reduced() {
+        let start = Instant::now();
+        let mut toasts = vec![
+            Toast::new(0, notice(NoticeKind::Finished, terminal("a")), start),
+            Toast::new(1, notice(NoticeKind::Note, None), start),
+            Toast::new(2, notice(NoticeKind::Attention, terminal("b")), start),
+        ];
+        let expired = start + TOAST_LIFETIME;
+        assert!(age_toasts(&mut toasts, expired, false));
+        // A note stays until it is closed.
+        assert_eq!(ids(&toasts, true), [0, 2]);
+        dismiss_toast(&mut toasts, 1, expired, false);
+        assert_eq!(ids(&toasts, true), [0, 1, 2]);
+        assert!(age_toasts(&mut toasts, expired + motion::layout(), false));
+        assert!(toasts.is_empty());
+        let mut toasts = vec![Toast::new(3, notice(NoticeKind::Note, None), start)];
+        dismiss_toast(&mut toasts, 3, start, true);
+        assert!(toasts.is_empty());
     }
 }

@@ -220,14 +220,20 @@ impl CompiApp {
                 )
                 .child(
                     div()
+                        .relative()
                         .h(px(line_height - 2.0))
                         .px_1()
                         .flex()
                         .items_center()
                         .rounded(px(RADIUS_CONTROL))
-                        .when(selected, |entry| entry.bg(color(colors.selected)))
-                        .when(!selected, |entry| {
-                            entry.hover(move |style| style.bg(color(colors.surface_hover)))
+                        .child({
+                            let (rest, hover) = if selected {
+                                (colors.selected, colors.selected)
+                            } else {
+                                (controls::CLEAR, colors.surface_hover)
+                            };
+                            controls::hover_fill("hover", rest, hover, colors.pressed)
+                                .rounded(px(RADIUS_CONTROL))
                         })
                         .child(tree_row_icon(
                             &row.path,

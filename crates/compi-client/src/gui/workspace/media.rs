@@ -960,7 +960,16 @@ impl CompiApp {
                                     .items_center()
                                     .rounded(px(RADIUS_CONTROL))
                                     .cursor_pointer()
-                                    .hover(|style| style.bg(color(colors.surface_hover)))
+                                    .relative()
+                                    .child(
+                                        controls::hover_fill(
+                                            "hover",
+                                            controls::CLEAR,
+                                            colors.surface_hover,
+                                            colors.pressed,
+                                        )
+                                        .rounded(px(RADIUS_CONTROL)),
+                                    )
                                     .child("Close")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.dismiss_overlay();
@@ -1009,7 +1018,16 @@ impl CompiApp {
             .justify_center()
             .rounded(px(RADIUS_CONTROL))
             .cursor_pointer()
-            .hover(|style| style.bg(color(colors.surface_hover)))
+            .relative()
+            .child(
+                controls::hover_fill(
+                    "hover",
+                    controls::CLEAR,
+                    colors.surface_hover,
+                    colors.pressed,
+                )
+                .rounded(px(RADIUS_CONTROL)),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
                 action(this, cx);
                 cx.stop_propagation();

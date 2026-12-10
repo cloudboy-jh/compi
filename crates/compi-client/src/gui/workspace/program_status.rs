@@ -462,6 +462,7 @@ impl CompiApp {
     ) -> AnyElement {
         self.program_status_glyph(headline, show_progress)
             .id(id)
+            .tooltip_show_delay(controls::tooltip_delay())
             .tooltip(controls::tooltip(
                 title,
                 (!detail.is_empty()).then(|| detail.into()),
@@ -509,6 +510,7 @@ impl CompiApp {
                 .items_center()
                 .justify_center()
                 .child(div().size(px(DOT)).rounded_full().bg(tint))
+                .tooltip_show_delay(controls::tooltip_delay())
                 .tooltip(controls::tooltip(
                     status::display_text(&title),
                     Some(records.lines().join("\n").into()),

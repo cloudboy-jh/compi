@@ -526,6 +526,7 @@ impl CompiApp {
                     )
                     .child(
                         div()
+                            .relative()
                             .h(px(line_height - 2.0))
                             .w_full()
                             .px_1()
@@ -533,9 +534,14 @@ impl CompiApp {
                             .items_center()
                             .gap_2()
                             .rounded(px(RADIUS_CONTROL))
-                            .when(selected, |entry| entry.bg(color(colors.selected)))
-                            .when(!selected, |entry| {
-                                entry.hover(move |style| style.bg(color(colors.surface_hover)))
+                            .child({
+                                let (rest, hover) = if selected {
+                                    (colors.selected, colors.selected)
+                                } else {
+                                    (controls::CLEAR, colors.surface_hover)
+                                };
+                                controls::hover_fill("hover", rest, hover, colors.pressed)
+                                    .rounded(px(RADIUS_CONTROL))
                             })
                             .child(controls::glyph(icon, tint))
                             // The name keeps most of the row; the note gives way first.

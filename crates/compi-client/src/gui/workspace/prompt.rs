@@ -1805,6 +1805,7 @@ impl CompiApp {
         };
         let row_element = div()
             .id(("prompt-style", row_index))
+            .relative()
             .w_full()
             .min_w_0()
             .px_3()
@@ -1814,16 +1815,17 @@ impl CompiApp {
             .gap_1()
             .border_b_1()
             .border_color(color(colors.border))
-            .bg(color(background))
-            .hover(move |style| {
-                style
-                    .bg(color(if active {
-                        background
-                    } else {
-                        colors.surface_hover
-                    }))
-                    .cursor_pointer()
-            })
+            .cursor_pointer()
+            .child(controls::hover_fill(
+                "hover",
+                background,
+                if active {
+                    background
+                } else {
+                    colors.surface_hover
+                },
+                colors.pressed,
+            ))
             .child(
                 div()
                     .min_w_0()

@@ -298,6 +298,7 @@ fn account_hint(
     if let Some(reason) = &account.expired {
         line.id(id)
             .text_color(color(colors.error))
+            .tooltip_show_delay(controls::tooltip_delay())
             .tooltip(controls::tooltip(
                 "Sign-in expired",
                 Some(reason.clone().into()),

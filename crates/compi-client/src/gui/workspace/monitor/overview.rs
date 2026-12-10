@@ -939,7 +939,7 @@ impl CompiApp {
             MonitorTarget::App(key.clone())
         });
         let detail: SharedString = format_bytes(bytes).into();
-        div()
+        let tile = div()
             .id(("monitor-app-tile", index))
             .absolute()
             .left(px(rect.x + 0.5))
@@ -948,16 +948,20 @@ impl CompiApp {
             .h(px(height))
             .overflow_hidden()
             .rounded(px(RADIUS_CONTROL))
-            .bg(fill)
-            .hover(move |style| style.bg(fill.opacity(fill.a * 1.8)))
             .children(content)
+            .tooltip_show_delay(controls::tooltip_delay())
             .tooltip(controls::tooltip(name, Some(detail), None))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.show_monitor_target(&pane_id, target.clone());
                 cx.stop_propagation();
                 cx.notify();
-            }))
-            .into_any_element()
+            }));
+        // Hovered, the tile's fill fades to `fill.opacity(fill.a * 1.8)`.
+        let deepest = fill.a * 1.8;
+        controls::hover_fade(("monitor-app-tile-fade", index), move |fade, _, _| {
+            tile.bg(fill.opacity(1.0 + (deepest - 1.0) * fade.hover))
+        })
+        .into_any_element()
     }
 
     /// A card `width` wide that opens `card`'s page on click; `highlighted` rings it for
@@ -979,7 +983,16 @@ impl CompiApp {
             .flex_1()
             .p_4()
             .cursor_pointer()
-            .hover(move |style| style.bg(color(colors.surface_hover)))
+            .relative()
+            .child(
+                controls::hover_fill(
+                    "hover",
+                    controls::CLEAR,
+                    colors.surface_hover,
+                    colors.pressed,
+                )
+                .rounded(ui_rems(RADIUS_CARD - 1.0)),
+            )
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.show_monitor_target(&pane_id, MonitorTarget::Page(page));
                 cx.notify();

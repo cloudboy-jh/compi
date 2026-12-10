@@ -10,6 +10,13 @@
 //! a chat on a saved session starts Claude Code on it (`--resume`). Claude Code's
 //! sessions are its files (`store`). A thinking level is a start option only, so
 //! changing it starts Claude Code again on the session.
+//!
+//! A prompt sent while a turn runs steers it, when Claude Code reports what becomes of
+//! each message (`msg_lifecycle_v1`) and can drop the waiting ones on a stop
+//! (`interrupt_cancel_queued_v1`): written at once with an ID of its own, it shows once
+//! Claude Code took it into a turn (`command_lifecycle` `started`), the running one at
+//! its next step or, when that turn ends first, the next one, which Claude Code starts by
+//! itself. One it drops waits in Compi's queue, first in line.
 pub(super) mod store;
 
 use super::launch::Arg;
@@ -22,10 +29,12 @@ use compi_protocol::chat::{
     MAX_CHAT_TOOL_INPUT_BYTES, MAX_CHAT_TOOL_OUTPUT_BYTES,
 };
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead as _, BufReader};
 use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How Compi runs Claude Code: JSON in and out, every message, permissions asked of
 /// Compi, replies streamed as they are written.
@@ -89,6 +98,17 @@ pub(super) struct Claude {
     process_cost: f64,
     /// Compi asked the running turn to stop.
     interrupting: bool,
+    /// The running Claude Code takes prompts into a running turn (`system/init`
+    /// advertises `msg_lifecycle_v1` and `interrupt_cancel_queued_v1`).
+    can_steer: bool,
+    /// Prompts written while a turn ran that Claude Code has not taken yet, by message ID,
+    /// in order.
+    steering: Vec<(String, Prompt)>,
+    /// Steered prompts written so far, for their message IDs.
+    steered: u64,
+    /// A turn ended with steered prompts still waiting, which Claude Code goes on to by
+    /// itself: the chat keeps working through them.
+    going_on: bool,
     /// The reply being streamed.
     stream: Stream,
     /// Sub-agents, by Claude Code's task ID.
@@ -118,7 +138,7 @@ pub(super) const WIRE: Wire = Wire {
     line: |_, _, _| {},
     session_with_first_prompt: true,
     prompt,
-    steer: None,
+    steer: Some((can_steer, steer)),
     cancel,
     interrupt,
     answer,
@@ -255,6 +275,10 @@ fn launch_args(inner: &mut Inner, approval_mode: Option<&'static str>) -> Vec<Ar
     let claude = inner.claude();
     claude.process_cost = 0.0;
     claude.pick_model = None;
+    // A new process holds no steered prompts, and says what it can do with its first turn.
+    claude.can_steer = false;
+    claude.steering.clear();
+    claude.going_on = false;
     let relaunch = std::mem::take(&mut claude.relaunch);
     claude.resuming = session.is_some();
     match session {
@@ -325,6 +349,7 @@ pub(super) fn handle(chat: &Arc<Chat>, inner: &mut Inner, message: Value) {
         ("user", None) => tool_results(inner, &message),
         ("user", Some(call)) => agent_results(inner, call, &message["message"]),
         ("result", _) => result(chat, inner, &message),
+        ("command_lifecycle", _) => lifecycle(inner, &message),
         _ => {}
     }
 }
@@ -744,11 +769,129 @@ fn prompt_content(prompt: &Prompt) -> Vec<Value> {
     content
 }
 
-/// Stops the running turn: what Claude Code waits on is declined.
+/// Whether the running turn takes a prompt now: Claude Code can be steered, and no stop
+/// is under way.
+fn can_steer(inner: &Inner) -> bool {
+    let claude = inner.claude_state();
+    claude.can_steer && !claude.interrupting
+}
+
+/// Writes `prompt` into the running turn with an ID of its own; it shows once Claude Code
+/// takes it (`lifecycle`).
+fn steer(inner: &mut Inner, _: &str, prompt: Prompt) -> Result<(), String> {
+    let uuid = message_uuid(inner);
+    inner.write(&steer_message(&uuid, &prompt));
+    inner.claude().steering.push((uuid, prompt));
+    Ok(())
+}
+
+/// A user message Claude Code reports on by `uuid` (`command_lifecycle`).
+fn steer_message(uuid: &str, prompt: &Prompt) -> Value {
+    json!({
+        "type": "user",
+        "uuid": uuid,
+        "message": { "role": "user", "content": prompt_content(prompt) },
+        "parent_tool_use_id": null,
+    })
+}
+
+/// A new message ID, as Claude Code takes them: a version 4 UUID, from the chat, the
+/// process, the time and a count, since Claude Code skips an ID it has seen.
+fn message_uuid(inner: &mut Inner) -> String {
+    let claude = inner.claude();
+    claude.steered += 1;
+    let count = claude.steered;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let seed = format!("{}:{}:{nanos}:{count}", inner.chat_id, std::process::id());
+    let mut bytes: [u8; 16] = Sha256::digest(seed.as_bytes())[..16]
+        .try_into()
+        .expect("a SHA-256 digest holds 16 bytes");
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
+/// What became of a message Compi wrote (`command_lifecycle`): a steered prompt Claude
+/// Code took into a turn shows there; one it dropped waits first in Compi's queue.
+fn lifecycle(inner: &mut Inner, message: &Value) {
+    let Some(uuid) = message["command_uuid"].as_str() else {
+        return;
+    };
+    let claude = inner.claude();
+    let Some(index) = claude.steering.iter().position(|(id, _)| id == uuid) else {
+        return;
+    };
+    match message["state"].as_str() {
+        Some("started" | "completed") => {
+            let (_, prompt) = claude.steering.remove(index);
+            claude.going_on = false;
+            took(inner, &prompt);
+        }
+        Some("cancelled" | "discarded" | "refused") => {
+            let (_, prompt) = claude.steering.remove(index);
+            let ended = claude.going_on && claude.steering.is_empty();
+            inner.enqueue(prompt, true);
+            if ended {
+                // Nothing is left for Claude Code to go on to: the turn is over.
+                inner.claude().going_on = false;
+                inner.prompt_ended(Ok(json!({ "stopReason": "end_turn" })));
+            } else {
+                inner.send_queued();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Claude Code took steered `prompt` into a turn: the running one, or one it began on it.
+fn took(inner: &mut Inner, prompt: &Prompt) {
+    inner.end_thought();
+    let now = now_ms();
+    inner.activity_ms = now;
+    inner.push_prompt(prompt);
+    if !inner.state.working() {
+        inner.unseen = None;
+        inner.hold_queue(false);
+        inner.emit(ChatEvent::Status {
+            status: ChatStatus::Working { since_ms: now },
+        });
+    }
+}
+
+/// Stops the running turn: what Claude Code waits on is declined, and steered prompts
+/// it has not taken go back to Compi's queue, first in line, as Claude Code drops them.
 pub(super) fn cancel(inner: &mut Inner) {
     inner.claude().interrupting = true;
     inner.cancel_requests();
-    interrupt(inner);
+    let claude = inner.claude();
+    let untaken: Vec<Prompt> = claude
+        .steering
+        .drain(..)
+        .map(|(_, prompt)| prompt)
+        .collect();
+    let going_on = std::mem::take(&mut claude.going_on);
+    let mut request = json!({ "subtype": "interrupt" });
+    if claude.can_steer {
+        request["cancel_queued"] = true.into();
+    }
+    for prompt in untaken.into_iter().rev() {
+        inner.enqueue(prompt, true);
+    }
+    control(inner, request, Control::Interrupt);
+    // Between the turns Claude Code would have gone on to, no turn runs to end.
+    if going_on {
+        inner.prompt_ended(Ok(json!({ "stopReason": "cancelled" })));
+    }
 }
 
 /// Asks Claude Code to stop the running turn.
@@ -772,8 +915,20 @@ pub(super) fn forget_asks(inner: &mut Inner) {
     inner.claude().asks.clear();
 }
 
+/// Claude Code is gone: nothing it was asked is out, and the steered prompts it never
+/// took wait in Compi's queue, first in line.
 pub(super) fn fail_pending(inner: &mut Inner) {
-    inner.claude().pending.clear();
+    let claude = inner.claude();
+    claude.pending.clear();
+    claude.going_on = false;
+    let untaken: Vec<Prompt> = claude
+        .steering
+        .drain(..)
+        .map(|(_, prompt)| prompt)
+        .collect();
+    for prompt in untaken.into_iter().rev() {
+        inner.enqueue(prompt, true);
+    }
 }
 
 /// Claude Code asks permission for a tool call, or asks the user questions.
@@ -1190,6 +1345,13 @@ fn init(inner: &mut Inner, message: &Value) {
     {
         set_mode(inner, mode.to_owned());
     }
+    let advertised = |capability: &str| {
+        message["capabilities"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|offered| offered == capability))
+    };
+    inner.claude().can_steer =
+        advertised("msg_lifecycle_v1") && advertised("interrupt_cancel_queued_v1");
     if inner.initialized && inner.state.status == ChatStatus::Ready {
         let since_ms = now_ms();
         inner.unseen = None;
@@ -1769,9 +1931,30 @@ fn result(chat: &Arc<Chat>, inner: &mut Inner, message: &Value) {
             Control::ContextUsage,
         );
     }
-    if inner.state.working() {
-        inner.prompt_ended(turn_end(message, interrupting));
+    if !inner.state.working() {
+        return;
     }
+    let end = turn_end(message, interrupting);
+    let cancelled = matches!(&end, Ok(end) if end["stopReason"] == "cancelled");
+    let claude = inner.claude();
+    // Steered prompts the turn did not take make the next turn, which Claude Code starts
+    // by itself: the chat goes on working.
+    if !cancelled
+        && !claude.steering.is_empty()
+        && message["queued_turn_count"]
+            .as_u64()
+            .is_some_and(|count| count > 0)
+    {
+        claude.going_on = true;
+        if let Err(error) = end {
+            inner.emit(ChatEvent::Entry {
+                entry: ChatEntry::Error { message: error },
+            });
+        }
+        return;
+    }
+    claude.going_on = false;
+    inner.prompt_ended(end);
 }
 
 /// The context window of the model that replied last, else the largest the turn used.
@@ -2272,5 +2455,140 @@ mod tests {
             }
         );
         assert_eq!(inner.state.status, ChatStatus::Ready);
+    }
+
+    fn text_prompt(text: &str) -> Prompt {
+        Prompt {
+            text: text.into(),
+            files: Vec::new(),
+            images: Vec::new(),
+        }
+    }
+
+    fn users(inner: &Inner) -> Vec<&str> {
+        inner
+            .state
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A Claude Code chat working on "go", its first turn begun (`system/init`) with
+    /// `capabilities`.
+    fn working(capabilities: Value) -> Inner {
+        let mut inner = claude_chat();
+        inner.start_prompt(text_prompt("go"));
+        line(
+            &mut inner,
+            json!({ "type": "system", "subtype": "init", "session_id": "s1",
+            "capabilities": capabilities }),
+        );
+        inner
+    }
+
+    fn steering() -> Value {
+        json!(["msg_lifecycle_v1", "interrupt_cancel_queued_v1"])
+    }
+
+    fn lifecycle_of(inner: &mut Inner, index: usize, state: &str) {
+        let uuid = inner.claude().steering[index].0.clone();
+        line(
+            inner,
+            json!({ "type": "command_lifecycle", "command_uuid": uuid, "state": state }),
+        );
+    }
+
+    fn end(inner: &mut Inner, queued_turns: u64) {
+        let result = json!({ "type": "result", "subtype": "success", "is_error": false,
+            "stop_reason": "end_turn", "queued_turn_count": queued_turns });
+        super::result(&test_chat(), inner, &result);
+    }
+
+    #[test]
+    fn only_a_claude_code_that_reports_each_message_and_drops_waiting_ones_is_steered() {
+        assert!(can_steer(&working(steering())));
+        assert!(!can_steer(&working(json!(["msg_lifecycle_v1"]))));
+        assert!(
+            !can_steer(&working(Value::Null)),
+            "an older Claude Code queues"
+        );
+    }
+
+    #[test]
+    fn a_steered_prompt_carries_its_own_message_id_and_shows_once_the_turn_took_it() {
+        let mut inner = working(steering());
+        steer(&mut inner, "Claude Code", text_prompt("also this")).unwrap();
+        steer(&mut inner, "Claude Code", text_prompt("and this")).unwrap();
+        let (first, second) = (
+            inner.claude().steering[0].0.clone(),
+            inner.claude().steering[1].0.clone(),
+        );
+        assert_ne!(first, second);
+        assert_eq!(
+            first.split('-').map(str::len).collect::<Vec<_>>(),
+            [8, 4, 4, 4, 12]
+        );
+        let message = steer_message(&first, &text_prompt("also this"));
+        assert_eq!(message["uuid"], first.as_str());
+        assert_eq!(message["message"]["content"][0]["text"], "also this");
+        assert_eq!(
+            users(&inner),
+            ["go"],
+            "nothing shows before Claude Code takes it"
+        );
+
+        lifecycle_of(&mut inner, 0, "queued");
+        assert_eq!(users(&inner), ["go"]);
+        lifecycle_of(&mut inner, 0, "started");
+        assert_eq!(users(&inner), ["go", "also this"]);
+        assert!(inner.state.working());
+
+        // The turn ended before it took the other: Claude Code goes on to it by itself.
+        end(&mut inner, 1);
+        assert!(inner.state.working(), "the chat works on");
+        lifecycle_of(&mut inner, 0, "started");
+        assert_eq!(users(&inner), ["go", "also this", "and this"]);
+        end(&mut inner, 0);
+        assert_eq!(inner.state.status, ChatStatus::Ready);
+        assert!(inner.state.queued.is_empty());
+    }
+
+    #[test]
+    fn a_stop_puts_untaken_steered_prompts_first_in_the_held_queue() {
+        let mut inner = working(steering());
+        inner.enqueue(text_prompt("later"), false);
+        steer(&mut inner, "Claude Code", text_prompt("one")).unwrap();
+        steer(&mut inner, "Claude Code", text_prompt("two")).unwrap();
+        cancel(&mut inner);
+        assert!(!can_steer(&inner), "a stopping turn takes nothing more");
+        let stopped = json!({ "type": "result", "subtype": "error_during_execution",
+            "is_error": true, "terminal_reason": "aborted_streaming" });
+        super::result(&test_chat(), &mut inner, &stopped);
+        let queued: Vec<&str> = inner
+            .state
+            .queued
+            .iter()
+            .map(|queued| queued.text.as_str())
+            .collect();
+        assert_eq!(queued, ["one", "two", "later"]);
+        assert!(inner.state.queue_held);
+        assert_eq!(users(&inner), ["go"]);
+    }
+
+    #[test]
+    fn a_steered_prompt_claude_code_drops_waits_first_in_line() {
+        let mut inner = working(steering());
+        steer(&mut inner, "Claude Code", text_prompt("dropped")).unwrap();
+        end(&mut inner, 1);
+        assert!(inner.state.working());
+        lifecycle_of(&mut inner, 0, "discarded");
+        // Nothing was left to go on to: the turn ended, and the prompt went next.
+        assert_eq!(users(&inner), ["go", "dropped"]);
+        assert!(inner.state.working());
+        assert!(inner.state.queued.is_empty());
     }
 }

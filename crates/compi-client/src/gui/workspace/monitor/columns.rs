@@ -122,9 +122,16 @@ impl CompiApp {
             .gap_1()
             .cursor_pointer()
             .rounded(px(RADIUS_CONTROL))
-            .hover(move |style| style.bg(color(colors.surface_hover)))
+            .child({
+                let (rest, hover) = if held {
+                    (colors.pressed, colors.pressed)
+                } else {
+                    (controls::CLEAR, colors.surface_hover)
+                };
+                controls::hover_fill("hover", rest, hover, colors.pressed)
+                    .rounded(px(RADIUS_CONTROL))
+            })
             .when(sorted, |cell| cell.font_weight(FontWeight::MEDIUM))
-            .when(held, |cell| cell.bg(color(colors.pressed)))
             .when(lands_before, |cell| cell.border_l_1().border_color(accent))
             .when(lands_after, |cell| cell.border_r_1().border_color(accent))
             .children(before)
@@ -146,7 +153,12 @@ impl CompiApp {
                         .right_0()
                         .w(px(SEAM_WIDTH))
                         .cursor_col_resize()
-                        .hover(move |style| style.bg(color(colors.pressed)))
+                        .child(controls::hover_fill(
+                            "hover",
+                            controls::CLEAR,
+                            colors.pressed,
+                            colors.pressed,
+                        ))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {

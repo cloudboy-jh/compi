@@ -518,3 +518,87 @@ fn thread_list_pages_become_sessions_newest_first() {
     assert_eq!(sessions[0].first_prompt.as_deref(), Some("fix it"));
     assert_eq!(sessions[1].folder.as_deref(), Some("/w"));
 }
+
+fn users(inner: &Inner) -> Vec<&str> {
+    inner
+        .state
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            ChatEntry::User { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn text_prompt(text: &str) -> Prompt {
+    Prompt {
+        text: text.into(),
+        files: Vec::new(),
+        images: Vec::new(),
+    }
+}
+
+#[test]
+fn a_prompt_sent_while_a_turn_runs_steers_it_and_shows_once_codex_took_it() {
+    let mut inner = codex_chat();
+    assert!(!can_steer(&inner), "no turn runs");
+    turn(&mut inner, "go");
+    assert!(can_steer(&inner));
+    steer(&mut inner, "Codex", text_prompt("also this")).unwrap();
+    let request = sent(&mut inner).pop().expect("turn/steer");
+    assert_eq!(request["method"], "turn/steer");
+    assert_eq!(request["params"]["threadId"], "t1");
+    assert_eq!(request["params"]["expectedTurnId"], "u1");
+    assert_eq!(request["params"]["input"][0]["text"], "also this");
+    assert_eq!(users(&inner), ["go"], "it shows once Codex took it");
+    handle(
+        &mut inner,
+        json!({ "id": request["id"], "result": { "turnId": "u1" } }),
+    );
+    assert_eq!(users(&inner), ["go", "also this"]);
+    assert!(inner.state.working());
+    assert!(inner.state.queued.is_empty());
+}
+
+#[test]
+fn a_declined_steer_waits_first_in_line_and_goes_after_the_turn() {
+    let mut inner = codex_chat();
+    turn(&mut inner, "go");
+    inner.enqueue(text_prompt("queued"), false);
+    steer(&mut inner, "Codex", text_prompt("late")).unwrap();
+    let request = sent(&mut inner).pop().expect("turn/steer");
+    handle(
+        &mut inner,
+        json!({ "id": request["id"], "error": { "code": -32600, "message": "no active turn" } }),
+    );
+    let queued: Vec<&str> = inner
+        .state
+        .queued
+        .iter()
+        .map(|queued| queued.text.as_str())
+        .collect();
+    assert_eq!(queued, ["late", "queued"]);
+    note(
+        &mut inner,
+        "turn/completed",
+        json!({ "threadId": "t1", "turn": { "id": "u1", "status": "completed", "items": [] } }),
+    );
+    let next = sent(&mut inner).pop().expect("turn/start");
+    assert_eq!(next["method"], "turn/start");
+    assert_eq!(next["params"]["input"][0]["text"], "late");
+    assert_eq!(users(&inner), ["go", "late"]);
+}
+
+#[test]
+fn a_setting_changed_mid_turn_or_a_stop_queues_instead_of_steering() {
+    let mut inner = codex_chat();
+    turn(&mut inner, "go");
+    set_option(&mut inner, "mode".into(), "plan".into()).unwrap();
+    assert!(!can_steer(&inner), "turn/steer carries no settings");
+
+    let mut inner = codex_chat();
+    turn(&mut inner, "go");
+    cancel(&mut inner);
+    assert!(!can_steer(&inner), "a stopping turn takes nothing more");
+}

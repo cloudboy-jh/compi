@@ -250,19 +250,26 @@ fn picker_cell(
     pick: impl Fn(&mut IconPicker) + 'static,
     cx: &Context<CompiApp>,
 ) -> AnyElement {
+    let (rest, hover) = if selected {
+        (colors.selected, colors.selected)
+    } else {
+        (controls::CLEAR, colors.surface_hover)
+    };
     div()
         .id(id)
+        .relative()
         .flex_none()
         .size(ui_rems(CELL - 4.0))
         .flex()
         .items_center()
         .justify_center()
         .rounded(ui_rems(RADIUS_CONTROL))
-        .when(selected, |cell| cell.bg(color(colors.selected)))
-        .when(!selected, |cell| {
-            cell.hover(move |style| style.bg(color(colors.surface_hover)))
-        })
+        .child(
+            controls::hover_fill("hover", rest, hover, colors.pressed)
+                .rounded(ui_rems(RADIUS_CONTROL)),
+        )
         .cursor_pointer()
+        .tooltip_show_delay(controls::tooltip_delay())
         .tooltip(controls::tooltip(label, None, None))
         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
             if let Some(picker) = this.icon_picker_mut() {
@@ -593,6 +600,7 @@ impl CompiApp {
                 Some(
                     div()
                         .id(("project-icon-color", usize::from(index)))
+                        .relative()
                         .size(ui_rems(HEIGHT_CONTROL))
                         .flex()
                         .items_center()
@@ -605,7 +613,17 @@ impl CompiApp {
                             gpui::transparent_black()
                         })
                         .cursor_pointer()
-                        .hover(move |style| style.bg(color(colors.surface_hover)))
+                        .child(
+                            controls::hover_fill(
+                                "hover",
+                                controls::CLEAR,
+                                colors.surface_hover,
+                                colors.pressed,
+                            )
+                            // Inside the ring, which is always drawn.
+                            .rounded(ui_rems(HEIGHT_CONTROL / 2.0 - 1.0)),
+                        )
+                        .tooltip_show_delay(controls::tooltip_delay())
                         .tooltip(controls::tooltip(
                             COLOR_NAMES[usize::from(index)],
                             None,

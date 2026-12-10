@@ -1333,10 +1333,11 @@ fn aligned_counts(added: u64, removed: u64, colors: &ThemeColors, glyph: f32) ->
 }
 
 /// A row's actions at its right end, on a background so they read over the row's text
-/// (a file row hides its line counts meanwhile): shown while the row is hovered, and
-/// always when `shown` (the selected row, or one whose write runs).
+/// (a file row hides its line counts meanwhile): fading in by `reveal` (how far the row
+/// is hovered), and always shown when `shown` (the selected row, or one whose write runs).
 fn row_controls(
     shown: bool,
+    reveal: f32,
     colors: &ThemeColors,
     controls: impl IntoIterator<Item = Control>,
 ) -> gpui::Div {
@@ -1349,8 +1350,8 @@ fn row_controls(
         .items_center()
         .when(!shown, |strip| {
             strip
-                .invisible()
-                .group_hover("changes-row", |style| style.visible())
+                .opacity(reveal)
+                .when(reveal == 0.0, |strip| strip.invisible())
         })
         .child(
             div()
@@ -1645,9 +1646,9 @@ impl CompiApp {
         cx.notify();
     }
 
-    /// The end of a folder tree row with a mark: a changed file's status letter, with a
-    /// **Diff** button before it while the row is hovered or `selected`, or a folder's
-    /// quiet dot.
+    /// The end of a folder tree row with a mark, built for the row's hover (0 to 1): a
+    /// changed file's status letter, with a **Diff** button before it fading in with the
+    /// hover and shown while `selected`, or a folder's quiet dot.
     pub(super) fn render_tree_mark(
         &self,
         pane_id: &PaneId,
@@ -1656,7 +1657,7 @@ impl CompiApp {
         row_height: f32,
         selected: bool,
         cx: &Context<Self>,
-    ) -> AnyElement {
+    ) -> impl FnOnce(f32) -> AnyElement + 'static {
         let colors = *self.colors();
         let slot = div()
             .flex_none()
@@ -1665,48 +1666,55 @@ impl CompiApp {
             .flex()
             .items_center()
             .justify_center();
-        let TreeMark::File { kind, path } = mark else {
-            return slot
+        let file = if let TreeMark::File { kind, path } = mark {
+            let (pane, path) = (pane_id.clone(), path.clone());
+            let diff = icon_button(("content-tree-diff", index), IconName::FileDiff, "Diff")
+                .tab_stop(false)
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.open_diff(&pane, path.clone(), None, None, window, cx);
+                    cx.notify();
+                }));
+            Some((*kind, diff))
+        } else {
+            None
+        };
+        let micro = self.file_ui_size(UI_MICRO_TEXT_SIZE);
+        move |reveal| {
+            let Some((kind, diff)) = file else {
+                return slot
+                    .child(
+                        div()
+                            .size(px(DOT))
+                            .rounded_full()
+                            .bg(color(colors.modified))
+                            .opacity(OPACITY_DISABLED),
+                    )
+                    .into_any_element();
+            };
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
                 .child(
                     div()
-                        .size(px(DOT))
-                        .rounded_full()
-                        .bg(color(colors.modified))
-                        .opacity(OPACITY_DISABLED),
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .when(!selected, |slot| {
+                            slot.opacity(reveal)
+                                .when(reveal == 0.0, |slot| slot.invisible())
+                        })
+                        .child(diff),
                 )
-                .into_any_element();
-        };
-        let (pane, path) = (pane_id.clone(), path.clone());
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .when(!selected, |slot| {
-                        slot.invisible()
-                            .group_hover("content-tree-row", |style| style.visible())
-                    })
-                    .child(
-                        icon_button(("content-tree-diff", index), IconName::FileDiff, "Diff")
-                            .tab_stop(false)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.open_diff(&pane, path.clone(), None, None, window, cx);
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                slot.text_size(self.file_ui_size(UI_MICRO_TEXT_SIZE))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(color(kind_color(*kind, &colors)))
-                    .child(status_letter(*kind)),
-            )
-            .into_any_element()
+                .child(
+                    slot.text_size(micro)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color(kind_color(kind, &colors)))
+                        .child(status_letter(kind)),
+                )
+                .into_any_element()
+        }
     }
 
     /// Switches `pane_id`'s sidebar to the Changes list and shows it beside an open tab.
@@ -3524,6 +3532,7 @@ impl CompiApp {
                         .flex_none()
                         .text_color(color(colors.error))
                         .child("Refresh failed")
+                        .tooltip_show_delay(controls::tooltip_delay())
                         .tooltip(controls::tooltip(
                             "The repository could not be read again",
                             Some(error.into()),
@@ -3806,7 +3815,6 @@ impl CompiApp {
                 let menu_pane = pane_id.clone();
                 let base = div()
                     .id(("changes-row", index))
-                    .group("changes-row")
                     .relative()
                     .h(px(row_height))
                     .w_full()
@@ -3897,14 +3905,9 @@ impl CompiApp {
                                 cx.notify();
                             },
                         ));
-                        base.pl(px(TREE_INSET))
+                        let row = base
+                            .pl(px(TREE_INSET))
                             .text_size(micro)
-                            .text_color(color(colors.muted))
-                            .hover(move |style| {
-                                style
-                                    .bg(color(colors.surface_hover))
-                                    .text_color(color(colors.foreground))
-                            })
                             .when_some(tooltip, |row, tooltip| row.tooltip(tooltip))
                             .child(
                                 item.child(fold_chevron(*collapsed, color(colors.muted)))
@@ -3931,8 +3934,20 @@ impl CompiApp {
                                         )
                                     }),
                             )
-                            .child(div().flex_none().child(close))
-                            .into_any_element()
+                            .child(div().flex_none().child(close));
+                        controls::hover_fade(("changes-row-fade", index), move |fade, _, _| {
+                            row.bg(color(fade.mix(
+                                controls::CLEAR,
+                                colors.surface_hover,
+                                colors.pressed,
+                            )))
+                            .text_color(color(fade.mix(
+                                colors.muted,
+                                colors.foreground,
+                                colors.foreground,
+                            )))
+                        })
+                        .into_any_element()
                     }
                     ListRow::Section {
                         scope,
@@ -3954,17 +3969,26 @@ impl CompiApp {
                                 let paths = this.section_paths(&mover, &scope);
                                 this.move_changes(&mover, &scope, paths, true, window, cx);
                             }));
-                        base.pl(px(TREE_INSET))
-                            .text_size(micro)
-                            .text_color(color(colors.muted))
-                            .hover(move |style| style.text_color(color(colors.foreground)))
-                            .child(
-                                item.child(fold_chevron(*collapsed, color(colors.muted)))
-                                    .child(div().font_weight(FontWeight::MEDIUM).child(label))
-                                    .child(div().ml_2().child(count.to_string())),
-                            )
-                            .child(row_controls(chosen || moving, &colors, [move_all]))
-                            .into_any_element()
+                        let row = base.pl(px(TREE_INSET)).text_size(micro).child(
+                            item.child(fold_chevron(*collapsed, color(colors.muted)))
+                                .child(div().font_weight(FontWeight::MEDIUM).child(label))
+                                .child(div().ml_2().child(count.to_string())),
+                        );
+                        let shown = chosen || moving;
+                        controls::hover_fade(("changes-row-fade", index), move |fade, _, _| {
+                            row.text_color(color(fade.mix(
+                                colors.muted,
+                                colors.foreground,
+                                colors.foreground,
+                            )))
+                            .child(row_controls(
+                                shown,
+                                fade.hover,
+                                &colors,
+                                [move_all],
+                            ))
+                        })
+                        .into_any_element()
                     }
                     ListRow::LineEndings { count, collapsed } => {
                         let restoring = listed.working.iter().any(|change| {
@@ -3987,10 +4011,10 @@ impl CompiApp {
                                 cx.notify();
                             },
                         ));
-                        base.pl(px(TREE_INSET))
+                        let row = base
+                            .pl(px(TREE_INSET))
                             .text_size(micro)
-                            .text_color(color(colors.muted))
-                            .hover(move |style| style.text_color(color(colors.foreground)))
+                            .tooltip_show_delay(controls::tooltip_delay())
                             .tooltip(controls::tooltip(
                                 "Line endings only",
                                 Some(LINE_ENDINGS_HINT.into()),
@@ -4008,8 +4032,15 @@ impl CompiApp {
                                     )
                                     .child(div().ml_2().child(count.to_string())),
                             )
-                            .child(div().flex_none().child(restore))
-                            .into_any_element()
+                            .child(div().flex_none().child(restore));
+                        controls::hover_fade(("changes-row-fade", index), move |fade, _, _| {
+                            row.text_color(color(fade.mix(
+                                colors.muted,
+                                colors.foreground,
+                                colors.foreground,
+                            )))
+                        })
+                        .into_any_element()
                     }
                     ListRow::Folder {
                         label,
@@ -4018,13 +4049,11 @@ impl CompiApp {
                         added,
                         removed,
                         ..
-                    } => base
-                        .pl(px(TREE_INSET + *depth as f32 * TREE_INDENT))
-                        .children(indent_guides(*depth, colors.border))
-                        .child(
-                            item.group_hover("changes-row", move |style| {
-                                style.bg(color(colors.surface_hover))
-                            })
+                    } => {
+                        let row = base
+                            .pl(px(TREE_INSET + *depth as f32 * TREE_INDENT))
+                            .children(indent_guides(*depth, colors.border));
+                        let item = item
                             .child(fold_chevron(*collapsed, color(colors.muted)))
                             .child(tree_entry_icon(true, !collapsed, color(colors.muted)))
                             .child(
@@ -4041,9 +4070,16 @@ impl CompiApp {
                                 aligned_counts(*added, *removed, &colors, micro_glyph).map(
                                     |counts| counts.font_family(mono.clone()).text_size(micro),
                                 ),
-                            ),
-                        )
-                        .into_any_element(),
+                            );
+                        controls::hover_fade(("changes-row-fade", index), move |fade, _, _| {
+                            row.child(item.bg(color(fade.mix(
+                                controls::CLEAR,
+                                colors.surface_hover,
+                                colors.pressed,
+                            ))))
+                        })
+                        .into_any_element()
+                    }
                     ListRow::File { change, depth } => {
                         let change = &listed[*change];
                         let open = active.as_ref().is_some_and(|(path, scope)| {
@@ -4155,72 +4191,67 @@ impl CompiApp {
                             );
                         }
                         let actions_shown = chosen || moving || discarding;
-                        base.pl(px(inset))
-                            .when(tree, |row| {
-                                row.children(indent_guides(level, colors.border))
-                            })
+                        let row = base.pl(px(inset)).when(tree, |row| {
+                            row.children(indent_guides(level, colors.border))
+                        });
+                        let item = item
+                            .gap_1()
                             .child(
-                                item.gap_1()
-                                    .when(open, |item| item.bg(color(colors.selected)))
-                                    .when(!open, |item| {
-                                        item.group_hover("changes-row", move |style| {
-                                            style.bg(color(colors.surface_hover))
-                                        })
-                                    })
-                                    .child(
-                                        div()
-                                            .w(px(14.0))
-                                            .flex_none()
-                                            .font_family(mono.clone())
-                                            .text_size(micro)
-                                            .text_color(color(kind_color(kind, &colors)))
-                                            .child(status_letter(kind)),
-                                    )
-                                    .when_some(language, |item, icon| item.child(icon.image(dark)))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .text_color(color(if deleted && !open {
-                                                colors.muted
-                                            } else {
-                                                colors.foreground
-                                            }))
-                                            .when(deleted, |name| name.line_through())
-                                            .child(name.to_owned()),
-                                    )
-                                    .when_some(folder, |item, folder| {
-                                        item.child(
-                                            div()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .text_size(micro)
-                                                .text_color(color(colors.muted))
-                                                .child(folder.into_owned()),
-                                        )
-                                    })
-                                    .child(div().flex_1())
-                                    .children(counts.and_then(|(added, removed)| {
-                                        aligned_counts(added, removed, &colors, micro_glyph).map(
-                                            |counts| {
-                                                let counts = counts
-                                                    .font_family(mono.clone())
-                                                    .text_size(micro);
-                                                if actions_shown {
-                                                    counts.invisible()
-                                                } else {
-                                                    counts.group_hover("changes-row", |style| {
-                                                        style.invisible()
-                                                    })
-                                                }
-                                            },
-                                        )
-                                    })),
+                                div()
+                                    .w(px(14.0))
+                                    .flex_none()
+                                    .font_family(mono.clone())
+                                    .text_size(micro)
+                                    .text_color(color(kind_color(kind, &colors)))
+                                    .child(status_letter(kind)),
                             )
-                            .child(row_controls(actions_shown, &colors, actions))
-                            .into_any_element()
+                            .when_some(language, |item, icon| item.child(icon.image(dark)))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_color(color(if deleted && !open {
+                                        colors.muted
+                                    } else {
+                                        colors.foreground
+                                    }))
+                                    .when(deleted, |name| name.line_through())
+                                    .child(name.to_owned()),
+                            )
+                            .when_some(folder, |item, folder| {
+                                item.child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .text_size(micro)
+                                        .text_color(color(colors.muted))
+                                        .child(folder.into_owned()),
+                                )
+                            })
+                            .child(div().flex_1());
+                        let counts = counts.and_then(|(added, removed)| {
+                            aligned_counts(added, removed, &colors, micro_glyph)
+                                .map(|counts| counts.font_family(mono.clone()).text_size(micro))
+                        });
+                        // The actions fade in over the counts, which fade out under them.
+                        controls::hover_fade(("changes-row-fade", index), move |fade, _, _| {
+                            let fill = if open {
+                                colors.selected
+                            } else {
+                                fade.mix(controls::CLEAR, colors.surface_hover, colors.pressed)
+                            };
+                            let counts = counts.map(|counts| {
+                                let hidden = if actions_shown { 1.0 } else { fade.hover };
+                                counts
+                                    .opacity(1.0 - hidden)
+                                    .when(hidden == 1.0, |counts| counts.invisible())
+                            });
+                            row.child(item.bg(color(fill)).children(counts))
+                                .child(row_controls(actions_shown, fade.hover, &colors, actions))
+                        })
+                        .into_any_element()
                     }
                 }
             })
@@ -4692,6 +4723,7 @@ impl CompiApp {
                             .text_color(color(colors.muted))
                             .child(compared),
                     )
+                    .tooltip_show_delay(controls::tooltip_delay())
                     .tooltip(controls::tooltip(title, Some(detail), None)),
             )
             .child(

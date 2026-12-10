@@ -28,7 +28,7 @@ group_projects = true         # gather projects that name a group under its side
 
 Five interface-font choices apply globally to Compi's chrome and controls. Four terminal-font choices apply independently to the fixed-width terminal grid.
 
-The native system fonts remain the defaults. Interface selection uses a stable bundled ID, while terminal selection updates the existing `font.family` setting:
+Inter is the default interface font and the native system font the default terminal font. Interface selection uses a stable bundled ID (`system` for the native font), while terminal selection updates the existing `font.family` setting:
 
 ```toml
 [appearance]
@@ -62,14 +62,14 @@ Terminal presets include the platform default, JetBrains Mono, IBM Plex Mono, an
 text_size = 15 # 8 through 32; unset follows font.size
 ```
 
-**Settings → Appearance → Fonts → Interface size** and **Sidebar size** size the rest of the window with −, + and **Reset**, in every window. Sidebar size covers the sidebar's text, icons, cards and footer; its width stays where you drag it. Interface size covers Settings, the Files and diff tab strips and headers, dialogs, menus, the palette and notification cards. Pop-up lists follow the area they open from. Both are saved as `text_size` (11 through 20, default 14); Reset removes the key.
+**Settings → Appearance → Fonts → Interface size** and **Sidebar size** size the rest of the window with −, + and **Reset**, in every window. Sidebar size covers the sidebar's text, icons, cards and footer; its width stays where you drag it. Interface size covers Settings, the Files and diff tab strips and headers, dialogs, menus, the palette and notification cards. Pop-up lists follow the area they open from. Both are saved as `text_size` (11 through 20, default 15); Reset removes the key.
 
 ```toml
 [sidebar]
-text_size = 14 # 11 through 20
+text_size = 15 # 11 through 20
 
 [interface]
-text_size = 14 # 11 through 20
+text_size = 15 # 11 through 20
 ```
 
 ## Chat
@@ -80,8 +80,8 @@ text_size = 14 # 11 through 20
 - **Settings → General → Default agent** picks the agent every new thread starts with (New chat, New thread, a new tab, `compi chat`): **OMP** (the default), **Claude Code**, **Codex**, **OpenCode** or **Pi**. Settings lists the agents installed where new chats open, in WSL or on Windows, and dims the others with **Not installed**. A split from a chat keeps that chat's agent, and `compi chat --agent omp|claude|codex|opencode|pi` overrides it for one chat.
 - **Settings → Agents** shows a card for every agent: its mark and name, **Default** on the one new threads start with, and its program's version as `--version` reports it (**Installed 19.1.0**). On Windows the card names where it is installed, your WSL distribution (such as **Ubuntu**), **Windows** or both; an agent on both sides gets an **Ubuntu | Windows** switch that picks the one new chats use in every folder. Compi looks for the program a chat would run on each side, the Linux one in your default distribution. An agent installed nowhere says **Not installed** and the command that installs it, which **Copy command** copies. Compi looks again each time the page opens.
 - **Settings → Agents → Approvals** chooses how the agent asks before it runs tools. **Same as the agent** (the default) uses the agent's own setting, the one it follows in a terminal (OMP's `tools.approvalMode`, which Compi reads when the chat starts and hands to OMP, whose chat mode would otherwise ignore it; Claude Code's permissions; Codex's `approval_policy` and `sandbox_mode`; OpenCode's `permission` rules). **Always ask** asks before anything but reading, **Allow edits** runs reads and edits and asks before commands, and **Allow everything** never asks. Each agent gets them in its own terms: OMP's `always-ask`, `write` and `yolo`; Claude Code's `default`, `acceptEdits` and `bypassPermissions`; Codex's approval policy and sandbox `untrusted` + `read-only`, `on-request` + `workspace-write` and `never` + `danger-full-access`; OpenCode's session permission rules, the last match winning: `ask` (`*` asks; reading, searching, its todo list and questions are allowed, `.env` files still ask), `allow-edits` (that, with edits and sub-agents allowed) and `allow-all` (`*` allowed). With **Same as the agent** an OpenCode session gets no rules of Compi's, and a resumed one loses those Compi gave it. Pi never asks before it runs a tool, so Approvals doesn't apply to it and its chats show no permissions. A change applies to new chats and to chats that start again (Restart in the ⋯ menu, or after the daemon restarts); a running chat keeps the mode it started with.
-- **Settings → Agents → Agents bar** (on) lists OMP's running sub-agents above the message box.
-- **Settings → Appearance → Fonts → Chat text size** sizes agent chats with −, + and **Reset**. The messages and everything around them (header, tool cards, menus, the message box) grow together; the rest of the window keeps its size. With a chat focused, Ctrl+=, Ctrl+- and Ctrl+0 (Cmd on macOS) change the chat text size instead of the terminal font. Reset removes the key, returning to the default of 14.
+- **Settings → Agents → Sub-agents in the status line** (on) counts a chat's running sub-agents in the status line above the message box ("Working · 2m 10s · 2 sub-agents running"); click the line to list them. Off, the line leaves them out (`agents_bar = false`).
+- **Settings → Appearance → Fonts → Chat text size** sizes agent chats with −, + and **Reset**. The messages and everything around them (header, tool cards, menus, the message box) grow together; the rest of the window keeps its size. With a chat focused, Ctrl+=, Ctrl+- and Ctrl+0 (Cmd on macOS) change the chat text size instead of the terminal font. Reset removes the key, returning to the default of 15.
 - **Settings → Chat → Enter while the agent works**: **Steer** (the default) sends the message into the running turn and Ctrl+Enter (Cmd+Enter on macOS) queues it for after; **Queue** swaps the two.
 - **Settings → Chat → Opening a chat**: **In place of the shell** (the default) shows the chat over the terminal it starts from; **Beside it** opens it in a new pane next to that terminal.
 - **Settings → Chat → New threads in Git repos**: **Local** (the default) works in the repository's main checkout; **Worktree** creates a linked worktree under `~/.compi/worktrees` on the first send. A project's **New threads' checkout** overrides it, and a choice made in the draft overrides both.
@@ -91,7 +91,7 @@ The model picker remembers, per agent, the model and thinking level you last pic
 ```toml
 [chat]
 agent = "omp" # omp (OMP), claude (Claude Code), codex (Codex), opencode (OpenCode) or pi (Pi)
-text_size = 14 # 10 through 32
+text_size = 15 # 10 through 32
 approval = "harness" # harness (Same as the agent), always_ask, write or yolo
 enter_while_working = "steer" # steer or queue
 open = "in_place" # in_place or beside
@@ -275,11 +275,11 @@ Floating panes keep their **Keyboard** label with every option.
 
 ## Motion
 
-**Settings → Appearance → Motion** chooses **Snappy** (default: short ease-out transitions for panes landing, menus and dialogs opening, drag cards and the focus marker) or **Off** (everything changes at once). When the system asks for reduced motion (Windows Animation effects off, or macOS Reduce motion), motion is off whatever this says; that is read when Compi starts.
+**Settings → Appearance → Motion** chooses **Smooth** (default: unhurried ease-out fades and slides for controls, menus, dialogs, Settings, toasts and panes landing), **Subtle** (the same transitions, shorter) or **Off** (everything changes at once). The palette's Motion command steps through them. When the system asks for reduced motion (Windows Animation effects off, or macOS Reduce motion), motion is off whatever this says; that is read when Compi starts.
 
 ```toml
 [workspace]
-motion = "snappy" # snappy or off
+motion = "smooth" # smooth, subtle or off ("snappy", an earlier name, reads as subtle)
 ```
 
 ## Spinner

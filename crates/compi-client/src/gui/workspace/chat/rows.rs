@@ -87,6 +87,23 @@ impl ChatRow {
         }
     }
 
+    /// Every Markdown view the row draws: its text, or a tool card's input, output and
+    /// sub-agents' answers. Their text changes notify them, not the window.
+    pub(super) fn views(&self) -> impl Iterator<Item = &Entity<TextViewState>> {
+        let tool = match self {
+            Self::Tool { tool, .. } => Some(tool),
+            _ => None,
+        };
+        self.text_view()
+            .into_iter()
+            .chain(tool.into_iter().flat_map(|tool| {
+                tool.input
+                    .iter()
+                    .chain(&tool.output)
+                    .chain(tool.agents.iter().filter_map(|agent| agent.result.as_ref()))
+            }))
+    }
+
     /// Folds or unfolds a tool card or a thought.
     pub(super) fn toggle(&mut self) {
         match self {
@@ -1067,6 +1084,18 @@ impl RowFrame {
         color(modal_text_color(self.colors.muted, &self.colors))
     }
 
+    /// A clickable line's background, fading in as the pointer comes over it: the
+    /// first child of a `.relative()` line.
+    fn hover_fill(&self) -> controls::HoverFill {
+        controls::hover_fill(
+            "hover",
+            controls::CLEAR,
+            self.colors.surface_hover,
+            self.colors.pressed,
+        )
+        .rounded(ui_rems(RADIUS_CONTROL))
+    }
+
     /// A click handler running `act` on the app, for chat `chat`.
     fn act(
         &self,
@@ -1093,7 +1122,7 @@ impl RowFrame {
 }
 
 /// A row the transcript leaves out: a wait on sub-agents only, unless it failed (their
-/// call and the agents bar show the same); a wave's end, which its card shows.
+/// call and the status line show the same); a wave's end, which its card shows.
 fn hidden(row: &ChatRow) -> bool {
     match row {
         ChatRow::Tool { tool, .. } => {
@@ -1195,13 +1224,14 @@ fn render_fold_line(index: usize, fold: &timeline::FoldLine, frame: &RowFrame) -
     let muted = frame.muted();
     div()
         .id(("chat-fold", index))
+        .relative()
         .h(ui_rems(HEIGHT_CONTROL))
         .px_1()
         .flex()
         .items_center()
         .rounded(ui_rems(RADIUS_CONTROL))
         .cursor_pointer()
-        .hover(|style| style.bg(color(frame.colors.surface_hover)))
+        .child(frame.hover_fill())
         .child(status_line(
             controls::glyph(
                 if fold.open {
@@ -1255,6 +1285,7 @@ fn render_group_line(index: usize, group: &timeline::GroupLine, frame: &RowFrame
     };
     div()
         .id(("chat-run", index))
+        .relative()
         .h(ui_rems(HEIGHT_CONTROL))
         .px_1()
         .flex()
@@ -1262,7 +1293,7 @@ fn render_group_line(index: usize, group: &timeline::GroupLine, frame: &RowFrame
         .gap_2()
         .rounded(ui_rems(RADIUS_CONTROL))
         .cursor_pointer()
-        .hover(|style| style.bg(color(frame.colors.surface_hover)))
+        .child(frame.hover_fill())
         .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
         .child(controls::glyph(
             if group.open {
@@ -1488,14 +1519,12 @@ fn render_thought(
     open: bool,
     frame: &RowFrame,
 ) -> AnyElement {
+    // A thought being written says so; the status line under the transcript times it.
     let label = match ended_ms.map(|ended| ended.saturating_sub(started_ms)) {
         // Under a second (a replayed session's thoughts all are) says nothing worth a time.
         Some(took) if took < 1000 => "Thought".to_owned(),
         Some(took) => format!("Thought for {}", duration_label(took)),
-        None => format!(
-            "Thinking… {}",
-            duration_label(now_ms().saturating_sub(started_ms))
-        ),
+        None => "Thinking…".to_owned(),
     };
     div()
         .flex()
@@ -1598,6 +1627,47 @@ fn first_line(text: &str) -> SharedString {
     }
 }
 
+/// What the running turn does now, as its status line says it, with the entry it reads
+/// from: the thought being written or the call still running, whichever began last since
+/// the turn's prompt; `None` while neither is.
+pub(super) fn live_activity(entries: &[ChatEntry], folder: &str) -> Option<(usize, String)> {
+    entries
+        .iter()
+        .enumerate()
+        .rev()
+        .take_while(|(_, entry)| !matches!(entry, ChatEntry::User { .. }))
+        .find_map(|(index, entry)| match entry {
+            ChatEntry::Thought { ended_ms: None, .. } => Some((index, "Thinking…".to_owned())),
+            ChatEntry::Tool(tool) if tool.status.is_open() => {
+                Some((index, tool_activity(tool, folder)))
+            }
+            _ => None,
+        })
+}
+
+/// A running call as the status line says it: "Running cargo test", "Editing src/a.rs".
+fn tool_activity(tool: &ChatTool, folder: &str) -> String {
+    let (verb, _) = tool_kind(tool);
+    let doing = match verb {
+        "Read" => "Reading",
+        "Edit" => "Editing",
+        "Delete" => "Deleting",
+        "Move" => "Moving",
+        "Search" => "Searching",
+        "Fetch" => "Fetching",
+        "Think" => return "Thinking…".to_owned(),
+        "Mode" => return "Switching mode".to_owned(),
+        "Agents" => return "Running agents".to_owned(),
+        _ => "Running",
+    };
+    let target = tool_target(tool, folder)
+        .or_else(|| (!tool.title.trim().is_empty()).then(|| first_line(&tool.title)));
+    match target {
+        Some(target) => format!("{doing} {target}"),
+        None => doing.to_owned(),
+    }
+}
+
 /// A tool call: one line (icon, verb, target, what went wrong, changes, duration,
 /// status) that unfolds to its edits, or its command or input and output; the
 /// permission it waits on is drawn on it. Calls that started sub-agents draw as their
@@ -1606,9 +1676,9 @@ fn render_tool(index: usize, row: &ToolRow, open: bool, frame: &RowFrame) -> Any
     let tool = &row.tool;
     let muted = frame.muted();
     let failed = tool.status == ChatToolStatus::Failed;
+    // A running call's time is the status line's, under the transcript.
     let duration = tool
         .ended_ms
-        .or_else(|| tool.status.is_open().then(now_ms))
         .map(|end| duration_label(end.saturating_sub(tool.started_ms)));
     let permission = frame
         .permission
@@ -1624,6 +1694,7 @@ fn render_tool(index: usize, row: &ToolRow, open: bool, frame: &RowFrame) -> Any
     let unfolds = row.has_body();
     let head = div()
         .id(("chat-tool", index))
+        .relative()
         .h(ui_rems(HEIGHT_CONTROL))
         .px_1()
         .flex()
@@ -1631,8 +1702,7 @@ fn render_tool(index: usize, row: &ToolRow, open: bool, frame: &RowFrame) -> Any
         .gap_2()
         .rounded(ui_rems(RADIUS_CONTROL))
         .when(unfolds, |head| {
-            head.cursor_pointer()
-                .hover(|style| style.bg(color(frame.colors.surface_hover)))
+            head.cursor_pointer().child(frame.hover_fill())
         })
         .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
         .map(|head| {
@@ -1906,6 +1976,7 @@ fn render_agent_card(
     };
     let head = div()
         .id(("chat-agent-card", index))
+        .relative()
         .h(ui_rems(HEIGHT_CONTROL))
         .px_1()
         .flex()
@@ -1913,7 +1984,7 @@ fn render_agent_card(
         .gap_2()
         .rounded(ui_rems(RADIUS_CONTROL))
         .cursor_pointer()
-        .hover(|style| style.bg(color(frame.colors.surface_hover)))
+        .child(frame.hover_fill())
         .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
         .child(controls::glyph(
             if card.open {
@@ -2097,6 +2168,7 @@ fn render_agent(
     let id = agent.id.clone();
     let head = div()
         .id(("chat-agent", index * 1000 + position))
+        .relative()
         .h(ui_rems(HEIGHT_CONTROL))
         .px_1()
         .flex()
@@ -2104,6 +2176,7 @@ fn render_agent(
         .gap_2()
         .rounded(ui_rems(RADIUS_CONTROL))
         .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+        .child(frame.hover_fill())
         .child(controls::glyph(
             if open.is_some() {
                 IconName::ChevronDown
@@ -2141,7 +2214,6 @@ fn render_agent(
             head.child(micro(cost_label(cost, None).into()))
         })
         .cursor_pointer()
-        .hover(|style| style.bg(color(frame.colors.surface_hover)))
         .on_click(frame.act(move |this, chat, _, _| {
             this.toggle_chat_agent(chat, index, &id, AgentPart::Line);
         }));
@@ -2194,15 +2266,16 @@ fn agent_note(
         .rounded(ui_rems(RADIUS_CONTROL))
         .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
         .text_color(frame.muted())
-        .whitespace_nowrap()
-        .child(label);
+        .whitespace_nowrap();
     let Some((name, part)) = fold else {
-        return note.into_any_element();
+        return note.child(label).into_any_element();
     };
     let agent = agent.to_owned();
     note.id((name, index * 1000 + position))
+        .relative()
         .cursor_pointer()
-        .hover(|style| style.bg(color(frame.colors.surface_hover)))
+        .child(frame.hover_fill())
+        .child(label)
         .on_click(frame.act(move |this, chat, _, _| {
             this.toggle_chat_agent(chat, index, &agent, part);
         }))
@@ -2509,13 +2582,14 @@ fn tool_output(
         };
         div()
             .id(("chat-tool-output", index))
+            .relative()
             .h(ui_rems(HEIGHT_INLINE))
             .px_1()
             .flex()
             .items_center()
             .rounded(ui_rems(RADIUS_CONTROL))
             .cursor_pointer()
-            .hover(|style| style.bg(color(frame.colors.surface_hover)))
+            .child(frame.hover_fill())
             .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
             .text_color(frame.muted())
             .whitespace_nowrap()
@@ -3043,5 +3117,43 @@ mod tests {
         // Only a Run's `cmd` or text is a command.
         assert_eq!(command("other", r#"{ "cmd": "make" }"#), None);
         assert_eq!(command("read", "notes.txt"), None);
+    }
+
+    #[test]
+    fn the_status_line_reads_the_latest_live_thought_or_call_of_the_running_turn() {
+        let user = || ChatEntry::User {
+            text: "go".into(),
+            files: Vec::new(),
+            images: Vec::new(),
+            sent_ms: Some(1),
+            ended_ms: None,
+        };
+        let thought = |ended_ms| ChatEntry::Thought {
+            text: "hmm".into(),
+            started_ms: 1,
+            ended_ms,
+        };
+        let mut run = tool("1", "execute", Some(r#"{ "command": "cargo test" }"#));
+        let running = ChatEntry::Tool(Box::new(run.clone()));
+        run.status = ChatToolStatus::Completed;
+        let finished = ChatEntry::Tool(Box::new(run));
+
+        let entries = [user(), thought(Some(2)), running.clone()];
+        assert_eq!(
+            live_activity(&entries, "/work"),
+            Some((2, "Running cargo test".to_owned()))
+        );
+        // A thought begun after the call reads first.
+        let entries = [user(), running.clone(), thought(None)];
+        assert_eq!(
+            live_activity(&entries, "/work"),
+            Some((2, "Thinking…".to_owned()))
+        );
+        // Nothing live: the line says Working.
+        let entries = [user(), thought(Some(2)), finished];
+        assert_eq!(live_activity(&entries, "/work"), None);
+        // An earlier turn's call left open does not speak for this one.
+        let entries = [running, user()];
+        assert_eq!(live_activity(&entries, "/work"), None);
     }
 }

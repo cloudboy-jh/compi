@@ -211,35 +211,61 @@ impl SpinnerStyle {
     }
 }
 
-/// Interface motion (Settings → Appearance → Motion, `[workspace] motion`): short
-/// ease-out transitions, or none. The system's reduce-motion setting turns it off too.
+/// Interface motion (Settings → Appearance → Motion, `[workspace] motion`): Smooth
+/// (unhurried ease-out transitions), Subtle (shorter ones), or none. The system's
+/// reduce-motion setting turns it off too.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MotionPreference {
     #[default]
-    Snappy,
+    Smooth,
+    Subtle,
     Off,
 }
 
 impl MotionPreference {
-    pub const ALL: [Self; 2] = [Self::Snappy, Self::Off];
+    pub const ALL: [Self; 3] = [Self::Smooth, Self::Subtle, Self::Off];
 
     pub const fn id(self) -> &'static str {
         match self {
-            Self::Snappy => "snappy",
+            Self::Smooth => "smooth",
+            Self::Subtle => "subtle",
             Self::Off => "off",
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Snappy => "Snappy",
+            Self::Smooth => "Smooth",
+            Self::Subtle => "Subtle",
             Self::Off => "Off",
         }
     }
 
+    /// One line on what it does, for Settings.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Smooth => "Unhurried fades and slides throughout the interface.",
+            Self::Subtle => "Short, quick transitions.",
+            Self::Off => "No animation; everything changes at once.",
+        }
+    }
+
+    /// The next choice, wrapping: what the palette's Motion command switches to.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Smooth => Self::Subtle,
+            Self::Subtle => Self::Off,
+            Self::Off => Self::Smooth,
+        }
+    }
+
+    /// `value` as written in the config; `snappy`, an earlier name, reads as Subtle.
     pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|motion| motion.id() == value)
+        match value {
+            "snappy" => Some(Self::Subtle),
+            value => Self::ALL.into_iter().find(|motion| motion.id() == value),
+        }
     }
 }
 
@@ -431,6 +457,25 @@ impl ThemePreset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_reads_every_id_and_the_earlier_snappy_as_subtle() {
+        for motion in MotionPreference::ALL {
+            assert_eq!(MotionPreference::parse(motion.id()), Some(motion));
+        }
+        assert_eq!(
+            MotionPreference::parse("snappy"),
+            Some(MotionPreference::Subtle)
+        );
+        assert_eq!(MotionPreference::parse("natural"), None);
+        assert_eq!(MotionPreference::default(), MotionPreference::Smooth);
+        // The palette's command visits every choice and comes back.
+        let mut motion = MotionPreference::Smooth;
+        for _ in MotionPreference::ALL {
+            motion = motion.next();
+        }
+        assert_eq!(motion, MotionPreference::Smooth);
+    }
 
     #[test]
     fn unknown_valid_identity_survives_persistence_but_paths_are_rejected() {

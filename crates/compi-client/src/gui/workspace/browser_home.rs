@@ -412,6 +412,7 @@ impl CompiApp {
         let frame = |id: String| {
             div()
                 .id(SharedString::from(id))
+                .relative()
                 .w_full()
                 .h(px(HEIGHT_ROW))
                 .px_2()
@@ -420,7 +421,15 @@ impl CompiApp {
                 .gap_2()
                 .rounded(px(RADIUS_CONTROL))
                 .cursor_pointer()
-                .hover(|style| style.bg(color(colors.surface_hover)))
+                .child(
+                    controls::hover_fill(
+                        "hover",
+                        controls::CLEAR,
+                        colors.surface_hover,
+                        colors.pressed,
+                    )
+                    .rounded(px(RADIUS_CONTROL)),
+                )
         };
         let icon = |icon: IconName| {
             gpui_component::Icon::new(icon)

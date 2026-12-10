@@ -1228,36 +1228,43 @@ impl CompiApp {
                                     Some(
                                         div()
                                             .id(("add-project-folder", index))
+                                            .relative()
                                             .h(ui_rems(HEIGHT_ROW))
                                             .px_2()
                                             .flex()
                                             .items_center()
                                             .gap_2()
-                                            .when(picker.highlight == Some(index), |row| {
-                                                row.bg(color(colors.selected))
+                                            .child({
+                                                let (rest, hover) =
+                                                    if picker.highlight == Some(index) {
+                                                        (colors.selected, colors.selected)
+                                                    } else {
+                                                        (controls::CLEAR, colors.surface_hover)
+                                                    };
+                                                controls::hover_fill(
+                                                    "hover",
+                                                    rest,
+                                                    hover,
+                                                    colors.pressed,
+                                                )
+                                                .inert(busy)
                                             })
                                             .when(!busy, |row| {
-                                                row.cursor_pointer()
-                                                    .when(picker.highlight != Some(index), |row| {
-                                                        row.hover(move |row| {
-                                                            row.bg(color(colors.surface_hover))
-                                                        })
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            if let Some(folder) = this
-                                                                .add_project
-                                                                .as_ref()
-                                                                .and_then(|picker| {
-                                                                    picker.selected_folder(index)
-                                                                })
-                                                            {
-                                                                this.navigate_add_project_folder(
-                                                                    folder, window, cx,
-                                                                );
-                                                            }
-                                                        },
-                                                    ))
+                                                row.cursor_pointer().on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        if let Some(folder) = this
+                                                            .add_project
+                                                            .as_ref()
+                                                            .and_then(|picker| {
+                                                                picker.selected_folder(index)
+                                                            })
+                                                        {
+                                                            this.navigate_add_project_folder(
+                                                                folder, window, cx,
+                                                            );
+                                                        }
+                                                    },
+                                                ))
                                             })
                                             .child(controls::glyph(IconName::Folder, muted))
                                             .child(

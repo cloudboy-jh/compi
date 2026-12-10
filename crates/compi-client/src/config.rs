@@ -30,7 +30,7 @@ use crate::{
     },
 };
 
-pub const DEFAULT_SIDEBAR_WIDTH: f32 = 280.0;
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 300.0;
 pub const MIN_SIDEBAR_WIDTH: f32 = 200.0;
 pub const MAX_SIDEBAR_WIDTH: f32 = 600.0;
 pub const DEFAULT_TERMINAL_OPACITY: f32 = 1.0;
@@ -215,7 +215,7 @@ pub const MAX_FONT_SIZE: f32 = 72.0;
 
 /// Chat text size, `[chat] text_size`, in logical pixels: the size of message text. The
 /// rest of a chat (headers, cards, the composer, its spacing) scales with it.
-pub const DEFAULT_CHAT_TEXT_SIZE: f32 = 14.0;
+pub const DEFAULT_CHAT_TEXT_SIZE: f32 = 15.0;
 pub const MIN_CHAT_TEXT_SIZE: f32 = 10.0;
 pub const MAX_CHAT_TEXT_SIZE: f32 = 32.0;
 
@@ -226,7 +226,7 @@ fn default_chat_text_size() -> f32 {
 /// Sidebar size, `[sidebar] text_size`, and interface size, `[interface] text_size`, in
 /// logical pixels: the body text of the sidebar, and of Settings, Files' header and tabs
 /// and dialogs. Their icons, rows and spacing scale with it.
-pub const DEFAULT_UI_TEXT_SIZE: f32 = 14.0;
+pub const DEFAULT_UI_TEXT_SIZE: f32 = 15.0;
 pub const MIN_UI_TEXT_SIZE: f32 = 11.0;
 pub const MAX_UI_TEXT_SIZE: f32 = 20.0;
 
@@ -1149,7 +1149,7 @@ pub struct LoadedConfig {
     /// `[projects."<key>"]`.
     #[serde(default)]
     pub projects: HashMap<String, ProjectSettings>,
-    /// The bar listing a chat's running sub-agents above its composer, `[chat] agents_bar`.
+    /// The chat status line counts and lists running sub-agents, `[chat] agents_bar`.
     #[serde(default = "default_chat_agents_bar")]
     pub chat_agents_bar: bool,
     /// Each chat harness's remembered models; see [`ChatModels`].
@@ -1343,10 +1343,10 @@ impl LoadedConfig {
         Ok(())
     }
 
-    /// Persist interface motion; Snappy, the default, removes it.
+    /// Persist interface motion; Smooth, the default, removes it.
     pub fn save_motion(&mut self, motion: MotionPreference) -> Result<(), String> {
         update_table(&self.path, "workspace", |table| match motion {
-            MotionPreference::Snappy => {
+            MotionPreference::Smooth => {
                 table.remove("motion");
             }
             motion => set_table_value(table, "motion", motion.id().into()),
@@ -1733,7 +1733,8 @@ impl LoadedConfig {
         Ok(())
     }
 
-    /// Persist the agents bar; on, the default, removes it.
+    /// Persist whether the status line counts running sub-agents; on, the default,
+    /// removes it.
     pub fn save_chat_agents_bar(&mut self, shown: bool) -> Result<(), String> {
         update_table(&self.path, "chat", |table| {
             if shown {
@@ -3404,7 +3405,7 @@ fn apply_source(source: &str, loaded: &mut LoadedConfig) {
                 None => invalid(
                     loaded,
                     "workspace.motion",
-                    "\"snappy\" or \"off\"",
+                    "\"smooth\", \"subtle\" or \"off\"",
                     "configuration",
                 ),
             }
@@ -4360,7 +4361,7 @@ mod tests {
             "version = 1\n[appearance]\nui_font = 'unknown'",
             FontOverrides::default(),
         );
-        assert_eq!(invalid.ui_font, UiFontPreset::System);
+        assert_eq!(invalid.ui_font, UiFontPreset::Inter);
         assert!(
             invalid
                 .diagnostics
@@ -4843,7 +4844,7 @@ mod tests {
     }
 
     #[test]
-    fn motion_defaults_to_snappy_round_trips_and_rejects_unknown_values() {
+    fn motion_defaults_to_smooth_round_trips_and_rejects_unknown_values() {
         let root = std::env::temp_dir().join(format!(
             "compi-motion-config-{}-{}",
             std::process::id(),
@@ -4857,19 +4858,35 @@ mod tests {
         fs::write(&path, "version = 1\n[workspace]\nconfirm_close = true\n").unwrap();
 
         let mut loaded = load(Some(&path), FontOverrides::default());
-        assert_eq!(loaded.motion, MotionPreference::Snappy);
+        assert_eq!(loaded.motion, MotionPreference::Smooth);
         loaded.save_motion(MotionPreference::Off).unwrap();
         let reloaded = load(Some(&path), FontOverrides::default());
         assert_eq!(reloaded.motion, MotionPreference::Off);
         assert!(reloaded.confirm_close);
-        loaded.save_motion(MotionPreference::Snappy).unwrap();
+        loaded.save_motion(MotionPreference::Subtle).unwrap();
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("motion = \"subtle\"")
+        );
+        let subtle = load(Some(&path), FontOverrides::default());
+        assert_eq!(subtle.motion, MotionPreference::Subtle);
+        loaded.save_motion(MotionPreference::Smooth).unwrap();
         assert!(!fs::read_to_string(&path).unwrap().contains("motion"));
+
+        // The earlier name for the short timings still reads.
+        let legacy = parse(
+            "version = 1\n[workspace]\nmotion = 'snappy'",
+            FontOverrides::default(),
+        );
+        assert_eq!(legacy.motion, MotionPreference::Subtle);
+        assert!(legacy.diagnostics.is_empty());
 
         let invalid = parse(
             "version = 1\n[workspace]\nmotion = 'natural'",
             FontOverrides::default(),
         );
-        assert_eq!(invalid.motion, MotionPreference::Snappy);
+        assert_eq!(invalid.motion, MotionPreference::Smooth);
         assert!(
             invalid
                 .diagnostics

@@ -1672,10 +1672,9 @@ impl CompiApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = &theme_row.theme;
-        let own = theme.colors();
+        let own = *theme.colors();
         let mark = color(own.foreground);
         let border = color(own.border);
-        let hover = color(own.surface_hover);
         let favorites = &self.config.theme_favorites;
         let favorite = theme_row
             .themes()
@@ -1690,10 +1689,7 @@ impl CompiApp {
             .justify_center()
             .rounded(ui_rems(RADIUS_CONTROL))
             .cursor_pointer()
-            .when(!(favorite || selected), |star| {
-                star.invisible()
-                    .group_hover("theme-row", |style| style.visible())
-            })
+            .tooltip_show_delay(controls::tooltip_delay())
             .tooltip(controls::tooltip(
                 if favorite {
                     "Remove from favorites"
@@ -1719,7 +1715,6 @@ impl CompiApp {
         let pick_row = row.clone();
         let line = div()
             .id(("theme-row", index))
-            .group("theme-row")
             .relative()
             .w_full()
             .min_w_0()
@@ -1733,11 +1728,6 @@ impl CompiApp {
             .border_color(border)
             .text_color(color(own.foreground))
             .cursor_pointer()
-            .when(selected, |line| line.bg(color(own.selected)))
-            .when(!selected, |line| {
-                line.bg(material_color(own.background, 1.0))
-                    .hover(move |style| style.bg(hover))
-            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.focus_settings_control(&pick_row, SettingsAction::ThemeList);
                 this.select_catalog_theme(pick.clone());
@@ -1767,20 +1757,34 @@ impl CompiApp {
                         .line_height(ui_rems(16.0))
                         .child("Current"),
                 )
-            })
-            .child(controls::highlight(selected && star_focused, star, cx))
-            .child(
-                div()
-                    .flex_none()
-                    .size(ui_rems(ICON_MARK))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(selected, |check| {
-                        check.child(controls::glyph(IconName::Check, mark))
-                    }),
-            )
-            .when(theme_row.paired, |line| line.child(half_mark(theme)));
+            });
+        let star = controls::highlight(selected && star_focused, star, cx);
+        let check = div()
+            .flex_none()
+            .size(ui_rems(ICON_MARK))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(selected, |check| {
+                check.child(controls::glyph(IconName::Check, mark))
+            });
+        let half = theme_row.paired.then(|| half_mark(theme));
+        // At rest the row is its theme's opaque background.
+        let rest = own.background & 0x00ff_ffff;
+        // The fill and the star (unless starred or selected) fade in with the pointer.
+        let line = controls::hover_fade(("theme-row-fade", index), move |fade, _, _| {
+            line.bg(color(if selected {
+                own.selected
+            } else {
+                fade.mix(rest, own.surface_hover, own.pressed)
+            }))
+            .child(star.when(!(favorite || selected), |star| {
+                star.opacity(fade.hover)
+                    .when(fade.hover == 0.0, |star| star.invisible())
+            }))
+            .child(check)
+            .children(half)
+        });
         controls::highlight(selected && list_focused, line, cx)
             .w_full()
             .min_w_0()

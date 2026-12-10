@@ -834,6 +834,7 @@ impl CompiApp {
                     .flex_none()
                     .size(px(ICON_MARK)),
             )
+            .tooltip_show_delay(controls::tooltip_delay())
             .tooltip(controls::tooltip(
                 harness.name(),
                 detail.map(SharedString::from),
@@ -887,13 +888,22 @@ impl CompiApp {
         let (fold_pane, fold_project) = (pane_id.clone(), project.clone());
         let line = div()
             .id(("review-project", index))
+            .relative()
             .h(ui_rems(HEIGHT_ROW))
             .px(ui_rems(8.0))
             .flex()
             .items_center()
             .gap(ui_rems(8.0))
             .rounded(ui_rems(RADIUS_CONTROL))
-            .hover(move |style| style.bg(color(colors.surface_hover)))
+            .child(
+                controls::hover_fill(
+                    "hover",
+                    controls::CLEAR,
+                    colors.surface_hover,
+                    colors.pressed,
+                )
+                .rounded(ui_rems(RADIUS_CONTROL)),
+            )
             .cursor_pointer()
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if let Some(pane) = this.review.panes.get_mut(&fold_pane)
@@ -1107,11 +1117,12 @@ impl CompiApp {
             .justify_center()
             .child(icon)
             .when_some(kinds, |slot, kinds| {
-                slot.tooltip(controls::tooltip(
-                    "Lines changed by file type",
-                    Some(kinds.into()),
-                    None,
-                ))
+                slot.tooltip_show_delay(controls::tooltip_delay())
+                    .tooltip(controls::tooltip(
+                        "Lines changed by file type",
+                        Some(kinds.into()),
+                        None,
+                    ))
             });
         let mark = commit.by.as_ref().map(|by| {
             let detail = by.chat.as_ref().map(|_| "In a chat; click to open it");
@@ -1208,9 +1219,9 @@ impl CompiApp {
 
 /// A row of a project's list, clickable, its first column under the project's icon.
 fn review_row(id: impl Into<ElementId>, colors: &ThemeColors) -> Stateful<Div> {
-    let hover = color(colors.surface_hover);
     div()
         .id(id)
+        .relative()
         .h(ui_rems(HEIGHT_ROW))
         .mx(ui_rems(4.0))
         .px(ui_rems(4.0))
@@ -1220,7 +1231,15 @@ fn review_row(id: impl Into<ElementId>, colors: &ThemeColors) -> Stateful<Div> {
         .rounded(ui_rems(RADIUS_CONTROL))
         .cursor_pointer()
         .text_size(ui_rems(UI_BODY_TEXT_SIZE))
-        .hover(move |style| style.bg(hover))
+        .child(
+            controls::hover_fill(
+                "hover",
+                controls::CLEAR,
+                colors.surface_hover,
+                colors.pressed,
+            )
+            .rounded(ui_rems(RADIUS_CONTROL)),
+        )
         .child(div().flex_none().w(px(14.0)))
 }
 

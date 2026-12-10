@@ -926,6 +926,7 @@ impl CompiApp {
                 .map(|value| value.unwrap_or_else(|| UNAVAILABLE.to_owned()));
             div()
                 .id(("monitor-nav", index))
+                .relative()
                 .flex_none()
                 .h(px(HEIGHT_ROW))
                 .rounded(px(RADIUS_CONTROL))
@@ -935,16 +936,17 @@ impl CompiApp {
                 .cursor_pointer()
                 .when(compact, |entry| entry.justify_center())
                 .when(!compact, |entry| entry.px_2())
-                .when(selected, |entry| {
-                    entry
-                        .bg(color(colors.selected))
-                        .font_weight(FontWeight::MEDIUM)
+                .child({
+                    let (rest, hover) = if selected {
+                        (colors.selected, colors.selected)
+                    } else {
+                        (controls::CLEAR, colors.surface_hover)
+                    };
+                    controls::hover_fill("hover", rest, hover, colors.pressed)
+                        .rounded(px(RADIUS_CONTROL))
                 })
-                .when(!selected, |entry| {
-                    entry
-                        .text_color(muted)
-                        .hover(move |style| style.bg(color(colors.surface_hover)))
-                })
+                .when(selected, |entry| entry.font_weight(FontWeight::MEDIUM))
+                .when(!selected, |entry| entry.text_color(muted))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.set_monitor_page(&pane_id, page);
                     cx.notify();
@@ -963,11 +965,13 @@ impl CompiApp {
                     ),
                 ))
                 .when(compact, |entry| {
-                    entry.tooltip(controls::tooltip(
-                        label,
-                        value_text.clone().map(SharedString::from),
-                        None,
-                    ))
+                    entry
+                        .tooltip_show_delay(controls::tooltip_delay())
+                        .tooltip(controls::tooltip(
+                            label,
+                            value_text.clone().map(SharedString::from),
+                            None,
+                        ))
                 })
                 .when(!compact, |entry| {
                     entry

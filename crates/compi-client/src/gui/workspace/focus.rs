@@ -16,7 +16,7 @@ pub(super) static REDUCED_MOTION: LazyLock<bool> = LazyLock::new(reduced_motion)
 impl CompiApp {
     /// Marker: a 1 px accent line on the pane's top edge, inset by the island's corner
     /// `radius` so it stays on the straight part of the edge. It is keyed by pane, so it
-    /// grows in from the centre over `motion::TRANSITION` whenever focus arrives at a
+    /// grows in from the centre over `motion::press()` whenever focus arrives at a
     /// pane (or the pane appears); with reduced motion it is simply there. Drawn over
     /// the island's edge.
     pub(super) fn render_focus_marker(&self, pane_id: &PaneId, radius: f32) -> AnyElement {
@@ -29,7 +29,7 @@ impl CompiApp {
         } else {
             line.with_animation(
                 SharedString::from(format!("focus-line-{pane_id}")),
-                Animation::new(super::motion::TRANSITION).with_easing(ease_out_quint()),
+                Animation::new(super::motion::press()).with_easing(ease_out_quint()),
                 |line, progress| line.w(relative(progress)),
             )
             .into_any_element()

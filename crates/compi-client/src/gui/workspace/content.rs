@@ -3774,7 +3774,7 @@ impl CompiApp {
         pane_width: f32,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let accent = color(self.colors().accent);
+        let accent = self.colors().accent;
         let line = 2.0 * self.seam_width();
         let held = self
             .content
@@ -3782,33 +3782,32 @@ impl CompiApp {
             .as_ref()
             .is_some_and(|drag| drag.pane_id == *pane_id);
         let pane = pane_id.clone();
-        div()
-            .id("content-sidebar-edge")
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .left(px(width - SEAM_GRAB / 2.0))
-            .w(px(SEAM_GRAB))
-            .group("content-sidebar-edge")
-            .cursor(gpui::CursorStyle::ResizeLeftRight)
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px((SEAM_GRAB - line) / 2.0))
-                    .w(px(line))
-                    .when(held, |line| line.bg(accent))
-                    .group_hover("content-sidebar-edge", move |style| style.bg(accent)),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.take_sidebar_edge(&pane, pane_width, event);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
+        let rest = if held { accent } else { controls::CLEAR };
+        let on_down = cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+            this.take_sidebar_edge(&pane, pane_width, event);
+            cx.stop_propagation();
+            cx.notify();
+        });
+        controls::hover_fade("content-sidebar-seam", move |fade, _, _| {
+            div()
+                .id("content-sidebar-edge")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(width - SEAM_GRAB / 2.0))
+                .w(px(SEAM_GRAB))
+                .cursor(gpui::CursorStyle::ResizeLeftRight)
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px((SEAM_GRAB - line) / 2.0))
+                        .w(px(line))
+                        .bg(color(fade.mix(rest, accent, accent))),
+                )
+                .on_mouse_down(MouseButton::Left, on_down)
+        })
     }
 
     /// The sidebar beside an open tab: the folder's name, the Files | Changes switch in a
@@ -3924,6 +3923,7 @@ impl CompiApp {
                                 .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                                 .text_color(color(colors.muted))
                                 .child(caption_path(&content.root, home, fits))
+                                .tooltip_show_delay(controls::tooltip_delay())
                                 .tooltip(controls::tooltip(root, None, None)),
                         ),
                 ),
@@ -3981,9 +3981,8 @@ impl CompiApp {
             } else {
                 colors.muted
             };
-            div()
+            let row_div = div()
                 .id(("content-tree-row", index))
-                .group("content-tree-row")
                 .relative()
                 .h(px(row_height))
                 .flex_none()
@@ -4016,87 +4015,90 @@ impl CompiApp {
                         .left(px(TREE_INSET + guide as f32 * TREE_INDENT + 11.0))
                         .w(px(1.0))
                         .bg(color(colors.border))
-                }))
+                }));
+            let item = div()
+                .h(px(row_height - 2.0))
+                .flex_1()
+                .min_w_0()
+                .px_1()
+                .flex()
+                .items_center()
+                .rounded(px(RADIUS_CONTROL))
+                .border_1()
+                .border_color(if selected && keyboard {
+                    color(colors.accent)
+                } else {
+                    gpui::transparent_black()
+                })
+                .whitespace_nowrap()
+                // Dotfiles and dot-folders recede.
+                .when(row.name.starts_with('.') && !selected, |item| {
+                    item.opacity(OPACITY_DISABLED)
+                })
                 .child(
                     div()
-                        .h(px(row_height - 2.0))
-                        .flex_1()
-                        .min_w_0()
-                        .px_1()
+                        .w(px(14.0))
+                        .flex_none()
                         .flex()
                         .items_center()
-                        .rounded(px(RADIUS_CONTROL))
-                        .border_1()
-                        .border_color(if selected && keyboard {
-                            color(colors.accent)
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .whitespace_nowrap()
-                        .when(selected || open, |item| item.bg(color(colors.selected)))
-                        .when(!selected && !open, |item| {
-                            item.group_hover("content-tree-row", move |style| {
-                                style.bg(color(colors.surface_hover))
-                            })
-                        })
-                        // Dotfiles and dot-folders recede.
-                        .when(row.name.starts_with('.') && !selected, |item| {
-                            item.opacity(OPACITY_DISABLED)
-                        })
-                        .child(
-                            div()
-                                .w(px(14.0))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .children(folder.then(|| {
-                                    controls::glyph(
-                                        if row.expanded {
-                                            IconName::ChevronDown
-                                        } else {
-                                            IconName::ChevronRight
-                                        },
-                                        color(colors.muted),
-                                    )
-                                })),
-                        )
-                        .child(tree_row_icon(
-                            &row.path,
-                            folder,
-                            row.expanded,
-                            color(tint),
-                            dark,
-                        ))
-                        .child(
-                            div()
-                                .ml_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(row.name.clone()),
-                        )
-                        .child(div().flex_1())
-                        // A OneDrive placeholder: opening it downloads it.
-                        .when(row.online_only, |item| {
-                            item.child(
-                                div()
-                                    .id(("content-tree-online", index))
-                                    .flex_none()
-                                    .ml_1()
-                                    .child(controls::glyph(IconName::Cloud, color(colors.muted)))
-                                    .tooltip(controls::tooltip(
-                                        "Online only",
-                                        Some("Opening it downloads it from OneDrive".into()),
-                                        None,
-                                    )),
+                        .children(folder.then(|| {
+                            controls::glyph(
+                                if row.expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                },
+                                color(colors.muted),
                             )
-                        })
-                        .when_some(mark, |item, mark| {
-                            let mark = self
-                                .render_tree_mark(pane_id, index, mark, row_height, selected, cx);
-                            item.child(mark)
-                        }),
+                        })),
                 )
+                .child(tree_row_icon(
+                    &row.path,
+                    folder,
+                    row.expanded,
+                    color(tint),
+                    dark,
+                ))
+                .child(
+                    div()
+                        .ml_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(row.name.clone()),
+                )
+                .child(div().flex_1())
+                // A OneDrive placeholder: opening it downloads it.
+                .when(row.online_only, |item| {
+                    item.child(
+                        div()
+                            .id(("content-tree-online", index))
+                            .flex_none()
+                            .ml_1()
+                            .child(controls::glyph(IconName::Cloud, color(colors.muted)))
+                            .tooltip_show_delay(controls::tooltip_delay())
+                            .tooltip(controls::tooltip(
+                                "Online only",
+                                Some("Opening it downloads it from OneDrive".into()),
+                                None,
+                            )),
+                    )
+                });
+            let mark = mark
+                .map(|mark| self.render_tree_mark(pane_id, index, mark, row_height, selected, cx));
+            let lit = selected || open;
+            // The fill and the Diff button fade in with the pointer.
+            controls::hover_fade(("content-tree-fade", index), move |fade, _, _| {
+                let fill = if lit {
+                    colors.selected
+                } else {
+                    fade.mix(controls::CLEAR, colors.surface_hover, colors.pressed)
+                };
+                row_div.child(
+                    item.bg(color(fill))
+                        .children(mark.map(|mark| mark(fade.hover))),
+                )
+            })
         });
         let focus_pane = pane_id.clone();
         let clear_pane = pane_id.clone();
@@ -4132,6 +4134,7 @@ impl CompiApp {
                     cx.notify();
                 }),
             )
+            .tooltip_show_delay(controls::tooltip_delay())
             .tooltip(controls::tooltip(
                 "Type to filter the listed names",
                 Some("↑↓ select · ←→ fold · Enter open · Esc clear".into()),
@@ -4258,6 +4261,7 @@ impl CompiApp {
             };
             div()
                 .id(("content-file-tab", index))
+                .relative()
                 .flex_none()
                 .h_full()
                 .max_w(ui_rems(220.0))
@@ -4274,15 +4278,20 @@ impl CompiApp {
                 } else {
                     colors.muted
                 }))
-                .when(active, |tab| tab.bg(color(colors.selected)))
-                .when(!active, |tab| {
-                    tab.hover(move |style| style.bg(color(colors.surface_hover)))
+                .child({
+                    let (rest, hover) = if active {
+                        (colors.selected, colors.selected)
+                    } else {
+                        (controls::CLEAR, colors.surface_hover)
+                    };
+                    controls::hover_fill("hover", rest, hover, colors.pressed)
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.activate_content_tab(&open_pane, &open_tab);
                     cx.stop_propagation();
                     cx.notify();
                 }))
+                .tooltip_show_delay(controls::tooltip_delay())
                 .tooltip(controls::tooltip(title, Some(reason), None))
                 .when(glyph, |tab| {
                     tab.child(controls::glyph(IconName::FileDiff, color(colors.muted)))

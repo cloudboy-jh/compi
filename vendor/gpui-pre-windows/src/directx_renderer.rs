@@ -1015,7 +1015,8 @@ impl DirectComposition {
     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
         // Compi patch: not topmost, so child windows (Compi's browser panes) draw above
-        // GPUI's content instead of beneath it. The only change from gpui-pre-windows 0.3.8.
+        // GPUI's content instead of beneath it. The other change from gpui-pre-windows
+        // 0.3.8 draws each `WM_SIZE` of a live resize (`handle_size_msg` in events.rs).
         let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
 

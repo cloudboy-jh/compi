@@ -1308,13 +1308,13 @@ impl CompiApp {
                         .flex_none()
                         .size(ui_rems(ICON_MARK)),
                 )
+                .tooltip_show_delay(controls::tooltip_delay())
                 .tooltip(controls::tooltip(
                     format!("New threads start with {}", agent.name()),
                     None,
                     None,
                 ))
         });
-        let hover = color(colors.surface_hover);
         div()
             .id(("project-row", index))
             .relative()
@@ -1326,7 +1326,12 @@ impl CompiApp {
             .items_center()
             .gap_3()
             .cursor_pointer()
-            .hover(move |style| style.bg(hover))
+            .child(controls::hover_fill(
+                "hover",
+                controls::CLEAR,
+                colors.surface_hover,
+                colors.pressed,
+            ))
             .on_click(self.settings_click(row, select, cx))
             .child(
                 div()

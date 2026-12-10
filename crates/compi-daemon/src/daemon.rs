@@ -1012,6 +1012,12 @@ fn handle_connection(
                     request_id,
                     crate::chat::hub().edit_queued(&chat, queued, text),
                 )?,
+                ClientMessage::SendQueuedChat { chat } => {
+                    answer_chat(&sink, request_id, crate::chat::hub().send_queued(&chat))?
+                }
+                ClientMessage::ClearQueuedChat { chat } => {
+                    answer_chat(&sink, request_id, crate::chat::hub().clear_queued(&chat))?
+                }
                 ClientMessage::CancelChat { chat } => {
                     answer_chat(&sink, request_id, crate::chat::hub().cancel(&chat))?
                 }

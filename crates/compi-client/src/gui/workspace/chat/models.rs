@@ -14,6 +14,7 @@
 use super::*;
 use crate::config::ChatModels;
 use crate::gui::model_icons;
+use crate::gui::workspace::motion;
 use crate::gui::workspace::settings::share_config_change;
 use crate::listed_models::AgentModels;
 use compi_protocol::Project;
@@ -82,6 +83,17 @@ pub(super) struct ModelPicker {
     claim_keyboard: u8,
     /// A draft's strip shows every installed agent, not just its own.
     agents_open: bool,
+    /// When it closed: it fades out for [`motion::overlay_out()`], then goes.
+    closed: Option<Instant>,
+}
+
+impl ModelPicker {
+    /// Whether it has faded out by `now` since it closed (`snap`: at once).
+    fn gone(&self, now: Instant, snap: bool) -> bool {
+        self.closed.is_some_and(|closed| {
+            snap || now.saturating_duration_since(closed) >= motion::overlay_out()
+        })
+    }
 }
 
 /// What a model picker picks for: chat `id`'s harness, or the new threads of the project
@@ -865,10 +877,10 @@ impl CompiApp {
                 }
             }
         };
+        // Given while it fades out too, so it goes with an overlay's exit.
         let content = model
             .picker
             .as_ref()
-            .filter(|_| open)
             .map(|picker| self.render_model_picker(chat, model, picker, cx));
         let edge = div().w_full().h_0();
         let popover = controls::popover("chat-models-menu", edge, open)
@@ -997,6 +1009,7 @@ impl CompiApp {
             scroll: UniformListScrollHandle::new(),
             claim_keyboard: CLAIM_FRAMES,
             agents_open: false,
+            closed: None,
         });
         self.show_model_tab(&owner, Some(tab), cx);
     }
@@ -1087,7 +1100,16 @@ impl CompiApp {
             return;
         };
         if model.menu != Some(ChatMenu::Models) {
-            model.picker = None;
+            // A closed picker fades out over the next frames, then goes.
+            if let Some(picker) = &mut model.picker {
+                let now = Instant::now();
+                picker.closed.get_or_insert(now);
+                if picker.gone(now, motion::reduced()) {
+                    model.picker = None;
+                } else {
+                    window.request_animation_frame();
+                }
+            }
             return;
         }
         if let Some(picker) = model.picker.as_mut()
@@ -1354,10 +1376,12 @@ impl CompiApp {
     /// New threads in the picker's project start on `model` (`None`: its agent's own),
     /// with the agent the picker lists; the picker closes.
     fn pick_project_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
-        let Some(picker) = self.chat.project_picker.take() else {
+        let Some(picker) = self.open_project_picker() else {
             return;
         };
-        self.set_project_model(&picker.project, picker.harness, model, cx);
+        let (project, harness) = (picker.project.clone(), picker.harness);
+        self.close_project_model_picker();
+        self.set_project_model(&project, harness, model, cx);
     }
 
     /// Sets the chat's thinking level to `value`, remembers it for new sessions, and
@@ -1576,7 +1600,7 @@ impl CompiApp {
                     (chat.id.clone(), option.id.clone(), choice.value.clone());
                 let current = choice.value == option.current;
                 let highlighted = picker.column == PickerColumn::Mode && picker.mode == index;
-                div()
+                let segment = div()
                     .id(("chat-mode-choice", index))
                     .h(ui_rems(HEIGHT_CONTROL))
                     .px_2()
@@ -1585,11 +1609,6 @@ impl CompiApp {
                     .rounded(ui_rems(RADIUS_CONTROL))
                     .cursor_pointer()
                     .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                    .text_color(if current {
-                        color(modal_text_color(colors.foreground, &colors))
-                    } else {
-                        muted
-                    })
                     .border_1()
                     .border_color(if highlighted {
                         color(colors.accent)
@@ -1597,16 +1616,29 @@ impl CompiApp {
                         gpui::transparent_black()
                     })
                     .when(current, |segment| segment.bg(selected))
-                    .hover(|segment| segment.text_color(color(colors.foreground)))
                     .child(choice.name.clone())
                     .when_some(choice.description.clone(), |segment, description| {
-                        segment.tooltip(controls::tooltip(description, None, None))
+                        segment
+                            .tooltip_show_delay(controls::tooltip_delay())
+                            .tooltip(controls::tooltip(description, None, None))
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.set_chat_menu(&id, ChatMenu::Models, false);
                         this.send_chat_option(&id, setting.clone(), value.clone(), window, cx);
                         cx.notify();
-                    }))
+                    }));
+                let rest = modal_text_color(
+                    if current {
+                        colors.foreground
+                    } else {
+                        colors.muted
+                    },
+                    &colors,
+                );
+                controls::hover_fade(("chat-mode-fade", index), move |fade, _, _| {
+                    let lit = colors.foreground;
+                    segment.text_color(color(fade.mix(rest, lit, lit)))
+                })
             });
             div()
                 .flex()
@@ -1733,6 +1765,7 @@ impl CompiApp {
                         })
                         .when(lit, |segment| segment.bg(color(colors.selected)))
                         .child(controls::glyph(icon, if lit { foreground } else { muted }))
+                        .tooltip_show_delay(controls::tooltip_delay())
                         .tooltip(controls::tooltip(name, Some(detail.into()), None))
                         .when(refusal.is_none(), |segment| {
                             segment.cursor_pointer().on_click(cx.listener(
@@ -1942,10 +1975,9 @@ impl CompiApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let colors = *self.colors();
-        let muted = color(modal_text_color(colors.muted, &colors));
-        let foreground = color(modal_text_color(colors.foreground, &colors));
+        let muted = modal_text_color(colors.muted, &colors);
+        let foreground = modal_text_color(colors.foreground, &colors);
         let accent = color(colors.accent);
-        let (hover, lit) = (color(colors.surface_hover), color(colors.selected));
         let keyboard = picker.column == PickerColumn::Strip;
         let named = harness == ChatHarness::Omp && matches!(owner, PickerOwner::Chat(_));
         let caption = |text: &'static str| {
@@ -1953,7 +1985,7 @@ impl CompiApp {
                 .px_2()
                 .pt_1()
                 .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                .text_color(muted)
+                .text_color(color(muted))
                 .child(text)
         };
         let tab = |index: usize,
@@ -1963,7 +1995,7 @@ impl CompiApp {
                    detail: Option<String>| {
             let selected = picker.tab == tab;
             let owner = owner.clone();
-            div()
+            let button = div()
                 .id(("chat-model-tab", index))
                 .w_full()
                 .flex_none()
@@ -1974,9 +2006,6 @@ impl CompiApp {
                 .when(named, |button| button.justify_start().gap_2().px_2())
                 .rounded(ui_rems(RADIUS_CONTROL))
                 .cursor_pointer()
-                .text_color(if selected { foreground } else { muted })
-                .hover(move |button| button.bg(hover).text_color(foreground))
-                .when(selected, |button| button.bg(lit))
                 // The keyboard is on the strip: its highlight.
                 .when(selected && keyboard, |button| {
                     button.border_1().border_color(accent)
@@ -1985,6 +2014,7 @@ impl CompiApp {
                 .when(named, |button| {
                     button.child(div().min_w_0().truncate().child(name.clone()))
                 })
+                .tooltip_show_delay(controls::tooltip_delay())
                 .tooltip(controls::tooltip(
                     name,
                     detail.map(SharedString::from),
@@ -1997,12 +2027,23 @@ impl CompiApp {
                         window.focus(&picker.search.focus_handle(cx), cx);
                     }
                     cx.notify();
-                }))
+                }));
+            controls::hover_fade(("chat-model-tab-fade", index), move |fade, _, _| {
+                let (fill, text) = if selected {
+                    (colors.selected, foreground)
+                } else {
+                    (
+                        fade.mix(controls::CLEAR, colors.surface_hover, colors.pressed),
+                        fade.mix(muted, foreground, foreground),
+                    )
+                };
+                button.bg(color(fill)).text_color(color(text))
+            })
         };
         let saved = tab(
             0,
             PickerTab::Saved,
-            controls::glyph(IconName::StarFill, muted).into_any_element(),
+            controls::glyph(IconName::StarFill, color(muted)).into_any_element(),
             "Favorites and recent".to_owned(),
             None,
         );
@@ -2022,7 +2063,18 @@ impl CompiApp {
                         let current = agent == chat.harness;
                         let id = chat.id.clone();
                         let owner = owner.clone();
-                        div()
+                        let tooltip = controls::tooltip(
+                            agent.name(),
+                            Some(match (current, others && !picker.agents_open) {
+                                (true, true) => "This draft's agent; click to change it".into(),
+                                (true, false) => "This draft's agent".into(),
+                                (false, _) => {
+                                    "Start this draft with it instead; what you typed stays".into()
+                                }
+                            }),
+                            None,
+                        );
+                        let button = div()
                             .id(("chat-agent-tab", index))
                             .w_full()
                             .flex_none()
@@ -2049,14 +2101,8 @@ impl CompiApp {
                                     } else {
                                         IconName::ChevronRight
                                     },
-                                    muted,
+                                    color(muted),
                                 ))
-                            })
-                            .when(current, |button| button.bg(lit))
-                            .when(!current, |button| {
-                                button
-                                    .opacity(OPACITY_DISABLED)
-                                    .hover(move |button| button.bg(hover).opacity(1.0))
                             })
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 if current {
@@ -2068,19 +2114,21 @@ impl CompiApp {
                                 }
                                 cx.notify();
                             }))
-                            .tooltip(controls::tooltip(
-                                agent.name(),
-                                Some(match (current, others && !picker.agents_open) {
-                                    (true, true) => "This draft's agent; click to change it".into(),
-                                    (true, false) => "This draft's agent".into(),
-                                    (false, _) => {
-                                        "Start this draft with it instead; what you typed stays"
-                                            .into()
-                                    }
-                                }),
-                                None,
-                            ))
-                            .into_any_element()
+                            .tooltip_show_delay(controls::tooltip_delay())
+                            .tooltip(tooltip);
+                        // Another agent is dimmed until the pointer comes over it.
+                        controls::hover_fade(("chat-agent-tab-fade", index), move |fade, _, _| {
+                            if current {
+                                return button.bg(color(colors.selected));
+                            }
+                            let opacity = OPACITY_DISABLED + (1.0 - OPACITY_DISABLED) * fade.hover;
+                            button.opacity(opacity).bg(color(fade.mix(
+                                controls::CLEAR,
+                                colors.surface_hover,
+                                colors.pressed,
+                            )))
+                        })
+                        .into_any_element()
                     })
                     .collect()
             }
@@ -2237,72 +2285,72 @@ impl CompiApp {
                                 let (pick_owner, pick_setting, pick_value) =
                                     (owner.clone(), setting.clone(), choice.value.clone());
                                 let (star_owner, star_index) = (owner.clone(), *index);
-                                controls::menu_row(("chat-model-row", row), lit, false, cx)
-                                    .group("chat-model-row")
-                                    .w_full()
-                                    .h(ui_rems(HEIGHT_ROW))
-                                    .gap_x_2()
-                                    .child(mark(model_mark(choice, harness), ICON_MARK, muted))
-                                    .child(div().flex_none().child(choice.name.clone()))
-                                    .when(choice.value == current, |row| {
-                                        row.child(controls::glyph(IconName::Check, muted))
-                                    })
-                                    .when(!detail.is_empty(), |row| {
-                                        row.child(
+                                let star = icon_button(
+                                    ("chat-model-star", row),
+                                    if favorite {
+                                        IconName::StarFill
+                                    } else {
+                                        IconName::Star
+                                    },
+                                    if favorite {
+                                        "Remove from favorites"
+                                    } else {
+                                        "Add to favorites"
+                                    },
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        this.toggle_favorite(&star_owner, star_index, cx);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    },
+                                ));
+                                let line =
+                                    controls::menu_row(("chat-model-row", row), lit, false, cx)
+                                        .w_full()
+                                        .h(ui_rems(HEIGHT_ROW))
+                                        .gap_x_2()
+                                        .child(mark(model_mark(choice, harness), ICON_MARK, muted))
+                                        .child(div().flex_none().child(choice.name.clone()))
+                                        .when(choice.value == current, |row| {
+                                            row.child(controls::glyph(IconName::Check, muted))
+                                        })
+                                        .when(!detail.is_empty(), |row| {
+                                            row.child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                                                    .text_color(muted)
+                                                    .child(detail),
+                                            )
+                                        })
+                                        .child(div().flex_1())
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, window, cx| {
+                                                this.pick_model(
+                                                    &pick_owner,
+                                                    pick_setting.clone(),
+                                                    pick_value.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            },
+                                        ));
+                                // The star fades in with the row's hover.
+                                controls::hover_fade(
+                                    ("chat-model-row-fade", row),
+                                    move |fade, _, _| {
+                                        line.child(
                                             div()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                                                .text_color(muted)
-                                                .child(detail),
+                                                .flex_none()
+                                                .opacity(if star_shown { 1. } else { fade.hover })
+                                                .child(star),
                                         )
-                                    })
-                                    .child(div().flex_1())
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .opacity(if star_shown { 1. } else { 0. })
-                                            .group_hover("chat-model-row", |star| star.opacity(1.))
-                                            .child(
-                                                icon_button(
-                                                    ("chat-model-star", row),
-                                                    if favorite {
-                                                        IconName::StarFill
-                                                    } else {
-                                                        IconName::Star
-                                                    },
-                                                    if favorite {
-                                                        "Remove from favorites"
-                                                    } else {
-                                                        "Add to favorites"
-                                                    },
-                                                )
-                                                .on_click(cx.listener(
-                                                    move |this, _: &ClickEvent, _, cx| {
-                                                        this.toggle_favorite(
-                                                            &star_owner,
-                                                            star_index,
-                                                            cx,
-                                                        );
-                                                        cx.stop_propagation();
-                                                        cx.notify();
-                                                    },
-                                                )),
-                                            ),
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _: &ClickEvent, window, cx| {
-                                            this.pick_model(
-                                                &pick_owner,
-                                                pick_setting.clone(),
-                                                pick_value.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                            cx.notify();
-                                        },
-                                    ))
-                                    .into_any_element()
+                                    },
+                                )
+                                .into_any_element()
                             }
                         };
                         div()
@@ -2362,7 +2410,7 @@ impl CompiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(open) = &self.chat.project_picker
+        if let Some(open) = self.open_project_picker()
             && open.project == *project
         {
             window.focus(&open.picker.search.focus_handle(cx), cx);
@@ -2412,37 +2460,57 @@ impl CompiApp {
                 scroll: UniformListScrollHandle::new(),
                 claim_keyboard: CLAIM_FRAMES,
                 agents_open: false,
+                closed: None,
             },
         });
         self.show_model_tab(&PickerOwner::Project, Some(tab), cx);
     }
 
-    /// Closes the project model picker.
+    /// The project model picker while it is open, not fading out.
+    fn open_project_picker(&self) -> Option<&ProjectPicker> {
+        self.chat
+            .project_picker
+            .as_ref()
+            .filter(|project| project.picker.closed.is_none())
+    }
+
+    /// Closes the project model picker: it fades out, then goes.
     pub(in crate::gui::workspace) fn close_project_model_picker(&mut self) {
-        self.chat.project_picker = None;
+        if motion::reduced() {
+            self.chat.project_picker = None;
+        } else if let Some(project) = &mut self.chat.project_picker {
+            project.picker.closed.get_or_insert_with(Instant::now);
+        }
     }
 
     /// The project model picker's search, while it is open.
     pub(in crate::gui::workspace) fn project_model_search(&self) -> Option<&Entity<InputState>> {
-        self.chat
-            .project_picker
-            .as_ref()
+        self.open_project_picker()
             .map(|project| &project.picker.search)
     }
 
-    /// While the project model picker opens, gives its search the keyboard.
+    /// While the project model picker opens, gives its search the keyboard; once it has
+    /// closed and faded out, lets it go.
     pub(in crate::gui::workspace) fn prepare_project_model_picker(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(picker) = self
+        let Some(picker) = self
             .chat
             .project_picker
             .as_mut()
             .map(|project| &mut project.picker)
-            && picker.claim_keyboard > 0
-        {
+        else {
+            return;
+        };
+        if picker.closed.is_some() {
+            if picker.gone(Instant::now(), motion::reduced()) {
+                self.chat.project_picker = None;
+            } else {
+                window.request_animation_frame();
+            }
+        } else if picker.claim_keyboard > 0 {
             picker.claim_keyboard -= 1;
             let search = picker.search.focus_handle(cx);
             if !search.is_focused(window) {
@@ -2466,9 +2534,7 @@ impl CompiApp {
             .project_settings(project)
             .and_then(|settings| settings.model.as_deref());
         let open = self
-            .chat
-            .project_picker
-            .as_ref()
+            .open_project_picker()
             .is_some_and(|picker| picker.project == *project);
         let choice = model.map(|model| {
             self.chat
@@ -2516,11 +2582,12 @@ impl CompiApp {
                 }
             }
         };
+        // Given while it fades out too, so it goes with an overlay's exit.
         let content = self
             .chat
             .project_picker
             .as_ref()
-            .filter(|_| open)
+            .filter(|picker| picker.project == *project)
             .map(|picker| self.render_project_model_picker(picker, cx));
         let popover = controls::popover("project-model-menu", button, open)
             .anchor(Anchor::TopRight)

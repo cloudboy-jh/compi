@@ -4,6 +4,7 @@
 //!
 //! Search matches project names, folders and tab titles. Ctrl+1–9 (Cmd+1–9 on
 //! macOS) open the first nine cards shown, skipping folded sections.
+use super::regions::{Debugged, Stamp, stamp_of};
 use super::*;
 use crate::chat::{age_label, now_ms, thread_title};
 use crate::gui::controls::{IconName, MenuEntry, menu_item};
@@ -13,7 +14,9 @@ use compi_protocol::{MutationReceipt, PaneContent, Project, TabPlacement, Worksp
 use gpui::{Entity, img, svg};
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 mod drag;
 pub(in crate::gui) use drag::CardDrag;
@@ -22,6 +25,17 @@ use gpui::DragMoveEvent;
 
 /// The cards Go to sidebar card 1–9 reach.
 const SHORTCUT_CARDS: usize = 9;
+/// The commands the sidebar's buttons run; its stamp follows whether each can run and
+/// its shortcut.
+const SIDEBAR_COMMANDS: [Command; 7] = [
+    Command::NewTerminalTab,
+    Command::OpenChat,
+    Command::OpenSettings,
+    Command::OpenPalette,
+    Command::OpenQuickAppearance,
+    Command::ShowChanges,
+    Command::OpenMonitor,
+];
 /// How far cards sit in from the list's edge, under their project's heading.
 const CARD_INDENT: f32 = 32.0;
 /// Where the line joining a project's cards runs: under the middle of its icon.
@@ -44,9 +58,12 @@ pub(in crate::gui) struct SidebarUi {
     /// The shown card Up and Down moved to while the search has the keyboard.
     highlight: Option<usize>,
     scroll: ScrollHandle,
+    glide: super::motion::WheelGlide,
     /// The daemon's threads as last listed: the titles of chats this window does not
     /// watch.
     threads: Vec<ThreadInfo>,
+    /// How many thread listings arrived; a new one can change any card's title.
+    threads_listed: u64,
     /// A listing is under way.
     listing: bool,
     /// The workspace changed since the last listing began.
@@ -61,6 +78,41 @@ pub(in crate::gui) struct SidebarUi {
     rename: Option<LabelRename>,
     /// The workspace New workspace asked for, until the daemon answers.
     creating: Option<NewWorkspace>,
+    /// The sections as last built, and the key they were built for.
+    sections: RefCell<Option<(SectionsKey, Rc<Vec<ProjectSection>>)>>,
+    /// Each project's and group's room under its heading: how far open it is and its
+    /// height as last drawn open, so a fold closes and opens it over `LAYOUT`.
+    folds: RefCell<HashMap<u64, FoldRoom>>,
+}
+
+/// The room under a project or group heading; see `SidebarUi::folds`.
+struct FoldRoom {
+    /// 0 folded to 1 open.
+    open: motion::Tween,
+    height: Rc<std::cell::Cell<Option<Pixels>>>,
+}
+
+impl FoldRoom {
+    fn at(open: f32) -> Self {
+        Self {
+            open: motion::Tween::new(open, motion::layout(), motion::ease_out_cubic),
+            height: Rc::default(),
+        }
+    }
+}
+
+/// The room's height `open` (0 to 1) of the way open, from its height when last
+/// drawn open; unmeasured, it opens from nothing.
+fn room_height(height: Option<Pixels>, open: f32) -> Pixels {
+    height.unwrap_or_default() * open.clamp(0.0, 1.0)
+}
+
+fn project_room(project: Option<&Project>) -> u64 {
+    stamp_of(("project", project))
+}
+
+fn group_room(group: &str) -> u64 {
+    stamp_of(("group", group))
 }
 
 impl SidebarUi {
@@ -72,6 +124,7 @@ impl SidebarUi {
                 this.sidebar.highlight = (!query.is_empty()).then_some(0);
                 this.sidebar.query = query;
                 this.sidebar.scroll.set_offset(point(px(0.0), px(0.0)));
+                this.regions.touch_sidebar();
                 cx.notify();
             }
         });
@@ -81,7 +134,9 @@ impl SidebarUi {
             query: String::new(),
             highlight: None,
             scroll: ScrollHandle::new(),
+            glide: super::motion::WheelGlide::default(),
             threads: Vec::new(),
+            threads_listed: 0,
             listing: false,
             listing_due: true,
             projects_renamed: false,
@@ -89,12 +144,19 @@ impl SidebarUi {
             project_drop: None,
             rename: None,
             creating: None,
+            sections: RefCell::new(None),
+            folds: RefCell::default(),
         }
     }
 
     /// The workspace changed: the threads are listed again.
     pub(in crate::gui) fn workspace_changed(&mut self) {
         self.listing_due = true;
+    }
+
+    /// The search field, drawn inside the sidebar.
+    pub(in crate::gui) fn search_input(&self) -> &Entity<InputState> {
+        &self.search
     }
 }
 
@@ -223,6 +285,53 @@ impl ProjectSection {
             .iter()
             .filter_map(|card| card.state)
             .max_by_key(|state| crate::program_status::urgency(*state))
+    }
+}
+
+/// What the sidebar's sections are built from: equal keys build equal sections. The
+/// workspace revision alone misses folds, pins, hidden tabs, the search, listed
+/// threads, program status, chat titles and models, terminal titles and projects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct SectionsKey {
+    /// `Regions::workspace`: workspaces, tabs, layouts and surfaces.
+    workspace: u64,
+    query: u64,
+    selected: u64,
+    /// Pinned and hidden tabs, folded projects and groups.
+    arrangement: u64,
+    /// `SidebarUi::threads_listed`.
+    threads: u64,
+    /// `Regions::status`, and whether cards show program status.
+    status: u64,
+    /// Saved projects, and what tabs and panes are called.
+    names: u64,
+}
+
+impl SectionsKey {
+    fn new(
+        workspace: u64,
+        query: &str,
+        selected: Option<&TabId>,
+        state: &ClientState,
+        threads: u64,
+        status: (u64, bool),
+        names: u64,
+    ) -> Self {
+        let mut arrangement = Stamp::default();
+        arrangement
+            .add(&state.pinned_tabs)
+            .add_unordered(&state.hidden_tabs)
+            .add(&state.folded_projects)
+            .add(&state.folded_groups);
+        Self {
+            workspace,
+            query: stamp_of(query),
+            selected: stamp_of(selected),
+            arrangement: arrangement.finish(),
+            threads,
+            status: stamp_of(status),
+            names,
+        }
     }
 }
 
@@ -528,7 +637,98 @@ fn menu_entries<A>(
 }
 
 impl CompiApp {
-    pub(super) fn sidebar_sections(&self) -> Vec<ProjectSection> {
+    /// The sections the sidebar shows, built again only when their key changed.
+    pub(super) fn sidebar_sections(&self) -> Rc<Vec<ProjectSection>> {
+        let key = self.sections_key();
+        if let Some((built, sections)) = &*self.sidebar.sections.borrow()
+            && *built == key
+        {
+            return sections.clone();
+        }
+        let sections = Rc::new(self.build_sidebar_sections());
+        *self.sidebar.sections.borrow_mut() = Some((key, sections.clone()));
+        sections
+    }
+
+    /// What `build_sidebar_sections` reads, as a key.
+    fn sections_key(&self) -> SectionsKey {
+        let mut names = Stamp::default();
+        self.projects_stamp(&mut names);
+        self.names_stamp(&mut names);
+        SectionsKey::new(
+            self.regions.workspace,
+            &self.sidebar.query,
+            self.selected_tab().map(|tab| &tab.id),
+            &self.state,
+            self.sidebar.threads_listed,
+            (self.regions.status, self.config.program_status.sidebar),
+            names.finish(),
+        )
+    }
+
+    /// What the sidebar draws, as one number its view compares on each notify of the
+    /// window (see `regions`); `None` while a drag or Quick Appearance over it follows
+    /// the pointer, which draws it on every notify.
+    ///
+    /// Besides the state hashed here, `Regions::sidebar_rev` is bumped where the
+    /// sidebar changes out of its sight: the search changed or was cleared, Up or Down
+    /// moved the highlight (and scrolls to it), a project or group fold toggled, a
+    /// label rename began, was given up, was sent or met its new workspace, New
+    /// workspace scrolls the list to its end, a revealed project scrolls into view, a
+    /// project's icon arrived, and the appearance or the type scale was applied
+    /// during a draw.
+    pub(super) fn sidebar_stamp(&self, cx: &App) -> Option<u64> {
+        if !self.sidebar_open {
+            return Some(0);
+        }
+        if cx.has_active_drag() || self.popup == Some(Popup::QuickAppearance) {
+            return None;
+        }
+        let context = self.command_context(cx);
+        let mut stamp = Stamp::default();
+        stamp
+            .add(self.regions.sidebar_rev)
+            .add(self.sections_key())
+            // Age notes move on by the minute.
+            .add(now_ms() / 60_000)
+            .add(Arc::as_ptr(&self.theme))
+            .add(Arc::as_ptr(&self.terminal_theme))
+            .add_f32(self.effective_background_opacity())
+            .add((self.glass, self.comfy(), self.sidebar_drag))
+            .add_f32(self.sidebar_extent())
+            .add_f32(self.seam_width())
+            .add_f32(self.ui_scale(crate::config::UiTextArea::Sidebar))
+            .add_f32(f32::from(self.sidebar.scroll.offset().y))
+            .add(self.sidebar.highlight)
+            .add(self.sidebar.rename.as_ref().map(|rename| {
+                (
+                    Debugged(&rename.session),
+                    rename.committed,
+                    rename.input.entity_id(),
+                )
+            }))
+            .add(self.sidebar.creating.is_some())
+            .add(Debugged(&self.sidebar.drop))
+            .add(self.sidebar.project_drop.is_some())
+            // Tooltips wait while a menu is open.
+            .add(self.context_menu.is_some())
+            .add(self.tab_pick.tabs())
+            .add((self.update_dot, self.whats_new_expanded))
+            .add(Debugged(&self.update_card))
+            .add(
+                crate::release_notes::current()
+                    .map(|notes| crate::release_notes::seen().shows_card(&notes.version)),
+            )
+            .add(self.workspace.is_none());
+        for command in SIDEBAR_COMMANDS {
+            stamp
+                .add(command.disabled_reason(&context))
+                .add(self.configured_shortcut(command));
+        }
+        Some(stamp.finish())
+    }
+
+    fn build_sidebar_sections(&self) -> Vec<ProjectSection> {
         let query = &self.sidebar.query;
         let searching = searching(query);
         let projects: Vec<(Project, Option<String>)> = self
@@ -824,6 +1024,7 @@ impl CompiApp {
         self.clear_sidebar_search(window, cx);
         self.start_label_rename(None, label, window, cx);
         self.sidebar.scroll.scroll_to_bottom();
+        self.regions.touch_sidebar();
     }
 
     /// Moves tab `tab` to the end of workspace `target`.
@@ -874,6 +1075,7 @@ impl CompiApp {
             original: label,
             committed: false,
         });
+        self.regions.touch_sidebar();
         cx.notify();
     }
 
@@ -905,6 +1107,7 @@ impl CompiApp {
         else {
             return;
         };
+        self.regions.touch_sidebar();
         let label = input.read(cx).value().trim().to_owned();
         if !label.is_empty() && label != original {
             self.mutate(
@@ -923,6 +1126,7 @@ impl CompiApp {
         cx: &App,
     ) {
         if let Some(creating) = self.sidebar.creating.take() {
+            self.regions.touch_sidebar();
             let waiting = self
                 .sidebar
                 .rename
@@ -953,6 +1157,7 @@ impl CompiApp {
     /// Takes the daemon's thread list; a chat's title may now match the search.
     pub(super) fn sidebar_threads_listed(&mut self, threads: Vec<ThreadInfo>) {
         self.sidebar.threads = threads;
+        self.sidebar.threads_listed += 1;
         self.clamp_sidebar_highlight();
     }
 
@@ -1098,6 +1303,7 @@ impl CompiApp {
                 }
                 "escape" => {
                     self.sidebar.rename = None;
+                    self.regions.touch_sidebar();
                     window.focus(&self.focus_handle, cx);
                     true
                 }
@@ -1119,6 +1325,8 @@ impl CompiApp {
                     (Some(at), _) => at.saturating_sub(1),
                 };
                 self.sidebar.highlight = Some(next);
+                // The scroll waits for the list's next layout, which only a draw runs.
+                self.regions.touch_sidebar();
                 if let Some(row) = card_row(&sections, next) {
                     self.sidebar.scroll.scroll_to_item(row);
                 }
@@ -1170,22 +1378,91 @@ impl CompiApp {
     fn clear_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar.query.clear();
         self.sidebar.highlight = None;
+        self.regions.touch_sidebar();
         self.sidebar
             .search
             .update(cx, |search, cx| search.set_value("", window, cx));
     }
 
     fn toggle_project_fold(&mut self, project: Option<&Project>) {
+        let open = self.state.project_folded(project);
         self.state.toggle_project_folded(project);
+        self.start_fold(project_room(project), open);
         self.save_state();
         self.sidebar.highlight = None;
+        self.regions.touch_sidebar();
     }
 
     /// Folds or unfolds a project group's heading in the sidebar.
     pub(super) fn toggle_project_group_fold(&mut self, group: &str) {
+        let open = self.state.group_folded(group);
         self.state.toggle_group_folded(group);
+        self.start_fold(group_room(group), open);
         self.save_state();
         self.sidebar.highlight = None;
+        self.regions.touch_sidebar();
+    }
+
+    /// A heading's room starts opening (`open`) or closing from where it is drawn.
+    fn start_fold(&mut self, room: u64, open: bool) {
+        let to = if open { 1.0 } else { 0.0 };
+        let mut folds = self.sidebar.folds.borrow_mut();
+        let room = folds.entry(room).or_insert_with(|| FoldRoom::at(1.0 - to));
+        if room.open.value_at(Instant::now()) == room.open.target() {
+            room.open.start(1.0 - to, to);
+        } else {
+            room.open.retarget(to);
+        }
+    }
+
+    /// How far open `room` is while it folds or unfolds; `None` at rest.
+    fn fold_progress(&self, room: u64, now: Instant) -> Option<f32> {
+        let folds = self.sidebar.folds.borrow();
+        let open = &folds.get(&room)?.open;
+        let value = open.value_at(now);
+        (value != open.target()).then_some(value)
+    }
+
+    /// Some heading's room is still folding or unfolding at `now`.
+    fn folds_moving(&self, now: Instant) -> bool {
+        self.sidebar
+            .folds
+            .borrow()
+            .values()
+            .any(|room| room.open.value_at(now) != room.open.target())
+    }
+
+    /// `rows` in `room`, drawn `progress` of the way open while it moves; measured at
+    /// their full height, which the room opens to and closes from.
+    fn fold_room(&self, room: u64, progress: Option<f32>, rows: Vec<AnyElement>) -> AnyElement {
+        let height = self
+            .sidebar
+            .folds
+            .borrow_mut()
+            .entry(room)
+            .or_insert_with(|| FoldRoom::at(1.0))
+            .height
+            .clone();
+        let measured = height.clone();
+        let slot = div().relative().children(rows).child(
+            gpui::canvas(
+                move |bounds, _, _| measured.set(Some(bounds.size.height)),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        );
+        let room = div();
+        match progress {
+            None => room.child(slot),
+            Some(open) => room
+                .h(room_height(height.get(), open))
+                .overflow_hidden()
+                .child(slot),
+        }
+        .into_any_element()
     }
 
     /// Right-click on tab `id`'s card in workspace `session` (`card_menu_rows`), or on
@@ -1481,6 +1758,10 @@ impl CompiApp {
         let colors = *self.colors();
         let comfy = self.comfy();
         let context = self.command_context(cx);
+        // A folding heading's room moves each frame; this draw is the sidebar view's.
+        if self.folds_moving(Instant::now()) {
+            window.request_animation_frame();
+        }
         div()
             .w(px(self.sidebar_extent()))
             .text_size(ui_rems(UI_BODY_TEXT_SIZE))
@@ -1523,32 +1804,42 @@ impl CompiApp {
                     }))
                     .child(self.render_sidebar_search(&context, cx))
                     .child(
+                        // The list scrolls inside a still frame, which its wheel glide covers.
                         div()
-                            .id("workspace-sidebar-list")
+                            .relative()
                             .flex_1()
                             .min_h_0()
-                            .pb_2()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.sidebar.scroll)
-                            .on_drag_move(cx.listener(
-                                |this, event: &DragMoveEvent<CardDrag>, _, cx| {
-                                    this.leave_card_drop(event, cx);
-                                },
-                            ))
-                            .on_drop(cx.listener(|this, drag: &CardDrag, _, cx| {
-                                this.drop_card(drag, cx);
-                                cx.stop_propagation();
-                            }))
-                            .on_drag_move(cx.listener(
-                                |this, event: &DragMoveEvent<ProjectDrag>, _, cx| {
-                                    this.leave_project_drop(event, cx);
-                                },
-                            ))
-                            .on_drop(cx.listener(|this, drag: &ProjectDrag, _, cx| {
-                                this.drop_project(drag, cx);
-                                cx.stop_propagation();
-                            }))
-                            .children(self.render_sidebar_rows(cx)),
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .id("workspace-sidebar-list")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .pb_2()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.sidebar.scroll)
+                                    .on_drag_move(cx.listener(
+                                        |this, event: &DragMoveEvent<CardDrag>, _, cx| {
+                                            this.leave_card_drop(event, cx);
+                                        },
+                                    ))
+                                    .on_drop(cx.listener(|this, drag: &CardDrag, _, cx| {
+                                        this.drop_card(drag, cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .on_drag_move(cx.listener(
+                                        |this, event: &DragMoveEvent<ProjectDrag>, _, cx| {
+                                            this.leave_project_drop(event, cx);
+                                        },
+                                    ))
+                                    .on_drop(cx.listener(|this, drag: &ProjectDrag, _, cx| {
+                                        this.drop_project(drag, cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .children(self.render_sidebar_rows(cx)),
+                            )
+                            .child(self.sidebar.glide.element(&self.sidebar.scroll)),
                     )
                     .children(self.render_whats_new_card(cx))
                     .child(self.render_sidebar_footer(&context, window, cx)),
@@ -1562,35 +1853,35 @@ impl CompiApp {
                         .h_full()
                         .relative()
                         .bg(color(colors.border))
-                        .child(
-                            div()
-                                .id("sidebar-divider")
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .right_0()
-                                .w(px(SEAM_GRAB))
-                                .group("sidebar-seam")
-                                .cursor(gpui::CursorStyle::ResizeLeftRight)
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .top_0()
-                                        .bottom_0()
-                                        .right_0()
-                                        .w(px(self.seam_width()))
-                                        .when(self.sidebar_drag, |line| {
-                                            line.bg(color(colors.muted))
-                                        })
-                                        .group_hover("sidebar-seam", move |style| {
-                                            style.bg(color(colors.muted))
-                                        }),
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(Self::on_sidebar_divider_down),
-                                ),
-                        ),
+                        .child({
+                            let on_down = cx.listener(Self::on_sidebar_divider_down);
+                            let rest = if self.sidebar_drag {
+                                colors.muted
+                            } else {
+                                controls::CLEAR
+                            };
+                            let line = self.seam_width();
+                            controls::hover_fade("sidebar-seam", move |fade, _, _| {
+                                div()
+                                    .id("sidebar-divider")
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .right_0()
+                                    .w(px(SEAM_GRAB))
+                                    .cursor(gpui::CursorStyle::ResizeLeftRight)
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .bottom_0()
+                                            .right_0()
+                                            .w(px(line))
+                                            .bg(color(fade.mix(rest, colors.muted, colors.muted))),
+                                    )
+                                    .on_mouse_down(MouseButton::Left, on_down)
+                            })
+                        }),
                 )
             })
             .into_any_element()
@@ -1786,8 +2077,14 @@ impl CompiApp {
         } else {
             controls::glyph(icon, color(tint))
         };
+        let (rest, hover) = if active {
+            (colors.selected, colors.selected)
+        } else {
+            (controls::CLEAR, colors.surface_hover)
+        };
         div()
             .id(id)
+            .relative()
             .when(cell, |button| {
                 button
                     .flex_1()
@@ -1802,11 +2099,14 @@ impl CompiApp {
             .flex()
             .items_center()
             .justify_center()
-            .when(active, |button| button.bg(color(colors.selected)))
+            .child(
+                controls::hover_fill("hover", rest, hover, colors.pressed)
+                    .rounded(ui_rems(RADIUS_CONTROL))
+                    .inert(disabled),
+            )
             .when(disabled, |button| button.opacity(OPACITY_DISABLED))
-            .when(!disabled, |button| {
-                button.hover(move |style| style.bg(color(colors.surface_hover)).cursor_pointer())
-            })
+            .when(!disabled, |button| button.cursor_pointer())
+            .tooltip_show_delay(controls::tooltip_delay())
             .tooltip(controls::tooltip(title, reason.map(Into::into), None))
             .child(glyph)
     }
@@ -1867,14 +2167,20 @@ impl CompiApp {
         let sections = self.sidebar_sections();
         let mut row = 0;
         let mut group: Option<&str> = None;
-        for section in &sections {
+        for section in sections.iter() {
             if heads_group(section, group) {
                 group = section.group.as_deref();
                 row += 1;
             }
             if section.project == *project {
                 let scroll = self.sidebar.scroll.clone();
-                window.on_next_frame(move |_, _| scroll.scroll_to_item(row));
+                // Once the unfolded rows are laid out; the sidebar's view draws the
+                // scroll, as no notify of the window reaches it then.
+                let view = self.regions.sidebar.entity_id();
+                window.on_next_frame(move |_, cx| {
+                    scroll.scroll_to_item(row);
+                    cx.notify(view);
+                });
                 break;
             }
             if section.group_folded {
@@ -1917,25 +2223,49 @@ impl CompiApp {
         let count = sections.len();
         // How many projects each group holds, for its heading's count while folded.
         let mut group_projects: HashMap<String, usize> = HashMap::new();
-        for section in &sections {
+        for section in sections.iter() {
             if let Some(group) = section.group.as_deref() {
                 *group_projects.entry(group.to_owned()).or_default() += 1;
             }
         }
+        let instant = Instant::now();
+        // Ids for the rows, which rooms hold apart from `rows`.
+        let mut ids = rows.len();
+        // Ids for cards drawn only while a fold plays, apart from the shown cards'.
+        let mut folding = 1usize << 20;
         let mut group: Option<String> = None;
-        for (at, section) in sections.into_iter().enumerate() {
-            if heads_group(&section, group.as_deref()) {
+        // The current group's room under its heading: its group, key, fold progress
+        // and rows.
+        let mut room: Option<(String, u64, Option<f32>, Vec<AnyElement>)> = None;
+        for (at, section) in sections.iter().enumerate() {
+            if room
+                .as_ref()
+                .is_some_and(|(name, ..)| section.group.as_ref() != Some(name))
+                && let Some((_, key, progress, inner)) = room.take()
+            {
+                rows.push(self.fold_room(key, progress, inner));
+            }
+            if heads_group(section, group.as_deref()) {
                 let name = section.group.clone().unwrap_or_default();
                 group = Some(name.clone());
                 let projects = group_projects.get(name.as_str()).copied().unwrap_or(1);
                 rows.push(
-                    self.render_group_header(rows.len(), &name, projects, section.group_folded, cx)
+                    self.render_group_header(ids, &name, projects, section.group_folded, cx)
                         .into_any_element(),
                 );
+                ids += 1;
+                let key = group_room(&name);
+                room = Some((name, key, self.fold_progress(key, instant), Vec::new()));
             }
-            if section.group_folded {
+            let group_progress = room.as_ref().and_then(|(_, _, progress, _)| *progress);
+            // A folded group's projects are drawn only while its room closes or opens.
+            if section.group_folded && group_progress.is_none() {
                 continue;
             }
+            let out = match &mut room {
+                Some((_, _, _, inner)) => inner,
+                None => &mut rows,
+            };
             let target = drop.as_ref().filter(|drop| drop.project == section.project);
             // A dragged heading's line sits on the heading its project lands before, or
             // under the list's last row.
@@ -1945,10 +2275,10 @@ impl CompiApp {
                 Some(ProjectLine::Before(project)) if *project == section.project => Some(false),
                 _ => (last && !cards_shown).then_some(true),
             };
-            rows.push(
+            out.push(
                 self.render_project_header(
-                    rows.len(),
-                    &section,
+                    ids,
+                    section,
                     target.is_some_and(|drop| drop.joins)
                         || onto.as_ref() == Some(&section.project),
                     header_line,
@@ -1956,12 +2286,24 @@ impl CompiApp {
                 )
                 .into_any_element(),
             );
-            if section.folded {
+            ids += 1;
+            // In a folding group, the cards stand as the project's own fold leaves them.
+            let folded = if section.group_folded {
+                self.state.project_folded(Some(&section.project))
+            } else {
+                section.folded
+            };
+            let key = project_room(Some(&section.project));
+            let progress = self.fold_progress(key, instant);
+            if section.cards.is_empty() || (folded && progress.is_none()) {
                 continue;
             }
+            // Only cards shown at rest count for the list's keys and numbers.
+            let counted = !section.folded;
             let order: Vec<TabId> = section.cards.iter().map(|card| card.tab.clone()).collect();
-            for (index, card) in section.cards.into_iter().enumerate() {
-                let highlighted = self.sidebar.highlight == Some(shown);
+            let mut cards = Vec::with_capacity(section.cards.len());
+            for (index, card) in section.cards.iter().enumerate() {
+                let highlighted = counted && self.sidebar.highlight == Some(shown);
                 let next = order.get(index + 1).cloned();
                 // The line sits on the card a drop lands before, or under the last one.
                 let line = target
@@ -1976,9 +2318,19 @@ impl CompiApp {
                     next,
                     line,
                 };
-                rows.push(self.render_card(shown, card, highlighted, place, now, cx));
-                shown += 1;
+                let id = if counted {
+                    shown += 1;
+                    shown - 1
+                } else {
+                    folding += 1;
+                    folding
+                };
+                cards.push(self.render_card(id, card, highlighted, place, now, cx));
             }
+            out.push(self.fold_room(key, progress, cards));
+        }
+        if let Some((_, key, progress, inner)) = room.take() {
+            rows.push(self.fold_room(key, progress, inner));
         }
         if let Some(rename) = &self.sidebar.rename {
             rows.push(
@@ -2069,7 +2421,15 @@ impl CompiApp {
             .font_weight(FontWeight::MEDIUM)
             .text_color(color(if folded { muted } else { colors.foreground }))
             .cursor_pointer()
-            .hover(|style| style.bg(color(colors.surface_hover)))
+            .child(
+                controls::hover_fill(
+                    "hover",
+                    controls::CLEAR,
+                    colors.surface_hover,
+                    colors.pressed,
+                )
+                .rounded(ui_rems(RADIUS_CARD)),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_project_group_fold(&fold);
                 cx.notify();
@@ -2082,7 +2442,9 @@ impl CompiApp {
                 }),
             )
             .when(self.context_menu.is_none(), |header| {
-                header.tooltip(tooltip)
+                header
+                    .tooltip_show_delay(controls::tooltip_delay())
+                    .tooltip(tooltip)
             })
             .child(controls::glyph(IconName::ListTree, color(muted)))
             .child(
@@ -2177,6 +2539,7 @@ impl CompiApp {
                 .size(ui_rems(DOT))
                 .rounded_full()
                 .bg(color(self.program_state_color(state)))
+                .tooltip_show_delay(controls::tooltip_delay())
                 .tooltip(controls::tooltip(
                     crate::program_status::state_label(state),
                     None,
@@ -2215,7 +2578,15 @@ impl CompiApp {
                         cx.notify();
                     }))
             })
-            .hover(move |style| style.bg(color(colors.surface_hover)))
+            .child(
+                controls::hover_fill(
+                    "hover",
+                    controls::CLEAR,
+                    colors.surface_hover,
+                    colors.pressed,
+                )
+                .rounded(ui_rems(RADIUS_CARD)),
+            )
             // A card dragged over the heading lands in its project: the drop target.
             .when(drop_target, |header| {
                 header.border_1().border_color(color(colors.accent))
@@ -2242,7 +2613,9 @@ impl CompiApp {
                 }),
             )
             .when(self.context_menu.is_none(), |header| {
-                header.tooltip(tooltip)
+                header
+                    .tooltip_show_delay(controls::tooltip_delay())
+                    .tooltip(tooltip)
             })
             .child(icon)
             .child(
@@ -2294,7 +2667,7 @@ impl CompiApp {
     fn render_card(
         &self,
         index: usize,
-        card: SidebarCard,
+        card: &SidebarCard,
         highlighted: bool,
         place: CardPlace,
         now: u64,
@@ -2304,7 +2677,7 @@ impl CompiApp {
         let muted = color(modal_text_color(colors.muted, &colors));
         let (open, rename) = (card.tab.clone(), card.tab.clone());
         let (menu_tab, menu_session) = (card.tab.clone(), card.session.clone());
-        let dragged = self.card_drag(&card);
+        let dragged = self.card_drag(card);
         let CardPlace {
             section,
             next,
@@ -2327,6 +2700,7 @@ impl CompiApp {
                 .size(ui_rems(DOT))
                 .rounded_full()
                 .bg(color(self.program_state_color(state)))
+                .tooltip_show_delay(controls::tooltip_delay())
                 .tooltip(controls::tooltip(
                     crate::program_status::state_label(state),
                     None,
@@ -2359,6 +2733,95 @@ impl CompiApp {
             .context_menu
             .is_none()
             .then(|| controls::tooltip(card.title.clone(), Some(hover.join("\n").into()), None));
+        // The title has the card's whole width on its own line; the model, worktree,
+        // count, note and status follow, muted, on the line under it. A card with only
+        // a count, note or status keeps them beside its title on one line.
+        let model = card.model.as_ref().map(|model| {
+            let provider = model
+                .group
+                .as_deref()
+                .or_else(|| model.value.split_once('/').map(|(provider, _)| provider));
+            let mark =
+                crate::gui::model_icons::for_model(&model.value, &model.name).or_else(|| {
+                    match provider {
+                        Some(provider) => crate::gui::model_icons::for_provider(provider),
+                        None => card
+                            .chat
+                            .filter(|harness| harness.entry().own_models)
+                            .and_then(crate::gui::model_icons::for_harness),
+                    }
+                });
+            div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .children(mark.map(|path| svg().path(path).flex_none().size(ui_rems(ICON_GLYPH))))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(model.name.clone()),
+                )
+                .into_any_element()
+        });
+        let worktree = card.worktree.as_ref().map(|branch| {
+            div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(controls::glyph(IconName::GitBranch, muted))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(branch.clone()),
+                )
+                .into_any_element()
+        });
+        let meta: Vec<AnyElement> = model.into_iter().chain(worktree).collect();
+        let trailing: Vec<AnyElement> = card
+            .count
+            .clone()
+            .map(|count| div().child(count).into_any_element())
+            .into_iter()
+            .chain(card_note(card, now).map(|note| {
+                div()
+                    .when(card.draft, |shown| shown.italic())
+                    .child(note)
+                    .into_any_element()
+            }))
+            .chain(dot.map(IntoElement::into_any_element))
+            .collect();
+        let trailing = (!trailing.is_empty()).then(|| {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                .text_color(muted)
+                .children(trailing)
+        });
+        let (title_trailing, meta_trailing) = if meta.is_empty() {
+            (trailing, None)
+        } else {
+            (None, trailing)
+        };
+        // A mark-wide column, so the second line starts under the title.
+        let lead = |child: Option<AnyElement>| {
+            div()
+                .flex_none()
+                .w(ui_rems(ICON_MARK))
+                .flex()
+                .justify_center()
+                .children(child)
+        };
         // Selected and picked (Shift or Ctrl click) cards are filled; the card the
         // keyboard is on is edged in the accent. The edge is always drawn so the
         // highlight does not move the card's content.
@@ -2367,11 +2830,11 @@ impl CompiApp {
             .id(("sidebar-card", index))
             .relative()
             .px_2()
-            .py_1p5()
+            .py_2()
             .rounded(ui_rems(RADIUS_CARD))
             .flex()
-            .items_center()
-            .gap_2()
+            .flex_col()
+            .gap_0p5()
             .text_color(color(if card.hidden {
                 modal_text_color(colors.muted, &colors)
             } else {
@@ -2383,9 +2846,20 @@ impl CompiApp {
             } else {
                 gpui::transparent_black()
             })
-            .when(selected, |card| card.bg(color(colors.selected)))
-            .when(!selected, |card| {
-                card.hover(move |style| style.bg(color(colors.surface_hover)))
+            .child({
+                let rest = if selected {
+                    colors.selected
+                } else {
+                    controls::CLEAR
+                };
+                let hover = if selected {
+                    colors.selected
+                } else {
+                    colors.surface_hover
+                };
+                // Inside the edge, which is always drawn.
+                controls::hover_fill("hover", rest, hover, colors.pressed)
+                    .rounded(ui_rems(RADIUS_CARD - 1.0))
             })
             .cursor_pointer()
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -2429,24 +2903,20 @@ impl CompiApp {
                 }),
             )
             .children(line.map(|bottom| self.card_drop_line(bottom)))
-            .when_some(tooltip, |card, tooltip| card.tooltip(tooltip))
+            .when_some(tooltip, |card, tooltip| {
+                card.tooltip_show_delay(controls::tooltip_delay())
+                    .tooltip(tooltip)
+            })
             .child(
                 div()
-                    .flex_none()
-                    .w(ui_rems(ICON_MARK))
                     .flex()
-                    .justify_center()
-                    .child(kind),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .child(lead(Some(kind)))
                     .child(
                         div()
                             .id(("sidebar-card-title", index))
+                            .flex_1()
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -2463,76 +2933,32 @@ impl CompiApp {
                                 }
                             })),
                     )
-                    .children(card.model.as_ref().map(|model| {
-                        let provider = model
-                            .group
-                            .as_deref()
-                            .or_else(|| model.value.split_once('/').map(|(provider, _)| provider));
-                        let mark = crate::gui::model_icons::for_model(&model.value, &model.name)
-                            .or_else(|| match provider {
-                                Some(provider) => crate::gui::model_icons::for_provider(provider),
-                                None => card
-                                    .chat
-                                    .filter(|harness| harness.entry().own_models)
-                                    .and_then(crate::gui::model_icons::for_harness),
-                            });
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .min_w_0()
-                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                            .text_color(muted)
-                            .children(
-                                mark.map(|path| {
-                                    svg().path(path).flex_none().size(ui_rems(ICON_GLYPH))
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(model.name.clone()),
-                            )
-                    }))
-                    .children(card.worktree.as_ref().map(|branch| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .min_w_0()
-                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                            .text_color(muted)
-                            .child(controls::glyph(IconName::GitBranch, muted))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(branch.clone()),
-                            )
-                    })),
+                    .children(title_trailing),
             )
-            .children(card.count.clone().map(|count| {
-                div()
-                    .flex_none()
-                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                    .text_color(muted)
-                    .child(count)
-            }))
-            .children(card_note(&card, now).map(|note| {
-                div()
-                    .flex_none()
-                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                    .text_color(muted)
-                    .when(card.draft, |shown| shown.italic())
-                    .child(note)
-            }))
-            .children(dot);
-        // Indented under its project's heading, along a faint line from its icon.
+            .when(!meta.is_empty(), |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                        .text_color(muted)
+                        .child(lead(None))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .children(meta),
+                        )
+                        .children(meta_trailing),
+                )
+            });
+        // Indented under its project's heading, along a faint line from its icon: the
+        // selected fill's tone, fainter than an edge.
         div()
             .relative()
             .pl(ui_rems(CARD_INDENT))
@@ -2545,7 +2971,7 @@ impl CompiApp {
                     .top_0()
                     .bottom_0()
                     .w(px(1.0))
-                    .bg(color(colors.border)),
+                    .bg(color(colors.selected)),
             )
             .child(row)
             .into_any_element()
@@ -2562,6 +2988,24 @@ mod tests {
             environment: ContentEnvironment::Host,
             root: root.into(),
         }
+    }
+
+    #[test]
+    fn a_folding_room_closes_from_its_measured_height() {
+        let start = Instant::now();
+        let mut room = FoldRoom::at(1.0);
+        room.open.start_at(1.0, 0.0, start, false);
+        let full = px(120.0);
+        let at = |when| room_height(Some(full), room.open.value_at(when));
+        assert_eq!(at(start), full);
+        let mid = at(start + motion::layout() / 2);
+        assert!(mid > px(0.0) && mid < px(60.0), "eases out: {mid:?}");
+        assert_eq!(at(start + motion::layout()), px(0.0));
+        // Never measured, it opens from nothing rather than a guess.
+        assert_eq!(room_height(None, 0.5), px(0.0));
+        // Snapped (reduced motion), it is folded at once.
+        room.open.start_at(1.0, 0.0, start, true);
+        assert_eq!(room.open.value_at(start), 0.0);
     }
 
     /// Home, in these tests.
@@ -2660,6 +3104,83 @@ mod tests {
             &tab_targets(&["c", "gone", "a"]),
         );
         assert_eq!(order, tab_targets(&["c", "a", "b", "d"]));
+    }
+
+    /// What `SectionsKey::new` takes, to change one at a time.
+    #[derive(Clone)]
+    struct KeyInputs {
+        workspace: u64,
+        query: &'static str,
+        selected: Option<TabId>,
+        state: ClientState,
+        threads: u64,
+        status: (u64, bool),
+        names: u64,
+    }
+
+    impl KeyInputs {
+        fn key(&self) -> SectionsKey {
+            SectionsKey::new(
+                self.workspace,
+                self.query,
+                self.selected.as_ref(),
+                &self.state,
+                self.threads,
+                self.status,
+                self.names,
+            )
+        }
+    }
+
+    /// One input of `KeyInputs` changed.
+    type KeyChange = fn(&mut KeyInputs);
+
+    #[test]
+    fn the_sections_are_built_again_when_anything_their_cards_show_changes() {
+        let base = KeyInputs {
+            workspace: 3,
+            query: "",
+            selected: None,
+            state: ClientState::default(),
+            threads: 0,
+            status: (0, true),
+            names: 7,
+        };
+        let changes: [(&str, KeyChange); 11] = [
+            ("a project folded", |inputs| {
+                inputs.state.toggle_project_folded(None)
+            }),
+            ("a group folded", |inputs| {
+                inputs.state.toggle_group_folded("Work")
+            }),
+            ("a tab pinned", |inputs| {
+                inputs.state.pinned_tabs.push(TabId::from("t1"))
+            }),
+            ("a tab hidden", |inputs| {
+                inputs.state.hidden_tabs.insert(TabId::from("t1"));
+            }),
+            ("the search", |inputs| inputs.query = "api"),
+            ("the selected tab", |inputs| {
+                inputs.selected = Some(TabId::from("t1"))
+            }),
+            ("the workspace", |inputs| inputs.workspace += 1),
+            ("a thread listing", |inputs| inputs.threads += 1),
+            ("a program status", |inputs| inputs.status.0 += 1),
+            ("program status on cards turned off", |inputs| {
+                inputs.status.1 = false
+            }),
+            ("a chat's title", |inputs| inputs.names += 1),
+        ];
+        for (what, change) in changes {
+            let mut inputs = base.clone();
+            change(&mut inputs);
+            assert_ne!(inputs.key(), base.key(), "{what}");
+        }
+        let mut unrelated = base.clone();
+        unrelated.state.show_fps = true;
+        unrelated.state.sidebar_width += 40.0;
+        unrelated.state.recent_commands.push("open-settings".into());
+        assert_eq!(unrelated.key(), base.key(), "window state no card shows");
     }
 
     #[test]

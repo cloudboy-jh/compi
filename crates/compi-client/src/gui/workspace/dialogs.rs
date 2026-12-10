@@ -1,8 +1,8 @@
+use super::motion::{self, RevealFrame};
 use super::settings::settings_group_label;
 use super::*;
 use crate::gui::controls::IconName;
 use compi_protocol::chat::ThreadActivity;
-use gpui::{Animation, AnimationExt, ease_out_quint};
 use gpui_component::ThemeStyled as _;
 
 /// How far a drop-down list slides down as it opens.
@@ -12,49 +12,44 @@ const DROP_DOWN_WIDTH: f32 = 620.0;
 /// Tallest a drop-down list's rows grow.
 const DROP_DOWN_LIST_HEIGHT: f32 = 420.0;
 
-/// How long a closing overlay fades out: as long as every transition, or not at all
-/// with reduced motion.
+/// How long a closing overlay stays drawn: a dialog's exit, the longest, or not at all
+/// with reduced motion. A drop-down's shorter exit is over by then.
 pub(in crate::gui) fn overlay_close_duration() -> Duration {
-    if super::motion::reduced() {
+    if motion::reduced() {
         Duration::ZERO
     } else {
-        super::motion::TRANSITION
+        motion::panel_out().max(motion::overlay_out())
     }
 }
 
 impl CompiApp {
-    /// Fades the overlay in as it opens and out as it closes; a drop-down list also
-    /// slides down a little as it opens. With reduced motion it appears and goes at once.
+    /// Fades the overlay in as it opens and out as it closes, from its first frame on
+    /// screen; a drop-down list (the palette, a switcher) also slides down a little
+    /// as it opens and back as it closes, over an overlay's time, a dialog over a
+    /// panel's. With reduced motion it appears and goes at once.
     pub(super) fn animate_overlay(&self, content: AnyElement, drop_down: bool) -> AnyElement {
-        let wrapper = div().absolute().inset_0().child(content);
-        if let Some(started) = self.overlay_closing_since {
-            let duration = overlay_close_duration().as_secs_f32();
-            let progress = if duration > 0.0 {
-                started.elapsed().as_secs_f32() / duration
-            } else {
-                1.0
-            };
-            return wrapper
-                .opacity(1.0 - ease_out_quint()(progress.clamp(0.0, 1.0)))
-                .into_any_element();
-        }
-        if super::motion::reduced() {
-            return wrapper.into_any_element();
-        }
-        wrapper
-            .with_animation(
-                ("overlay-open", self.overlay_generation as usize),
-                Animation::new(super::motion::TRANSITION).with_easing(ease_out_quint()),
-                move |element, progress| {
-                    let element = element.opacity(progress);
-                    if drop_down {
-                        element.top(ui_rems(DROP_DOWN_SLIDE * (progress - 1.0)))
-                    } else {
-                        element
-                    }
-                },
-            )
-            .into_any_element()
+        let timing = if drop_down {
+            motion::OVERLAY
+        } else {
+            motion::PANEL
+        };
+        motion::reveal(
+            ("overlay", self.overlay_generation as usize),
+            self.overlay_closing_since.is_none(),
+            timing,
+            div().absolute().inset_0().child(content),
+            move |wrapper, frame: RevealFrame| {
+                let wrapper = wrapper.opacity(frame.progress);
+                if drop_down {
+                    wrapper
+                        .top(ui_rems(DROP_DOWN_SLIDE * (frame.progress - 1.0)))
+                        .into_any_element()
+                } else {
+                    wrapper.into_any_element()
+                }
+            },
+        )
+        .into_any_element()
     }
 
     /// The overlay's choices under their group headings, at most `max_height` tall.
@@ -162,6 +157,7 @@ impl CompiApp {
             };
             let row = div()
                 .id(("command-choice", index))
+                .relative()
                 .mx_1()
                 .min_h(ui_rems(HEIGHT_ROW))
                 .px_2()
@@ -172,8 +168,16 @@ impl CompiApp {
                 .items_start()
                 .gap_2()
                 .rounded(ui_rems(RADIUS_CONTROL))
-                // The keyboard's row is the list's pick: filled, as a menu's is.
-                .when(selected, |row| row.bg(color(colors.selected)))
+                .child({
+                    // The keyboard's row is the list's pick: filled, as a menu's is.
+                    let (rest, hover) = if selected {
+                        (colors.selected, colors.selected)
+                    } else {
+                        (controls::CLEAR, colors.surface_hover)
+                    };
+                    controls::hover_fill("hover", rest, hover, colors.pressed)
+                        .rounded(ui_rems(RADIUS_CONTROL))
+                })
                 .text_color(color(modal_text_color(
                     if disabled {
                         colors.muted
@@ -183,9 +187,6 @@ impl CompiApp {
                     &colors,
                 )))
                 .cursor_pointer()
-                .when(!selected, |row| {
-                    row.hover(move |style| style.bg(color(colors.surface_hover)))
-                })
                 .on_click(
                     cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                         let _ = event;
@@ -265,14 +266,24 @@ impl CompiApp {
                                                 trailing.child(
                                                     div()
                                                         .id(("thread-delete", index))
+                                                        .relative()
                                                         .p_0p5()
                                                         .rounded(ui_rems(RADIUS_CONTROL))
                                                         .cursor_pointer()
                                                         // Over the row's fill, a step
                                                         // stronger.
-                                                        .hover(move |style| {
-                                                            style.bg(color(colors.pressed))
-                                                        })
+                                                        .child(
+                                                            controls::hover_fill(
+                                                                "hover",
+                                                                controls::CLEAR,
+                                                                colors.pressed,
+                                                                colors.pressed,
+                                                            )
+                                                            .rounded(ui_rems(RADIUS_CONTROL)),
+                                                        )
+                                                        .tooltip_show_delay(
+                                                            controls::tooltip_delay(),
+                                                        )
                                                         .tooltip(controls::tooltip(
                                                             "Delete thread",
                                                             None,
@@ -480,7 +491,16 @@ impl CompiApp {
                         colors.border
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.bg(color(colors.surface_hover)))
+                    .relative()
+                    .child(
+                        controls::hover_fill(
+                            "hover",
+                            controls::CLEAR,
+                            colors.surface_hover,
+                            colors.pressed,
+                        )
+                        .rounded(ui_rems(RADIUS_CARD - 1.0)),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.choose_new_tab(new_tab, cx);
                     }))
@@ -1248,10 +1268,20 @@ impl CompiApp {
                             chip.child(
                                 div()
                                     .id("palette-scope-clear")
+                                    .relative()
                                     .p_0p5()
                                     .rounded(ui_rems(RADIUS_CONTROL))
                                     .cursor_pointer()
-                                    .hover(move |style| style.bg(color(colors.surface_hover)))
+                                    .child(
+                                        controls::hover_fill(
+                                            "hover",
+                                            controls::CLEAR,
+                                            colors.surface_hover,
+                                            colors.pressed,
+                                        )
+                                        .rounded(ui_rems(RADIUS_CONTROL)),
+                                    )
+                                    .tooltip_show_delay(controls::tooltip_delay())
                                     .tooltip(controls::tooltip(
                                         "Search everything",
                                         None,

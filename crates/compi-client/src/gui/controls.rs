@@ -42,6 +42,7 @@
 //!
 //! [`sync_theme`] completes the Kit theme from Compi's colors before a window draws;
 //! popups take the surface color, its text and the theme's border.
+use super::workspace::motion::{self, Reveal};
 use super::{
     DOT, HEIGHT_CONTROL, HEIGHT_INLINE, HEIGHT_MENU_ROW, ICON_GLYPH, OPACITY_DISABLED, RADIUS_CARD,
     RADIUS_CONTROL, UI_MICRO_TEXT_SIZE, UI_SMALL_TEXT_SIZE, blend_rgb, color, composite_rgb,
@@ -50,10 +51,11 @@ use super::{
 use crate::theme::{SpinnerStyle, ThemeColors};
 use compi_protocol::chat::{AgentMark, ChatHarness};
 use gpui::{
-    Anchor, AnyElement, AnyView, App, AssetSource, ClickEvent, Context, DismissEvent, Div,
+    Anchor, AnyElement, AnyView, App, AssetSource, Bounds, ClickEvent, Context, DismissEvent, Div,
     ElementId, Entity, FocusHandle, Focusable as _, FontWeight, Global, IntoElement, KeyDownEvent,
-    Keystroke, ParentElement, Pixels, Point, RenderOnce, ScrollHandle, SharedString, Stateful,
-    StyleRefinement, Styled, Subscription, Window, anchored, deferred, div, prelude::*, px,
+    Keystroke, MouseButton, ParentElement, Pixels, Point, RenderOnce, ScrollHandle, SharedString,
+    Stateful, StyleRefinement, Styled, Subscription, Window, anchored, canvas, deferred, div,
+    prelude::*, px,
 };
 use gpui_base::actions::Confirm;
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
@@ -61,7 +63,6 @@ use gpui_component::checkbox::Checkbox;
 use gpui_component::kbd::Kbd;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::popover::Popover;
-use gpui_component::switch::Switch;
 use gpui_component::tag::Tag;
 use gpui_component::theme::Theme;
 use gpui_component::tooltip::Tooltip;
@@ -70,7 +71,7 @@ use gpui_component::{
 };
 pub(super) use gpui_kit_assets::IconName;
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -424,6 +425,290 @@ type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 type ToggleHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 type SwitchHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
 
+/// A fully transparent packed color: a ghost control's fill at rest.
+pub(super) const CLEAR: u32 = 0xff00_0000;
+
+/// The element `build` makes, its hover and press tints fading in and out instead of
+/// swapping at once as GPUI's `.hover()` and `.active()` do. `build` runs each frame
+/// with the current [`motion::Tint`] (see [`motion::Tint::mix`]) and makes the element
+/// whose pointer state counts: hovering it, and pressing the primary button on it
+/// until the button comes up anywhere. The tints live with `id` among its siblings
+/// and ask for frames only while they move; with reduced motion they snap. For a row
+/// that only needs its background tinted, [`hover_fill`] is lighter.
+pub(super) fn hover_fade<E: StatefulInteractiveElement + IntoElement + 'static>(
+    id: impl Into<ElementId>,
+    build: impl FnOnce(motion::Tint, &mut Window, &mut App) -> E + 'static,
+) -> HoverFadeElement<E> {
+    HoverFadeElement {
+        id: id.into(),
+        build: Some(Box::new(build)),
+    }
+}
+
+type HoverBuild<E> = Box<dyn FnOnce(motion::Tint, &mut Window, &mut App) -> E>;
+type SharedFade = Rc<RefCell<motion::HoverFade>>;
+
+/// See [`hover_fade`].
+pub(super) struct HoverFadeElement<E> {
+    id: ElementId,
+    build: Option<HoverBuild<E>>,
+}
+
+/// Tells `view` to draw again when `change` moved the fade's pointer state.
+fn fade_changed(changed: bool, view: gpui::EntityId, cx: &mut App) {
+    if changed {
+        cx.notify(view);
+    }
+}
+
+impl<E: StatefulInteractiveElement + IntoElement + 'static> gpui::Element for HoverFadeElement<E> {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, AnyElement) {
+        let fade = window.with_element_state(
+            id.expect("a hover fade has an id"),
+            |fade: Option<SharedFade>, _| {
+                let fade = fade.unwrap_or_default();
+                (fade.clone(), fade)
+            },
+        );
+        let tint = fade.borrow_mut().tint(window);
+        let view = window.current_view();
+        let build = self.build.take().expect("laid out once per frame");
+        let (hover, down, up, out) = (fade.clone(), fade.clone(), fade.clone(), fade);
+        let mut element = build(tint, window, cx)
+            .on_hover(move |hovered, _, cx| {
+                fade_changed(hover.borrow_mut().set_hovered(*hovered), view, cx);
+            })
+            .capture_any_mouse_down(move |event, _, cx| {
+                if event.button == MouseButton::Left {
+                    fade_changed(down.borrow_mut().set_pressed(true), view, cx);
+                }
+            })
+            .capture_any_mouse_up(move |event, _, cx| {
+                if event.button == MouseButton::Left {
+                    fade_changed(up.borrow_mut().set_pressed(false), view, cx);
+                }
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                fade_changed(out.borrow_mut().set_pressed(false), view, cx);
+            })
+            .into_any_element();
+        (element.request_layout(window, cx), element)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>,
+        element: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        element.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>,
+        element: &mut AnyElement,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        element.paint(window, cx);
+    }
+}
+
+impl<E: StatefulInteractiveElement + IntoElement + 'static> IntoElement for HoverFadeElement<E> {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+/// A background that fades between `rest`, `hover` and `pressed` (packed colors) as
+/// the pointer hovers and presses its parent's area: put it first in a `.relative()`
+/// parent, which then needs no `.hover()` or `.active()` fill of its own. It fills the
+/// parent, keeps its tints with `id` among its siblings, takes no pointer events from
+/// what is drawn over it, and asks for frames only while it moves; with reduced motion
+/// it snaps. Round it with [`HoverFill::rounded`].
+pub(super) fn hover_fill(
+    id: impl Into<ElementId>,
+    rest: u32,
+    hover: u32,
+    pressed: u32,
+) -> HoverFill {
+    HoverFill {
+        id: id.into(),
+        fills: [rest, hover, pressed],
+        radius: px(0.0).into(),
+        held: false,
+        inert: false,
+    }
+}
+
+/// See [`hover_fill`].
+pub(super) struct HoverFill {
+    id: ElementId,
+    fills: [u32; 3],
+    radius: gpui::AbsoluteLength,
+    held: bool,
+    inert: bool,
+}
+
+impl HoverFill {
+    /// Rounds its corners to `radius`.
+    pub(super) fn rounded(mut self, radius: impl Into<gpui::AbsoluteLength>) -> Self {
+        self.radius = radius.into();
+        self
+    }
+
+    /// Shows the hover tint while `held` too, as if hovered: a keyboard highlight that
+    /// fades in and out as it moves between rows.
+    pub(super) fn held(mut self, held: bool) -> Self {
+        self.held = held;
+        self
+    }
+
+    /// Ignores the pointer while `inert` (a disabled row, or one whose owner drives its
+    /// highlight through [`HoverFill::held`]): only `held` tints it.
+    pub(super) fn inert(mut self, inert: bool) -> Self {
+        self.inert = inert;
+        self
+    }
+}
+
+impl gpui::Element for HoverFill {
+    type RequestLayoutState = ();
+    type PrepaintState = gpui::Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        let style = gpui::Style {
+            position: gpui::Position::Absolute,
+            inset: gpui::Edges::all(px(0.0).into()),
+            ..Default::default()
+        };
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) -> gpui::Hitbox {
+        window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        hitbox: &mut gpui::Hitbox,
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        let (inert, held) = (self.inert, self.held);
+        let fade = window.with_element_state(
+            id.expect("a hover fill has an id"),
+            |fade: Option<SharedFade>, _| {
+                let fade = fade.unwrap_or_default();
+                (fade.clone(), fade)
+            },
+        );
+        let hovered = held || (!inert && hitbox.is_hovered(window));
+        let tint = {
+            let mut fade = fade.borrow_mut();
+            fade.set_hovered(hovered);
+            if inert {
+                fade.set_pressed(false);
+            }
+            fade.tint(window)
+        };
+        let [rest, hover, pressed] = self.fills;
+        let fill = tint.mix(rest, hover, pressed);
+        if fill & CLEAR != CLEAR {
+            let radius = self.radius.to_pixels(window.rem_size());
+            window.paint_quad(gpui::fill(bounds, color(fill)).corner_radii(radius));
+        }
+        if inert {
+            return;
+        }
+        let view = window.current_view();
+        let hitbox = hitbox.clone();
+        let moved = (fade.clone(), hitbox.clone());
+        window.on_mouse_event(move |_: &gpui::MouseMoveEvent, phase, window, cx| {
+            let (fade, hitbox) = &moved;
+            if phase == gpui::DispatchPhase::Bubble {
+                let hovered = held || hitbox.is_hovered(window);
+                fade_changed(fade.borrow_mut().set_hovered(hovered), view, cx);
+            }
+        });
+        let down = (fade.clone(), hitbox);
+        window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, window, cx| {
+            let (fade, hitbox) = &down;
+            if phase == gpui::DispatchPhase::Capture
+                && event.button == MouseButton::Left
+                && hitbox.is_hovered(window)
+            {
+                fade_changed(fade.borrow_mut().set_pressed(true), view, cx);
+            }
+        });
+        window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, cx| {
+            if phase == gpui::DispatchPhase::Capture && event.button == MouseButton::Left {
+                fade_changed(fade.borrow_mut().set_pressed(false), view, cx);
+            }
+        });
+    }
+}
+
+impl IntoElement for HoverFill {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
 /// A button of the editor surface. Build one with [`icon_button`] or [`text_button`].
 #[derive(IntoElement)]
 pub(super) struct Control {
@@ -612,8 +897,43 @@ impl Control {
 }
 
 impl RenderOnce for Control {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (_, palette) = control_theme(cx);
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        hover_fade(self.id.clone(), move |tint, _, cx| self.render_at(tint, cx))
+    }
+}
+
+impl Control {
+    /// Its fills at rest, hovered and pressed, and its text, as packed colors.
+    fn faces(&self, palette: ControlPalette) -> ([u32; 3], u32) {
+        let (fills, text) = match self.variant {
+            Variant::Ghost if self.quiet => (
+                [CLEAR, palette.ghost_hover, palette.ghost_pressed],
+                palette.quiet_text,
+            ),
+            Variant::Ghost => (
+                [CLEAR, palette.ghost_hover, palette.ghost_pressed],
+                palette.ghost_text,
+            ),
+            Variant::Outline => (palette.outline, palette.outline_text),
+            Variant::Soft => (palette.soft, palette.soft_text),
+            Variant::Primary => (palette.primary, palette.primary_text),
+            Variant::Danger => (palette.danger, palette.danger_text),
+        };
+        if !self.selected {
+            return (fills, text);
+        }
+        // Selected holds its fill: the pointer does not change it.
+        let on = if self.variant == Variant::Ghost {
+            palette.selected
+        } else {
+            fills[2]
+        };
+        ([on; 3], text)
+    }
+
+    /// The control with its hover and press tints at `tint`.
+    fn render_at(self, tint: motion::Tint, cx: &mut App) -> Stateful<Div> {
+        let (colors, palette) = control_theme(cx);
         let size = self.size;
         let mut button = Button::new("control")
             .with_size(if self.variant == Variant::Soft {
@@ -631,47 +951,42 @@ impl RenderOnce for Control {
         if self.selected || self.quiet {
             button = button.toggled(self.selected);
         }
-        button = match self.variant {
-            Variant::Ghost => button.custom(
-                ButtonCustomVariant::new(cx)
-                    .foreground(color(if self.quiet {
-                        palette.quiet_text
-                    } else {
-                        palette.ghost_text
-                    }))
-                    .hover(color(palette.ghost_hover))
-                    .active(color(if self.selected {
-                        palette.selected
-                    } else {
-                        palette.ghost_pressed
-                    })),
-            ),
-            Variant::Outline => button,
-            Variant::Soft => button
+        let (fills, text) = self.faces(palette);
+        button = if self.disabled.is_none() {
+            // Kit swaps its hover and pressed fills at once: every state takes the
+            // faded fill instead, the outline's border drawn in its own color.
+            let fill = color(tint.mix(fills[0], fills[1], fills[2]));
+            let outline = self.variant == Variant::Outline;
+            button
                 .custom(
                     ButtonCustomVariant::new(cx)
-                        .color(color(palette.soft[0]))
-                        .foreground(color(palette.soft_text))
-                        .hover(color(palette.soft[1]))
-                        .active(color(palette.soft[2])),
+                        .color(if outline { color(colors.border) } else { fill })
+                        .foreground(color(text))
+                        .hover(fill)
+                        .active(fill),
                 )
-                // Kit fades custom backgrounds at rest. Keep the enabled fill visible.
-                .when(self.disabled.is_none(), |button| {
-                    button.bg(color(palette.soft[0]))
-                }),
-            Variant::Primary => button.primary(),
-            Variant::Danger => button.danger(),
+                .bg(fill)
+                .when(outline, |button| button.border_1())
+        } else {
+            match self.variant {
+                Variant::Ghost => button.custom(
+                    ButtonCustomVariant::new(cx)
+                        .foreground(color(text))
+                        .active(color(fills[2])),
+                ),
+                Variant::Outline => button,
+                Variant::Soft => button.custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(color(palette.soft[0]))
+                        .foreground(color(text)),
+                ),
+                Variant::Primary => button.primary(),
+                Variant::Danger => button.danger(),
+            }
         };
         // Compi's own spinner, in the label's colour, instead of Kit's: Kit's animates
         // every frame and ignores the chosen style.
-        let spinner_tint = color(match self.variant {
-            Variant::Ghost if self.quiet => palette.quiet_text,
-            Variant::Ghost => palette.ghost_text,
-            Variant::Outline => palette.outline_text,
-            Variant::Soft => palette.soft_text,
-            Variant::Primary => palette.primary_text,
-            Variant::Danger => palette.danger_text,
-        });
+        let spinner_tint = color(text);
         match (self.icon, self.loading) {
             (_, true) => button = button.child(spinner(spinner_tint)),
             (Some(icon), false) => button = button.icon(icon),
@@ -737,7 +1052,9 @@ impl RenderOnce for Control {
             .items_center()
             .child(button)
             .when_some(title, |wrapper, title| {
-                wrapper.tooltip(tooltip(title, detail, key))
+                wrapper
+                    .tooltip_show_delay(tooltip_delay())
+                    .tooltip(tooltip(title, detail, key))
             })
     }
 }
@@ -851,7 +1168,16 @@ impl CheckControl {
 }
 
 impl RenderOnce for CheckControl {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (colors, _) = control_theme(cx);
+        let fill = hover_fill(
+            child_id(&self.id, "hover"),
+            CLEAR,
+            colors.surface_hover,
+            colors.pressed,
+        )
+        .rounded(ui_rems(RADIUS_CONTROL))
+        .inert(self.disabled.is_some());
         let mut check = Checkbox::new("check")
             .label(self.label)
             .checked(self.checked)
@@ -867,14 +1193,18 @@ impl RenderOnce for CheckControl {
         let detail = self.disabled.or(self.detail);
         div()
             .id(self.id)
+            .relative()
             .flex_none()
             .h(ui_rems(self.size.height()))
             .px_1()
             .flex()
             .items_center()
+            .child(fill)
             .child(check)
             .when_some(self.tooltip, |wrapper, title| {
-                wrapper.tooltip(tooltip(title, detail, None))
+                wrapper
+                    .tooltip_show_delay(tooltip_delay())
+                    .tooltip(tooltip(title, detail, None))
             })
     }
 }
@@ -888,8 +1218,9 @@ pub(super) struct SwitchControl {
     on_toggle: Option<SwitchHandler>,
 }
 
-/// Kit's switch, on when `checked`: 28 × 16 px, the accent when on. It has no text of
-/// its own; the row beside it says what it turns on.
+/// An on/off switch on Kit's base switch, on when `checked`: 28 × 16 px, the accent
+/// when on. Its knob slides and its track fades over [`motion::PRESS`]'s time. It has
+/// no text of its own; the row beside it says what it turns on.
 pub(super) fn switch(id: impl Into<ElementId>, checked: bool) -> SwitchControl {
     SwitchControl {
         id: id.into(),
@@ -917,18 +1248,68 @@ impl SwitchControl {
     }
 }
 
+/// The switch's knob travel: the track's width less the knob and its insets.
+const SWITCH_TRAVEL: f32 = 28.0 - 12.0 - 2.0 * 2.0;
+
+/// A switch `level` of the way on (0 off, 1 on): its track color between `off` and
+/// `on` (packed) and how far its knob has travelled from the left.
+fn switch_face(level: f32, off: u32, on: u32) -> (u32, f32) {
+    let level = level.clamp(0.0, 1.0);
+    (motion::fade_rgb(off, on, level), SWITCH_TRAVEL * level)
+}
+
 impl RenderOnce for SwitchControl {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let mut control = Switch::new("switch")
-            .checked(self.checked)
-            .with_size(Size::Small);
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (colors, palette) = control_theme(cx);
+        let checked = self.checked;
+        let focus = window
+            .use_keyed_state(child_id(&self.id, "focus"), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let focused = focus.is_focused(window);
+        let level = window
+            .use_keyed_state(child_id(&self.id, "knob"), cx, |_, _| {
+                Reveal::at(checked, motion::PRESS)
+            })
+            .update(cx, |knob, _| knob.frame(checked, window));
+        let off = blend_rgb(colors.background, colors.foreground, 0.3);
+        let (track, travel) = switch_face(level, off, palette.primary[0]);
+        let radius = px(16.0);
+        let mut control = gpui_base::Switch::new(child_id(&self.id, "switch"))
+            .checked(checked)
+            .track_focus(&focus)
+            .flex()
+            .items_center()
+            .child(
+                gpui_base::SwitchTrack::new(child_id(&self.id, "track"))
+                    .checked(checked)
+                    .w(px(28.0))
+                    .h(px(16.0))
+                    .flex_shrink_0()
+                    .rounded(radius)
+                    .flex()
+                    .items_center()
+                    // A transparent 1 px border the focus ring tints, then 1 px of room.
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .p(px(1.0))
+                    .bg(color(track))
+                    .when(focused, |track| track.focus_ring_style(window, cx))
+                    .child(
+                        gpui_base::SwitchThumb::new(checked)
+                            .rounded(radius)
+                            .size(px(12.0))
+                            .left(px(travel))
+                            .bg(color(palette.primary_text)),
+                    ),
+            );
         if let Some(label) = self.label {
             control = control.accessibility_label(label);
         }
         if let Some(on_toggle) = self.on_toggle {
-            control = control.on_click(move |checked, window, cx| {
+            control = control.on_change(move |checked, _, window, cx| {
                 cx.stop_propagation();
-                on_toggle(checked, window, cx);
+                on_toggle(&checked, window, cx);
             });
         }
         div()
@@ -1330,6 +1711,8 @@ pub(super) fn tooltip(
 thread_local! {
     /// Mouse presses and wheel scrolls so far, in any window.
     static POINTER_PRESSES: Cell<u64> = const { Cell::new(0) };
+    /// How many tooltips show, and when the last one went.
+    static TOOLTIPS: Cell<(usize, Option<Instant>)> = const { Cell::new((0, None)) };
 }
 
 /// Counts a mouse press or wheel scroll; every window's root calls it before the
@@ -1343,16 +1726,89 @@ pub(super) fn note_pointer_press() {
 /// builder and kept while the pointer stays inside that frame's bounds. A click or scroll
 /// in between would bring up a tooltip for what it may have moved or changed, and leave
 /// it there; such a tooltip is empty instead, and the next hover shows a current one.
+/// The tooltip fades in, unless it shows at once ([`tooltip_delay`]).
 pub(super) fn tooltip_until_press(
     build: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let presses = POINTER_PRESSES.get();
     move |window, cx| {
         if POINTER_PRESSES.get() == presses {
-            build(window, cx)
+            let tooltip = build(window, cx);
+            cx.new(|_| TooltipFade::new(tooltip, Instant::now())).into()
         } else {
             cx.new(|_| gpui::EmptyView).into()
         }
+    }
+}
+
+/// GPUI's wait before a tooltip shows.
+const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+/// How long after a tooltip goes the next one still shows at once.
+const TOOLTIP_SKIP_DELAY: Duration = Duration::from_millis(300);
+
+/// Another tooltip shows (`showing` of them), or the last went at `gone` less than
+/// [`TOOLTIP_SKIP_DELAY`] before `now`: the next one shows at once.
+fn tooltips_warm(showing: usize, gone: Option<Instant>, now: Instant) -> bool {
+    showing > 0 || gone.is_some_and(|gone| now.saturating_duration_since(gone) < TOOLTIP_SKIP_DELAY)
+}
+
+/// The wait before a trigger's tooltip shows: none while another tooltip shows or has
+/// just gone, so moving along a row of buttons shows each at once and unfaded; GPUI's
+/// half second otherwise. Give it to `tooltip_show_delay` beside each `tooltip`: GPUI
+/// takes the wait as the trigger is drawn.
+pub(super) fn tooltip_delay() -> Duration {
+    let (showing, gone) = TOOLTIPS.get();
+    if tooltips_warm(showing, gone, Instant::now()) {
+        Duration::ZERO
+    } else {
+        TOOLTIP_DELAY
+    }
+}
+
+/// A tooltip that fades in over [`motion::overlay_in()`] once its wait is over, or shows
+/// at once when another tooltip showed just before it. It counts itself among the
+/// tooltips showing while it lives.
+struct TooltipFade {
+    tooltip: AnyView,
+    instant: bool,
+}
+
+impl TooltipFade {
+    fn new(tooltip: AnyView, now: Instant) -> Self {
+        let (showing, gone) = TOOLTIPS.get();
+        TOOLTIPS.set((showing + 1, gone));
+        Self {
+            tooltip,
+            instant: tooltips_warm(showing, gone, now),
+        }
+    }
+}
+
+impl Drop for TooltipFade {
+    fn drop(&mut self) {
+        let (showing, _) = TOOLTIPS.get();
+        TOOLTIPS.set((showing.saturating_sub(1), Some(Instant::now())));
+    }
+}
+
+impl gpui::Render for TooltipFade {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if self.instant {
+            return div().child(self.tooltip.clone()).into_any_element();
+        }
+        motion::reveal(
+            "tooltip",
+            true,
+            motion::OVERLAY,
+            self.tooltip.clone(),
+            |tooltip, frame| {
+                div()
+                    .opacity(frame.progress)
+                    .child(tooltip)
+                    .into_any_element()
+            },
+        )
+        .into_any_element()
     }
 }
 
@@ -1461,6 +1917,8 @@ type PickHandler = Rc<dyn Fn(&usize, &mut Window, &mut App)>;
 #[derive(IntoElement)]
 struct Trigger {
     element: AnyElement,
+    /// The popup fading out after Kit closed it, drawn from here (see [`popup_ghost`]).
+    ghost: Option<AnyElement>,
     open: bool,
 }
 
@@ -1477,7 +1935,8 @@ impl Selectable for Trigger {
 
 impl RenderOnce for Trigger {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        self.element
+        // A block inside Kit's block trigger box lays the trigger out as before.
+        div().child(self.element).children(self.ghost)
     }
 }
 
@@ -1495,11 +1954,122 @@ fn popup_focus(id: &ElementId, window: &mut Window, cx: &mut App) -> FocusHandle
         .clone()
 }
 
+/// A popup's motion beside Kit's popover state: its [`Reveal`], whether it was open
+/// last frame, and where its surface rests (window coordinates) for drawing it while
+/// it fades out after Kit has closed it.
+struct PopupMotion {
+    reveal: Reveal,
+    open: bool,
+    bounds: Option<Bounds<Pixels>>,
+}
+
+/// What a popup draws this frame.
+struct PopupFrame {
+    motion: Rc<RefCell<PopupMotion>>,
+    /// 0 hidden to 1 shown.
+    progress: f32,
+    /// Where it sits against where it rests: it grows from its anchor.
+    shift: Point<Pixels>,
+    /// It opened this frame.
+    opened: bool,
+    /// Closed but still fading out from where it rested.
+    ghost: Option<Bounds<Pixels>>,
+}
+
+/// `id`'s popup motion for a frame in which it is `open` or not, growing from its
+/// `anchor` corner.
+fn popup_frame(
+    id: &ElementId,
+    open: bool,
+    anchor: Anchor,
+    window: &mut Window,
+    cx: &mut App,
+) -> PopupFrame {
+    let motion = window
+        .use_keyed_state(child_id(id, "motion"), cx, |_, _| {
+            Rc::new(RefCell::new(PopupMotion {
+                reveal: Reveal::hidden(motion::OVERLAY),
+                open: false,
+                bounds: None,
+            }))
+        })
+        .read(cx)
+        .clone();
+    let (progress, shift, opened, ghost) = {
+        let mut state = motion.borrow_mut();
+        let opened = open && !state.open;
+        state.open = open;
+        let progress = state.reveal.frame(open, window);
+        let shift = state.bounds.map_or_else(Point::default, |bounds| {
+            motion::grow_offset(anchor, bounds.size, progress)
+        });
+        let fading = !open && state.reveal.visible_at(Instant::now());
+        (progress, shift, opened, state.bounds.filter(|_| fading))
+    };
+    PopupFrame {
+        motion,
+        progress,
+        shift,
+        opened,
+        ghost,
+    }
+}
+
+/// Kit's popover surface at `frame`: faded, moved as it grows from `anchor`, and
+/// measured where it rests for its fade out.
+fn animate_popover(popover: Popover, frame: &PopupFrame, anchor: Anchor, rem: Pixels) -> Popover {
+    // Kit insets its surface by a quarter rem from the trigger side.
+    let inset = rem * 0.25;
+    let (shift, motion) = (frame.shift, frame.motion.clone());
+    let popover = popover.opacity(frame.progress).left(shift.x);
+    let popover = match anchor {
+        Anchor::BottomLeft | Anchor::BottomCenter | Anchor::BottomRight => {
+            popover.bottom(inset - shift.y)
+        }
+        _ => popover.top(inset + shift.y),
+    };
+    popover.child(
+        canvas(
+            move |bounds, _, _| {
+                motion.borrow_mut().bounds = Some(Bounds::new(bounds.origin - shift, bounds.size));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full(),
+    )
+}
+
+/// A closed popup's `surface`, fading out over where it rested (`bounds`) at `frame`.
+/// It takes no clicks while it goes: a click on it lands nowhere.
+fn popup_ghost(
+    bounds: Bounds<Pixels>,
+    frame: &PopupFrame,
+    surface: impl IntoElement,
+) -> AnyElement {
+    deferred(
+        anchored().position(bounds.origin + frame.shift).child(
+            div()
+                .relative()
+                .w(bounds.size.width)
+                .opacity(frame.progress)
+                .child(surface)
+                .child(div().absolute().inset_0().occlude()),
+        ),
+    )
+    .with_priority(gpui_base::POPUP_PRIORITY)
+    .into_any_element()
+}
+
 /// Kit's popover under `trigger`, controlled by `open`: a click on the trigger, a
-/// click outside and Escape report the new state through `on_open_change`.
+/// click outside and Escape report the new state through `on_open_change`. `ghost` is
+/// the popup fading out after it closed.
 fn kit_popover(
     id: ElementId,
     trigger: AnyElement,
+    ghost: Option<AnyElement>,
     open: bool,
     anchor: Anchor,
     on_open_change: Option<OpenHandler>,
@@ -1509,6 +2079,7 @@ fn kit_popover(
         .open(open)
         .trigger(Trigger {
             element: trigger,
+            ghost,
             open,
         })
         .when_some(on_open_change, |popover, handler| {
@@ -1620,7 +2191,8 @@ impl PopoverControl {
         self
     }
 
-    /// What the popover shows; built only while it is open.
+    /// What the popover shows. Built only while it is open, it snaps shut; given while
+    /// it fades out after closing too, it goes with an overlay's exit.
     pub(super) fn content(mut self, content: impl IntoElement) -> Self {
         self.content = Some(content.into_any_element());
         self
@@ -1631,10 +2203,29 @@ impl RenderOnce for PopoverControl {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let focus = popup_focus(&self.id, window, cx);
         let rem = window.rem_size();
-        let content = self.content.filter(|_| self.open);
+        let frame = popup_frame(&self.id, self.open, self.anchor, window, cx);
+        let content = self.content.map(|content| at_rem(rem, content));
+        let (content, ghost) = if self.open {
+            (content, None)
+        } else {
+            let ghost = content.zip(frame.ghost).map(|(content, bounds)| {
+                popup_ghost(
+                    bounds,
+                    &frame,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .popover_style(cx)
+                        .p_3()
+                        .child(div().child(content)),
+                )
+            });
+            (None, ghost)
+        };
         kit_popover(
             self.id,
             self.trigger,
+            ghost,
             self.open,
             self.anchor,
             self.on_open_change,
@@ -1645,7 +2236,8 @@ impl RenderOnce for PopoverControl {
             popover.trigger_style(StyleRefinement::default().w_full())
         })
         .when_some(content, |popover, content| {
-            popover.child(popup_keys(&focus, self.on_key).child(at_rem(rem, content)))
+            animate_popover(popover, &frame, self.anchor, rem)
+                .child(popup_keys(&focus, self.on_key).child(content))
         })
     }
 }
@@ -1869,8 +2461,17 @@ impl RenderOnce for Select {
         let focus = popup_focus(&self.id, window, cx);
         let current = self.selected.and_then(|index| self.options.get(index));
         let ring = self.open || self.focused;
+        let fill = hover_fill(
+            child_id(&self.id, "hover"),
+            palette.outline[0],
+            palette.outline[1],
+            palette.outline[1],
+        )
+        .rounded(ui_rems(RADIUS_CONTROL - 1.0));
         let trigger =
             div()
+                .id(child_id(&self.id, "trigger"))
+                .relative()
                 .when(self.full_width, |trigger| trigger.w_full())
                 .when(!self.full_width, |trigger| {
                     trigger.flex_none().max_w(ui_rems(POPUP_MAX_WIDTH))
@@ -1883,8 +2484,7 @@ impl RenderOnce for Select {
                 .rounded(ui_rems(RADIUS_CONTROL))
                 .border_1()
                 .border_color(color(if ring { colors.accent } else { colors.border }))
-                .bg(color(palette.outline[0]))
-                .hover(move |style| style.bg(color(palette.outline[1])))
+                .child(fill)
                 .cursor_pointer()
                 .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                 .text_color(color(palette.outline_text))
@@ -1910,12 +2510,21 @@ impl RenderOnce for Select {
                 .child(glyph(IconName::ChevronDown, color(palette.outline_text)))
                 .into_any_element();
         let rem = window.rem_size();
-        let content = self
-            .open
+        let frame = popup_frame(&self.id, self.open, self.anchor, window, cx);
+        let list = (self.open || frame.ghost.is_some())
             .then(|| at_rem(rem, self.render_list(&focus, palette, window, cx)));
+        let (content, ghost) = match (self.open, list, frame.ghost) {
+            (true, list, _) => (list, None),
+            (false, Some(list), Some(bounds)) => {
+                let surface = div().flex().flex_col().popover_style(cx).p_1().child(list);
+                (None, Some(popup_ghost(bounds, &frame, surface)))
+            }
+            (false, _, _) => (None, None),
+        };
         kit_popover(
             self.id,
             trigger,
+            ghost,
             self.open,
             self.anchor,
             self.on_open_change,
@@ -1925,7 +2534,9 @@ impl RenderOnce for Select {
         .when(self.full_width, |popover| {
             popover.trigger_style(StyleRefinement::default().w_full())
         })
-        .when_some(content, |popover, content| popover.child(content))
+        .when_some(content, |popover, content| {
+            animate_popover(popover, &frame, self.anchor, rem).child(content)
+        })
     }
 }
 
@@ -2074,24 +2685,32 @@ impl Select {
                 .flex()
                 .items_center()
                 .gap_2()
+                .relative()
                 .rounded(ui_rems(RADIUS_CONTROL))
                 .when(option.disabled, |row| row.opacity(OPACITY_DISABLED))
                 .when(!option.disabled, |row| {
-                    row.when(index == highlight, |row| row.bg(color(palette.selected)))
-                        .cursor_pointer()
-                        .on_mouse_move(move |_, _, cx| {
-                            if list.read(cx).highlight == index {
-                                return;
-                            }
-                            list.update(cx, |list, cx| {
-                                list.highlight = index;
-                                cx.notify();
-                            });
-                        })
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            pick(&index, window, cx);
-                        })
+                    // The highlight follows the pointer (below) and the keys, fading as
+                    // it moves; the pointer alone does not tint a row.
+                    row.child(
+                        hover_fill("hover", CLEAR, palette.selected, palette.selected)
+                            .rounded(ui_rems(RADIUS_CONTROL))
+                            .held(index == highlight)
+                            .inert(true),
+                    )
+                    .cursor_pointer()
+                    .on_mouse_move(move |_, _, cx| {
+                        if list.read(cx).highlight == index {
+                            return;
+                        }
+                        list.update(cx, |list, cx| {
+                            list.highlight = index;
+                            cx.notify();
+                        });
+                    })
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        pick(&index, window, cx);
+                    })
                 })
                 .child(
                     div()
@@ -2207,6 +2826,8 @@ pub(super) struct MenuItem {
     checked: bool,
     /// A colour dot before the label.
     swatch: Option<gpui::Hsla>,
+    /// An icon before the label.
+    icon: Option<IconName>,
     on_select: ClickHandler,
 }
 
@@ -2222,6 +2843,7 @@ pub(super) fn menu_item(
         disabled: false,
         checked: false,
         swatch: None,
+        icon: None,
         on_select: Rc::new(on_select),
     }
 }
@@ -2241,6 +2863,12 @@ impl MenuItem {
     /// Shows `swatch` as a dot before the label.
     pub(super) fn swatch(mut self, swatch: gpui::Hsla) -> Self {
         self.swatch = Some(swatch);
+        self
+    }
+
+    /// Shows `icon` before the label.
+    pub(super) fn icon(mut self, icon: IconName) -> Self {
+        self.icon = Some(icon);
         self
     }
 
@@ -2318,6 +2946,10 @@ fn popup_menu_item(item: &MenuItem) -> PopupMenuItem {
         })
     };
     let on_select = item.on_select.clone();
+    let row = match item.icon {
+        Some(icon) => row.icon(Icon::new(icon)),
+        None => row,
+    };
     row.disabled(item.disabled)
         .checked(item.checked)
         .on_click(move |event, window, cx| on_select(event, window, cx))
@@ -2428,7 +3060,7 @@ impl Menu {
     }
 }
 
-/// The menu an open [`Menu`] shows; built when it opens, dropped when it closes.
+/// The menu an open [`Menu`] shows; built when it opens, dropped once it has faded out.
 #[derive(Default)]
 struct MenuState {
     menu: Option<Entity<PopupMenu>>,
@@ -2438,21 +3070,34 @@ impl RenderOnce for Menu {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state =
             window.use_keyed_state(child_id(&self.id, "menu"), cx, |_, _| MenuState::default());
-        if !self.open {
+        let rem = window.rem_size();
+        let frame = popup_frame(&self.id, self.open, self.anchor, window, cx);
+        // Opened again while the last one fades, it builds a fresh menu with the
+        // keyboard; gone, it lets its menu go.
+        if frame.opened || (!self.open && frame.ghost.is_none()) {
             state.update(cx, |state, _| state.menu = None);
         }
+        let ghost = frame
+            .ghost
+            .filter(|_| !self.open)
+            .zip(state.read(cx).menu.clone())
+            .map(|(bounds, menu)| popup_ghost(bounds, &frame, div().child(menu)));
         let entries = self.entries;
-        kit_popover(
+        let popover = kit_popover(
             self.id,
             self.trigger,
+            ghost,
             self.open,
             self.anchor,
             self.on_open_change,
         )
         // The menu draws its own surface and closes itself on a click outside.
         .appearance(false)
-        .overlay_closable(false)
-        .content(move |_, window, cx| {
+        .overlay_closable(false);
+        if !self.open {
+            return popover;
+        }
+        animate_popover(popover, &frame, self.anchor, rem).content(move |_, window, cx| {
             let menu = match state.read(cx).menu.clone() {
                 Some(menu) => menu,
                 None => {
@@ -2483,13 +3128,16 @@ impl RenderOnce for Menu {
 }
 
 /// A menu at a point: what a right-click or a pane's grip opens. Its owner keeps it
-/// while it is open and draws it with [`ContextMenu::render`]; build one with
-/// [`context_menu`].
+/// while it is open and, after [`ContextMenu::close`], while it fades out, and draws it
+/// with [`ContextMenu::render`]; build one with [`context_menu`].
 pub(super) struct ContextMenu {
     position: Point<Pixels>,
     anchor: Anchor,
     menu: Entity<PopupMenu>,
     _dismissed: Subscription,
+    /// How far it is shown, and its size, for growing from its anchor corner.
+    motion: Rc<Cell<(Reveal, Option<gpui::Size<Pixels>>)>>,
+    closing: bool,
 }
 
 /// Kit's popup menu of `entries` with its `anchor` corner at `position` (window
@@ -2526,6 +3174,8 @@ pub(super) fn context_menu<V: 'static>(
         anchor,
         menu,
         _dismissed: dismissed,
+        motion: Rc::new(Cell::new((Reveal::hidden(motion::OVERLAY), None))),
+        closing: false,
     }
 }
 
@@ -2536,8 +3186,21 @@ impl ContextMenu {
         &self.menu == menu
     }
 
-    /// The open menu, over everything else in the window.
-    pub(super) fn render(&self) -> AnyElement {
+    /// Starts its fade out; its owner drops it after [`motion::overlay_out()`].
+    pub(super) fn close(&mut self) {
+        self.closing = true;
+    }
+
+    /// The menu, over everything else in the window: growing from its anchor corner
+    /// as it opens, fading out (taking no clicks) once closed.
+    pub(super) fn render(&self, window: &Window) -> AnyElement {
+        let (mut reveal, size) = self.motion.get();
+        let progress = reveal.frame(!self.closing, window);
+        self.motion.set((reveal, size));
+        let shift = size.map_or_else(Point::default, |size| {
+            motion::grow_offset(self.anchor, size, progress)
+        });
+        let measured = self.motion.clone();
         deferred(
             anchored()
                 .position(self.position)
@@ -2545,8 +3208,28 @@ impl ContextMenu {
                 .snap_to_window_with_margin(px(8.0))
                 .child(
                     div()
+                        .relative()
+                        .left(shift.x)
+                        .top(shift.y)
+                        .opacity(progress)
                         .on_key_down(|_, _, cx| cx.stop_propagation())
-                        .child(self.menu.clone()),
+                        .child(self.menu.clone())
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    let (reveal, _) = measured.get();
+                                    measured.set((reveal, Some(bounds.size)));
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        )
+                        .when(self.closing, |menu| {
+                            menu.child(div().absolute().inset_0().occlude())
+                        }),
                 ),
         )
         .with_priority(gpui_base::POPUP_PRIORITY)
@@ -2579,9 +3262,15 @@ pub(super) fn menu_row(
 ) -> Stateful<Div> {
     let (colors, palette) = control_theme(cx);
     let theme = cx.theme();
-    let (lit, lit_text) = (color(colors.selected), color(palette.popup_text));
+    let id = id.into();
+    let lit = colors.selected;
+    // The fill fades in as the pointer comes over the row or the keys highlight it.
+    let fill = hover_fill(child_id(&id, "hover"), CLEAR, lit, lit)
+        .rounded(ui_rems(RADIUS_CONTROL))
+        .held(highlighted);
     div()
         .id(id)
+        .relative()
         .min_h(ui_rems(HEIGHT_MENU_ROW))
         .px_2()
         .flex()
@@ -2591,12 +3280,9 @@ pub(super) fn menu_row(
         .text_color(if disabled {
             theme.muted_foreground
         } else {
-            theme.popover_foreground
+            color(palette.popup_text)
         })
-        .when(!disabled, |row| {
-            row.hover(move |style| style.bg(lit).text_color(lit_text))
-                .when(highlighted, |row| row.bg(lit).text_color(lit_text))
-        })
+        .when(!disabled, |row| row.child(fill))
 }
 
 /// A line between groups of menu rows.
@@ -2721,6 +3407,15 @@ mod tests {
     }
 
     #[test]
+    fn a_tooltip_shows_at_once_while_another_shows_or_just_went() {
+        let now = Instant::now();
+        assert!(!tooltips_warm(0, None, now));
+        assert!(tooltips_warm(1, None, now));
+        assert!(tooltips_warm(0, Some(now), now + TOOLTIP_SKIP_DELAY / 2));
+        assert!(!tooltips_warm(0, Some(now), now + TOOLTIP_SKIP_DELAY));
+    }
+
+    #[test]
     fn unavailable_choices_are_skipped_by_arrows_and_typing() {
         let options = [
             select_option("Alpha").disabled_because("Not installed"),
@@ -2799,5 +3494,41 @@ mod tests {
                 "{path} is not bundled"
             );
         }
+    }
+
+    #[test]
+    fn a_switch_knob_slides_and_its_track_fades_turning_back_without_a_jump() {
+        let (off, on) = (0x0040_4040, 0x0000_80ff);
+        assert_eq!(switch_face(0.0, off, on), (off, 0.0));
+        assert_eq!(switch_face(1.0, off, on), (on, SWITCH_TRAVEL));
+        let start = Instant::now();
+        // Drawn on or off, it starts there: no slide as it first appears.
+        assert_eq!(
+            Reveal::at(true, motion::PRESS).frame_at(true, start, false),
+            1.0
+        );
+        let mut knob = Reveal::at(false, motion::PRESS);
+        assert_eq!(knob.frame_at(false, start, false), 0.0);
+        // Turned on: it holds for the frame that asked, then slides, easing out.
+        assert_eq!(knob.frame_at(true, start, false), 0.0);
+        assert_eq!(knob.frame_at(true, start, false), 0.0);
+        let partway = start + motion::PRESS.enter() / 3;
+        let level = knob.frame_at(true, partway, false);
+        assert!(level > 1.0 / 3.0 && level < 1.0, "eases out: {level}");
+        let (track, travel) = switch_face(level, off, on);
+        assert!(travel > 0.0 && travel < SWITCH_TRAVEL);
+        assert!(track != off && track != on);
+        // Turned off again mid-slide: it heads back from where it is.
+        assert_eq!(knob.frame_at(false, partway, false), level);
+        let back = knob.frame_at(false, partway + motion::PRESS.exit() / 2, false);
+        assert!(back < level && back > 0.0);
+        let end = partway + motion::PRESS.exit();
+        assert_eq!(
+            switch_face(knob.frame_at(false, end, false), off, on),
+            (off, 0.0)
+        );
+        // With reduced motion it is where it belongs at once.
+        let mut snapped = Reveal::at(false, motion::PRESS);
+        assert_eq!(snapped.frame_at(true, start, true), 1.0);
     }
 }

@@ -188,6 +188,15 @@ impl ChatHub {
         self.get(id)?.remove_queued(queued)
     }
 
+    pub fn send_queued(&self, id: &str) -> Result<(), String> {
+        self.get(id)?.send_held()
+    }
+
+    pub fn clear_queued(&self, id: &str) -> Result<(), String> {
+        self.get(id)?.lock().clear_queued();
+        Ok(())
+    }
+
     pub fn edit_queued(&self, id: &str, queued: u64, text: String) -> Result<(), String> {
         self.get(id)?.lock().edit_queued(queued, text)
     }
@@ -978,9 +987,6 @@ struct Inner {
     /// Prompts for after the running turn, in order, by ID; `state.queued` shows them.
     queue: VecDeque<(u64, Prompt)>,
     next_queued: u64,
-    /// A turn that did not end on its own holds the queue until a prompt is sent or
-    /// queued.
-    queue_held: bool,
     /// Tool call IDs to their transcript entries.
     tools: HashMap<String, usize>,
     /// Entries of the tool calls whose sub-agents ran since none did; once none of them
@@ -1411,7 +1417,7 @@ impl Chat {
                 return Err(format!("at most {MAX_CHAT_QUEUED} prompts wait at once"));
             }
             inner.enqueue(prompt, false);
-            inner.queue_held = false;
+            inner.hold_queue(false);
             inner.send_queued();
         }
         Ok(())
@@ -1424,6 +1430,21 @@ impl Chat {
         };
         inner.queue.remove(index);
         inner.publish_queue();
+        Ok(())
+    }
+
+    /// Sends the queue a stopped turn holds: its first prompt now, the rest after it.
+    fn send_held(&self) -> Result<(), String> {
+        let mut inner = self.lock();
+        if inner.queue.is_empty() {
+            return Err("nothing is queued".into());
+        }
+        self.ready(&inner)?;
+        if let Some(message) = inner.model_refusal() {
+            return Err(message.to_owned());
+        }
+        inner.hold_queue(false);
+        inner.send_queued();
         Ok(())
     }
 
@@ -1560,7 +1581,7 @@ impl Chat {
         inner.agents_watched = None;
         inner.unseen = None;
         inner.prompted_with = None;
-        inner.queue_held = false;
+        inner.hold_queue(false);
         if !inner.queue.is_empty() {
             inner.queue.clear();
             inner.publish_queue();
@@ -2010,7 +2031,6 @@ impl Inner {
                 self.agents_watched = None;
                 self.agents_offset = 0;
                 self.queue.clear();
-                self.queue_held = false;
                 self.unseen = None;
                 self.prompted_with = None;
                 self.skip_replay = false;
@@ -2191,7 +2211,7 @@ impl Inner {
         self.push_prompt(&prompt);
         let since_ms = now_ms();
         self.activity_ms = since_ms;
-        self.queue_held = false;
+        self.hold_queue(false);
         self.emit(ChatEvent::Status {
             status: ChatStatus::Working { since_ms },
         });
@@ -2239,7 +2259,7 @@ impl Inner {
                 status: ChatStatus::Ready,
             });
         }
-        self.queue_held = stop != "end_turn";
+        self.hold_queue(stop != "end_turn");
         self.name_branch(true);
         self.send_queued();
     }
@@ -2377,10 +2397,26 @@ impl Inner {
         self.emit(ChatEvent::Queued { queued });
     }
 
+    /// Holds the queue, or lets it go; watchers see which (`ChatState::queue_held`).
+    fn hold_queue(&mut self, held: bool) {
+        if self.state.queue_held != held {
+            self.emit(ChatEvent::QueueHeld { held });
+        }
+    }
+
+    /// Drops every queued prompt; nothing is left to hold.
+    fn clear_queued(&mut self) {
+        self.hold_queue(false);
+        if !self.queue.is_empty() {
+            self.queue.clear();
+            self.publish_queue();
+        }
+    }
+
     /// Sends the first queued prompt when the chat waits for one and the queue is not
     /// held.
     fn send_queued(&mut self) {
-        if self.queue_held || !matches!(self.state.status, ChatStatus::Ready) {
+        if self.state.queue_held || !matches!(self.state.status, ChatStatus::Ready) {
             return;
         }
         if !self.has_session() || self.model_refusal().is_some() {
@@ -3904,13 +3940,14 @@ mod tests {
 
         // A stopped turn holds the queue.
         ready(&mut inner);
-        inner.queue_held = true;
+        inner.hold_queue(true);
         inner.send_queued();
         assert_eq!(inner.state.queued.len(), 2);
 
         // The next prompt goes first; the queue follows it, oldest first.
         inner.start_prompt(prompt("next"));
         assert_eq!(last_user(&inner).as_deref(), Some("next"));
+        assert!(!inner.state.queue_held, "the next prompt lets the queue go");
         ready(&mut inner);
         inner.send_queued();
         assert_eq!(last_user(&inner).as_deref(), Some("one"));
@@ -4241,6 +4278,64 @@ mod tests {
             })
             .collect();
         assert_eq!(users, ["first", "second"]);
+    }
+
+    #[test]
+    fn a_stopped_turn_holds_the_queue_until_send_now_or_clear() {
+        let chat = provider_chat("held-queue");
+        let stop = |chat: &Chat| {
+            chat.lock()
+                .prompt_ended(Ok(json!({ "stopReason": "cancelled" })));
+        };
+        let queued = |chat: &Chat| -> Vec<String> {
+            let inner = chat.lock();
+            inner
+                .state
+                .queued
+                .iter()
+                .map(|queued| queued.text.clone())
+                .collect()
+        };
+        chat.send(text_prompt("first"), ChatDelivery::Prompt)
+            .unwrap();
+        assert!(chat.send_held().is_err(), "nothing is queued yet");
+        chat.send(text_prompt("a"), ChatDelivery::Queue).unwrap();
+        chat.send(text_prompt("b"), ChatDelivery::Queue).unwrap();
+        assert!(
+            chat.send_held().is_err(),
+            "a running turn takes no queued prompt"
+        );
+
+        // Stopped: the queue waits, and watchers see that it does.
+        stop(&chat);
+        {
+            let inner = chat.lock();
+            assert!(!inner.state.working());
+            assert!(inner.state.queue_held);
+        }
+        assert_eq!(queued(&chat), ["a", "b"]);
+
+        // Send now: the first goes, the rest follow it.
+        chat.send_held().unwrap();
+        {
+            let inner = chat.lock();
+            assert!(inner.state.working());
+            assert!(!inner.state.queue_held);
+            assert!(matches!(
+                inner.state.entries.last(),
+                Some(ChatEntry::User { text, .. }) if text == "a"
+            ));
+        }
+        assert_eq!(queued(&chat), ["b"]);
+
+        // Clear: nothing is left, nothing is held, and the next end sends nothing.
+        stop(&chat);
+        assert!(chat.lock().state.queue_held);
+        chat.lock().clear_queued();
+        let inner = chat.lock();
+        assert!(inner.state.queued.is_empty());
+        assert!(!inner.state.queue_held);
+        assert!(!inner.state.working());
     }
 
     #[test]

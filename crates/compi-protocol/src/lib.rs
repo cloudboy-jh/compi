@@ -122,7 +122,10 @@ use std::fmt;
 // commits since it was last reviewed with the agent that made them (`ReadReview`,
 // `ReviewRead`), and the point each project was reviewed up to (`MarkReviewed`).
 // Version 48 exports a thread as Markdown (`ExportThread`, answered by `ThreadExported`).
-pub const PROTOCOL_VERSION: u32 = 48;
+// Version 49 shows a queue a stopped turn holds (`ChatState::queue_held`,
+// `ChatEvent::QueueHeld`) and lets a client send it now (`SendQueuedChat`) or drop every
+// queued prompt (`ClearQueuedChat`).
+pub const PROTOCOL_VERSION: u32 = 49;
 pub const CONTROL_FRAME: u8 = 1;
 pub const SCREEN_FRAME: u8 = 2;
 /// A content file of `MAX_CONTENT_FILE_BYTES` stays within this even if JSON escapes every
@@ -594,6 +597,15 @@ pub enum ClientMessage {
         chat: String,
         queued: u64,
         text: String,
+    },
+    /// Sends the queued prompts a stopped turn holds (`ChatState::queue_held`): the first
+    /// now, the rest after it in order.
+    SendQueuedChat {
+        chat: String,
+    },
+    /// Drops every queued prompt before it is sent.
+    ClearQueuedChat {
+        chat: String,
     },
     /// Stops the chat's running turn.
     CancelChat {

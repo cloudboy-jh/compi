@@ -76,6 +76,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     HTCAPTION, PostMessageW, SW_RESTORE, ShowWindowAsync, WM_NCLBUTTONDOWN,
 };
+use workspace::motion::{Tween, ease_out_cubic, wheel_glide};
 use workspace::pane_drag::PaneDrag;
 use workspace::{
     DividerDrag, FloatDrag, FloatLayout, Overlay, Popup, TransferSeed, open_compi_window,
@@ -101,8 +102,11 @@ const TITLEBAR_TRAFFIC_LIGHT_INSET: f32 = 0.0;
 const TITLEBAR_TRAFFIC_LIGHT_INSET: f32 = 78.0;
 const TAB_DRAG_THRESHOLD: f32 = 4.0;
 const TERMINAL_PADDING: f32 = 8.0;
+/// How long the UI handles daemon events at a time before it lets input and drawing in.
 const UI_EVENT_BUDGET: Duration = Duration::from_millis(1);
-const UI_EVENT_YIELD: Duration = Duration::from_micros(8_333);
+/// How long arriving daemon events wait for the next frame to take them before they are
+/// taken without one: a hidden window draws no frames. A 60 Hz frame.
+const UI_EVENT_FRAME_WAIT: Duration = Duration::from_micros(16_667);
 
 /// GPUI's rem in logical pixels; Compi never changes the window's.
 const DEFAULT_REM: f32 = 16.0;
@@ -398,6 +402,7 @@ struct SurfaceView {
     /// When the grid last changed size: a program's reprint for it may follow.
     resized_at: Option<Instant>,
     wheel: input::WheelAccumulator,
+    history_glide: HistoryGlide,
     selection: Option<Selection>,
     selecting: bool,
     mouse_reporting_down: bool,
@@ -592,6 +597,7 @@ impl SurfaceView {
         self.new_lines = 0;
         self.pending_scroll = None;
         self.wheel = input::WheelAccumulator::default();
+        self.history_glide.jump(0);
         self.selecting = false;
         self.mouse_reporting_down = false;
         self.image_cache.clear();
@@ -616,6 +622,80 @@ impl SurfaceView {
             .map(|snapshot| snapshot.scrollback.len())
             .unwrap_or(0)
     }
+}
+
+/// A terminal's history wheel glide. A notch moves the pane's scroll offset the whole
+/// rows it always did, at once, and its rows are drawn easing there over
+/// [`wheel_glide()`]; everything but drawing (selection, copying, search, saved state)
+/// reads the scroll offset.
+#[derive(Clone, Copy, Debug)]
+struct HistoryGlide {
+    /// How many rows further up than `target` the pane is drawn; eases to none.
+    lag: Tween,
+    /// The scroll offset the glide settles on. A pane scrolled anywhere else since
+    /// (by output, a reprint or a jump) is drawn where it is scrolled.
+    target: usize,
+    /// A frame of the glide is on its way.
+    ticking: bool,
+}
+
+impl Default for HistoryGlide {
+    fn default() -> Self {
+        Self {
+            lag: Tween::new(0.0, wheel_glide(), ease_out_cubic),
+            target: 0,
+            ticking: false,
+        }
+    }
+}
+
+impl HistoryGlide {
+    /// How many rows up into the history a pane scrolled `offset` rows up (of `max`)
+    /// is drawn at `now`.
+    fn position(&self, offset: usize, max: usize, now: Instant) -> f32 {
+        if offset != self.target {
+            return offset as f32;
+        }
+        (offset as f32 + self.lag.value_at(now)).clamp(0.0, max as f32)
+    }
+
+    /// The rows of a pane scrolled `offset` rows up are still easing at `now`.
+    fn moving(&self, offset: usize, now: Instant) -> bool {
+        offset == self.target && self.lag.value_at(now) != 0.0
+    }
+
+    /// Scrolls a pane scrolled `offset` rows up `rows` further up (down when
+    /// negative), within its `max` rows of history, and returns its new scroll
+    /// offset. Further notches add to where it is heading, and its rows ease there
+    /// afresh from where they are drawn; `snap` puts them there at once, counting
+    /// from the row drawn nearest.
+    fn push(&mut self, offset: usize, rows: isize, max: usize, now: Instant, snap: bool) -> usize {
+        let drawn = self.position(offset, max, now);
+        let from = if snap { drawn.round() as usize } else { offset };
+        self.target = from.saturating_add_signed(rows).min(max);
+        self.lag
+            .start_at(drawn - self.target as f32, 0.0, now, snap);
+        self.target
+    }
+
+    /// Stops the rows on the row drawn nearest at `now` and returns it as the pane's
+    /// scroll offset.
+    fn stop(&mut self, offset: usize, max: usize, now: Instant) -> usize {
+        self.push(offset, 0, max, now, true)
+    }
+
+    /// Draws the pane at `offset` at once: typing and pasting jump to the live screen.
+    fn jump(&mut self, offset: usize) {
+        self.target = offset;
+        self.lag.start_at(0.0, 0.0, Instant::now(), true);
+    }
+}
+
+/// The whole rows up into the history whose window a pane drawn `position` rows up
+/// shows, and how much of a row it is drawn above that window's top.
+fn drawn_window(position: f32) -> (usize, f32) {
+    let rows_up = position.ceil();
+    (rows_up as usize, rows_up - position)
 }
 enum UiEvent {
     LifecycleLoaded(Result<compi_protocol::LifecycleStatus, String>),
@@ -1006,6 +1086,9 @@ struct CompiApp {
     tab_scroll_handle: ScrollHandle,
     workspace_scroll: ScrollHandle,
     sidebar: workspace::sidebar::SidebarUi,
+    /// The sidebar's and tab strip's cached views, and the draw work skipped while its
+    /// inputs hold; see `workspace::regions`.
+    regions: workspace::regions::Regions,
     sidebar_open: bool,
     whats_new_expanded: bool,
     settings_update_notes_expanded: bool,
@@ -1098,6 +1181,9 @@ struct CompiApp {
     pane_zoom: PaneZoomState,
     layout: Option<WorkspaceLayout>,
     divider_drag: Option<DividerDrag>,
+    /// The pane a close moved the keyboard away from until the daemon answers; a
+    /// refused close gives it back.
+    closing_focus: Option<PaneId>,
     preview_layout: Option<LayoutNode>,
     last_resize: Instant,
     loading_surfaces: bool,
@@ -1226,6 +1312,7 @@ impl CompiApp {
         ) {
             tab.scroll_offset = 0;
             tab.new_lines = 0;
+            tab.history_glide.jump(0);
             tab.pending_scroll = None;
             let latency_id = perf::begin_input_latency();
             if let Some(latency_id) = latency_id {
@@ -1329,6 +1416,7 @@ impl CompiApp {
         tab.scroll_offset = 0;
         tab.new_lines = 0;
         tab.pending_scroll = None;
+        tab.history_glide.jump(0);
         tab.send(ClientMessage::Input {
             data,
             latency_id: None,
@@ -1391,6 +1479,9 @@ impl CompiApp {
             cx.notify();
             return;
         }
+        tab.scroll_offset =
+            tab.history_glide
+                .stop(tab.scroll_offset, tab.max_scroll_offset(), Instant::now());
         let mouse_mode = tab
             .mirror
             .snapshot()
@@ -1612,7 +1703,7 @@ impl CompiApp {
     fn on_terminal_scroll(
         &mut self,
         event: &ScrollWheelEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(point) = self.grid_point(event.position) else {
@@ -1667,22 +1758,54 @@ impl CompiApp {
                 });
             }
             input::WheelRoute::History => {
-                if lines > 0 {
-                    tab.scroll_offset = tab
-                        .scroll_offset
-                        .saturating_add(count)
-                        .min(tab.max_scroll_offset());
-                } else {
-                    tab.scroll_offset = tab.scroll_offset.saturating_sub(count);
-                }
+                // Trackpad deltas already arrive frame by frame; whole rows step
+                // directly, as they do with reduced motion.
+                let snap = event.delta.precise() || workspace::motion::reduced();
+                let now = Instant::now();
+                let max = tab.max_scroll_offset();
+                tab.scroll_offset =
+                    tab.history_glide
+                        .push(tab.scroll_offset, lines, max, now, snap);
                 tab.pending_scroll = None;
                 if tab.scroll_offset == 0 {
                     tab.new_lines = 0;
                 }
-                self.save_state();
+                if !tab.history_glide.moving(tab.scroll_offset, now) {
+                    self.save_state();
+                } else if !tab.history_glide.ticking {
+                    tab.history_glide.ticking = true;
+                    let view_id = tab.id;
+                    cx.on_next_frame(window, move |this, window, cx| {
+                        this.advance_history_glide(view_id, window, cx);
+                    });
+                }
                 cx.notify();
             }
         }
+    }
+
+    /// One frame of a pane's history glide: redraws the pane, and once its rows have
+    /// settled (or it was scrolled elsewhere) saves where it is scrolled.
+    fn advance_history_glide(&mut self, view_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self
+            .surface_views
+            .iter_mut()
+            .find(|view| view.id == view_id)
+        else {
+            return;
+        };
+        cx.notify();
+        if view
+            .history_glide
+            .moving(view.scroll_offset, Instant::now())
+        {
+            cx.on_next_frame(window, move |this, window, cx| {
+                this.advance_history_glide(view_id, window, cx);
+            });
+            return;
+        }
+        view.history_glide.ticking = false;
+        self.save_state();
     }
 }
 
@@ -2000,6 +2123,7 @@ impl EntityInputHandler for CompiApp {
             tab.scroll_offset = 0;
             tab.new_lines = 0;
             tab.pending_scroll = None;
+            tab.history_glide.jump(0);
             tab.send(ClientMessage::Input {
                 data: text.as_bytes().to_vec(),
                 latency_id: None,
@@ -2087,6 +2211,11 @@ struct PaintModel {
     /// updates neither expand nor copy rows.
     visible_rows: Arc<[Row]>,
     base_row: usize,
+    /// While a history glide plays, the row below the window, which the rows' shift
+    /// up brings into view.
+    trailing_row: Option<Row>,
+    /// How much of a row the rows are drawn above the pane's top.
+    row_shift: f32,
     scrollback_len: usize,
     cursor: CursorState,
     alternate_screen: bool,
@@ -2108,14 +2237,39 @@ impl PaintModel {
         focused: bool,
     ) -> Option<Self> {
         let snapshot = tab.mirror.snapshot()?;
-        let (visible_rows, base_row) = if let Some(pending) = &tab.pending_scroll {
-            (pending.rows.clone(), pending.base)
-        } else {
-            tab.mirror.visible_rows(tab.scroll_offset)?
-        };
+        let (visible_rows, base_row, trailing_row, row_shift) =
+            if let Some(pending) = &tab.pending_scroll {
+                (pending.rows.clone(), pending.base, None, 0.0)
+            } else {
+                let position = tab.history_glide.position(
+                    tab.scroll_offset,
+                    snapshot.scrollback.len(),
+                    Instant::now(),
+                );
+                let (rows_up, row_shift) = drawn_window(position);
+                let (rows, base) = tab.mirror.visible_rows(rows_up)?;
+                let trailing = (row_shift > 0.0)
+                    .then(|| {
+                        let index = base + rows.len();
+                        snapshot
+                            .scrollback
+                            .get(index)
+                            .map(|row| row.to_row(usize::from(snapshot.cols)))
+                            .or_else(|| {
+                                snapshot
+                                    .cells
+                                    .get(index - snapshot.scrollback.len())
+                                    .cloned()
+                            })
+                    })
+                    .flatten();
+                (rows, base, trailing, row_shift)
+            };
         Some(Self {
             visible_rows,
             base_row,
+            trailing_row,
+            row_shift,
             scrollback_len: snapshot.scrollback.len(),
             cursor: snapshot.cursor,
             alternate_screen: snapshot.modes.alternate_screen,
@@ -2148,14 +2302,22 @@ impl PaintModel {
 
 fn paint_terminal(bounds: Bounds<Pixels>, model: &PaintModel, window: &mut Window) {
     let paint_started_at = Instant::now();
-    let visible = &model.visible_rows;
+    let rows = || model.visible_rows.iter().chain(model.trailing_row.as_ref());
+    let row_count = model.visible_rows.len() + usize::from(model.trailing_row.is_some());
     let base = model.base_row;
     let typography = &model.typography;
+    // Rows sit on whole device pixels; the pane clips the shifted rows.
+    let scale = window.scale_factor();
+    let shift = px((model.row_shift * typography.cell_height * scale).round() / scale);
+    let grid = Bounds::new(
+        point(bounds.left(), bounds.top() - shift),
+        size(bounds.size.width, bounds.size.height + shift),
+    );
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-        paint_images(bounds, model, base, false, typography, window);
-        for (row_index, row) in visible.iter().enumerate() {
+        paint_images(grid, model, base, false, typography, window);
+        for (row_index, row) in rows().enumerate() {
             paint_row_backgrounds(
-                bounds,
+                grid,
                 row_index,
                 row,
                 typography,
@@ -2165,19 +2327,19 @@ fn paint_terminal(bounds: Bounds<Pixels>, model: &PaintModel, window: &mut Windo
         }
         if let Some(selection) = model.selection {
             paint_selection(
-                bounds,
+                grid,
                 selection,
                 base,
-                visible.len(),
+                row_count,
                 typography,
                 model.theme.terminal(),
                 window,
             );
         }
-        paint_cursor(bounds, model, base, typography, window);
-        for (row_index, row) in visible.iter().enumerate() {
+        paint_cursor(grid, model, base, typography, window);
+        for (row_index, row) in rows().enumerate() {
             paint_row_text(
-                bounds,
+                grid,
                 row_index,
                 row,
                 &model.row_render_cache,
@@ -2186,7 +2348,7 @@ fn paint_terminal(bounds: Bounds<Pixels>, model: &PaintModel, window: &mut Windo
                 window,
             );
         }
-        paint_images(bounds, model, base, true, typography, window);
+        paint_images(grid, model, base, true, typography, window);
     });
     record_paint_metrics(paint_started_at);
 }
@@ -3606,5 +3768,112 @@ mod tests {
         };
         let decoded = decode_kitty_image(&image).unwrap();
         assert_eq!(decoded.as_bytes(0), Some([3, 2, 1, 4].as_slice()));
+    }
+
+    fn after(start: Instant, millis: u64) -> Instant {
+        start + Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn history_notch_glides_its_whole_rows_and_rests_on_the_row() {
+        let start = Instant::now();
+        let mut glide = HistoryGlide::default();
+        let offset = glide.push(10, 3, 100, start, false);
+        assert_eq!(offset, 13);
+        assert_eq!(glide.position(offset, 100, start), 10.0);
+        let midway = glide.position(offset, 100, after(start, 50));
+        assert!(10.0 < midway && midway < 13.0, "{midway}");
+        assert!(glide.moving(offset, after(start, 50)));
+        let end = start + wheel_glide();
+        assert_eq!(glide.position(offset, 100, end), 13.0);
+        assert!(!glide.moving(offset, end));
+        assert_eq!(drawn_window(glide.position(offset, 100, end)), (13, 0.0));
+
+        let offset = glide.push(offset, -3, 100, end, false);
+        assert_eq!(offset, 10);
+        assert_eq!(glide.position(offset, 100, end + wheel_glide()), 10.0);
+    }
+
+    #[test]
+    fn history_notches_add_up_and_ease_on_from_where_they_are_drawn() {
+        let start = Instant::now();
+        let mut glide = HistoryGlide::default();
+        let offset = glide.push(10, 3, 100, start, false);
+        let now = after(start, 40);
+        let drawn = glide.position(offset, 100, now);
+        let offset = glide.push(offset, 3, 100, now, false);
+        assert_eq!(offset, 16);
+        assert!((glide.position(offset, 100, now) - drawn).abs() < 1e-4);
+        assert_eq!(glide.position(offset, 100, now + wheel_glide()), 16.0);
+
+        let now = after(start, 80);
+        let drawn = glide.position(offset, 100, now);
+        let offset = glide.push(offset, -3, 100, now, false);
+        assert_eq!(offset, 13);
+        assert!((glide.position(offset, 100, now) - drawn).abs() < 1e-4);
+        assert_eq!(glide.position(offset, 100, now + wheel_glide()), 13.0);
+    }
+
+    #[test]
+    fn history_glide_stays_within_the_history() {
+        let start = Instant::now();
+        let mut glide = HistoryGlide::default();
+        let offset = glide.push(98, 5, 100, start, false);
+        assert_eq!(offset, 100);
+        for millis in [0, 30, 60, 90, 120, 150] {
+            let drawn = glide.position(offset, 100, after(start, millis));
+            assert!((98.0..=100.0).contains(&drawn), "{drawn}");
+        }
+        let end = start + wheel_glide();
+        assert_eq!(glide.push(offset, 3, 100, end, false), 100);
+        assert!(!glide.moving(100, end));
+
+        let offset = glide.push(2, -5, 100, end, false);
+        assert_eq!(offset, 0);
+        let drawn = glide.position(offset, 100, after(start, 200));
+        assert!((0.0..=2.0).contains(&drawn), "{drawn}");
+        assert_eq!(glide.position(offset, 100, end + wheel_glide()), 0.0);
+    }
+
+    #[test]
+    fn snapped_history_steps_whole_rows_at_once() {
+        let start = Instant::now();
+        let mut glide = HistoryGlide::default();
+        let offset = glide.push(10, 3, 100, start, true);
+        assert_eq!(offset, 13);
+        assert_eq!(glide.position(offset, 100, start), 13.0);
+        assert!(!glide.moving(offset, start));
+
+        // Mid-glide, a snapped step counts from the row drawn nearest.
+        let offset = glide.push(offset, 3, 100, start, false);
+        let now = after(start, 30);
+        let drawn = glide.position(offset, 100, now);
+        let offset = glide.push(offset, 1, 100, now, true);
+        assert_eq!(offset, drawn.round() as usize + 1);
+        assert_eq!(glide.position(offset, 100, now), offset as f32);
+    }
+
+    #[test]
+    fn stopped_or_scrolled_elsewhere_history_rests_on_a_row() {
+        let start = Instant::now();
+        let mut glide = HistoryGlide::default();
+        let offset = glide.push(10, 3, 100, start, false);
+        let now = after(start, 30);
+        let drawn = glide.position(offset, 100, now);
+        let stopped = glide.stop(offset, 100, now);
+        assert_eq!(stopped, drawn.round() as usize);
+        assert_eq!(glide.position(stopped, 100, now), stopped as f32);
+        assert!(!glide.moving(stopped, now));
+
+        let offset = glide.push(stopped, 3, 100, now, false);
+        // Output moved the pane's scroll offset under the glide: drawn where it is.
+        assert_eq!(glide.position(offset + 2, 100, now), (offset + 2) as f32);
+        assert!(!glide.moving(offset + 2, now));
+    }
+
+    #[test]
+    fn drawn_history_window_shows_whole_rows_shifted_up() {
+        assert_eq!(drawn_window(0.0), (0, 0.0));
+        assert_eq!(drawn_window(12.25), (13, 0.75));
     }
 }

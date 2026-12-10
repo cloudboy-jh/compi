@@ -570,7 +570,16 @@ impl CompiApp {
             .gap_2()
             .rounded(px(RADIUS_CONTROL))
             .cursor_pointer()
-            .hover(move |style| style.bg(color(colors.surface_hover)))
+            .relative()
+            .child(
+                controls::hover_fill(
+                    "hover",
+                    controls::CLEAR,
+                    colors.surface_hover,
+                    colors.pressed,
+                )
+                .rounded(px(RADIUS_CONTROL)),
+            )
             .child(self.app_icon(
                 app.map(|app| app.id.as_str()),
                 app.map_or(process.details.name.as_str(), |app| app.name.as_str()),

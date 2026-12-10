@@ -77,6 +77,7 @@ impl CompiApp {
         );
         let close = div()
             .id("whats-new-dismiss")
+            .relative()
             .size(ui_rems(HEIGHT_CONTROL))
             .flex_none()
             .rounded(ui_rems(RADIUS_CONTROL))
@@ -84,7 +85,16 @@ impl CompiApp {
             .items_center()
             .justify_center()
             .text_color(color(colors.muted))
-            .hover(move |style| style.bg(color(colors.surface_hover)).cursor_pointer())
+            .child(
+                controls::hover_fill(
+                    "hover",
+                    controls::CLEAR,
+                    colors.surface_hover,
+                    colors.pressed,
+                )
+                .rounded(ui_rems(RADIUS_CONTROL)),
+            )
+            .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| {
                 this.dismiss_whats_new(window, cx);
@@ -186,6 +196,7 @@ impl CompiApp {
         let colors = *self.colors();
         div()
             .id(id)
+            .relative()
             .h(ui_rems(HEIGHT_CONTROL))
             .px_2()
             .flex()
@@ -193,7 +204,16 @@ impl CompiApp {
             .rounded(ui_rems(RADIUS_CONTROL))
             .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
             .text_color(color(colors.foreground))
-            .hover(move |style| style.bg(color(colors.surface_hover)).cursor_pointer())
+            .child(
+                controls::hover_fill(
+                    "hover",
+                    controls::CLEAR,
+                    colors.surface_hover,
+                    colors.pressed,
+                )
+                .rounded(ui_rems(RADIUS_CONTROL)),
+            )
+            .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(on_click)
             .child(label)

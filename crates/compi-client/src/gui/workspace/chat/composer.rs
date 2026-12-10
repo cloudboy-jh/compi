@@ -1,12 +1,13 @@
 //! Under the transcript: what waits on the reader (a failed harness, a question, a
-//! permission whose tool call is not in the transcript, the turn running), then the
-//! composer with its attachments and its `/` command and `@` file lists, and a row of the
-//! harness's settings, context use and Send or Stop.
+//! permission whose tool call is not in the transcript), the turn's one status line, the
+//! queue, then the composer with its attachments and its `/` command and `@` file lists,
+//! and a row of the harness's settings, context use and Send or Stop.
 use super::*;
 use compi_protocol::chat::{
     ChatCommand, ChatOption, MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES, MAX_CHAT_PROMPT_BYTES,
 };
 use controls::MenuEntry;
+use gpui::{Animation, AnimationExt};
 
 /// Typing pauses this long before a file search.
 const FILE_SEARCH_DELAY: Duration = Duration::from_millis(150);
@@ -940,9 +941,10 @@ impl CompiApp {
         }
     }
 
-    /// Under the transcript: notices, what waits on the reader, the composer and its row,
-    /// then where the chat works; a `draft` names that in its header instead, and a
-    /// failed harness shows here, as a draft has no transcript to show it in.
+    /// Under the transcript: notices, what waits on the reader, the turn's status line,
+    /// the queue, the composer and its row, then where the chat works; a `draft` names
+    /// that in its header instead, and a failed harness shows here, as a draft has no
+    /// transcript to show it in.
     pub(super) fn render_chat_footer(
         &self,
         chat: &ChatContent,
@@ -951,18 +953,11 @@ impl CompiApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let colors = *self.colors();
-        let muted = color(modal_text_color(colors.muted, &colors));
-        let harness = chat.harness.name();
         let state = model.state.as_ref();
         let transcript = state.is_some_and(|state| !state.entries.is_empty());
         let status = state.map(|state| &state.status);
         let failed = match status {
             Some(ChatStatus::Failed { message }) if transcript || draft => Some(message.clone()),
-            _ => None,
-        };
-        let starting = transcript && matches!(status, Some(ChatStatus::Starting));
-        let working = match status {
-            Some(ChatStatus::Working { since_ms }) => Some(*since_ms),
             _ => None,
         };
         // A permission whose tool call is not in the transcript is asked here.
@@ -1002,14 +997,6 @@ impl CompiApp {
             .when_some(model.error.clone(), |footer, error| {
                 footer.child(controls::inline_error(error, colors.background, cx))
             })
-            .when(starting, |footer| {
-                footer.child(
-                    div()
-                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                        .text_color(muted)
-                        .child(format!("Starting {harness}…")),
-                )
-            })
             .when_some(failed, |footer, message| {
                 footer.child(
                     div()
@@ -1021,7 +1008,7 @@ impl CompiApp {
                                 .flex_1()
                                 .min_w_0(),
                         )
-                        .child(self.chat_restart_button(chat, cx)),
+                        .child(self.chat_restart_button(&chat.id, cx)),
                 )
             })
             .children(state.and_then(|state| self.render_chat_providers(chat, state, cx)))
@@ -1038,15 +1025,8 @@ impl CompiApp {
                     footer.child(self.render_chat_question(chat, question, form, cx))
                 },
             )
-            .when_some(working, |footer, since_ms| {
-                footer.child(rows::status_line(
-                    controls::spinner(muted),
-                    format!(
-                        "Working · {}",
-                        duration_label(now_ms().saturating_sub(since_ms))
-                    ),
-                    muted,
-                ))
+            .when_some(state.filter(|_| transcript), |footer, state| {
+                footer.child(self.render_chat_status(chat, model, state, cx))
             })
             .when_some(
                 state.filter(|state| !state.queued.is_empty()),
@@ -1059,9 +1039,159 @@ impl CompiApp {
             .into_any_element()
     }
 
-    /// Prompts waiting for the running turn, oldest first, each with a pencil to edit it
-    /// in the composer (the one being edited marked) and × to drop it. A queue left after
-    /// a stopped turn waits for the next prompt.
+    /// The chat's one status line, in a slot that keeps its height whether or not
+    /// anything runs, so the transcript above it never moves: Starting, or what the
+    /// running turn does now (a thought, a call, else Working) with the turn's time, then
+    /// how many sub-agents run (Settings → Agents → Sub-agents in the status line), which
+    /// outlive the turn. A click on a line with sub-agents lists each under it with what it
+    /// does; a click on one unfolds it in the transcript. A new activity fades in, unless
+    /// motion is reduced.
+    fn render_chat_status(
+        &self,
+        chat: &ChatContent,
+        model: &ChatModel,
+        state: &ChatState,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let colors = *self.colors();
+        let rest = modal_text_color(colors.muted, &colors);
+        let muted = color(rest);
+        let lit = colors.foreground;
+        let slot = div()
+            .flex_none()
+            .h(ui_rems(HEIGHT_INLINE))
+            .min_w_0()
+            .flex()
+            .items_center();
+        let running = if self.config.chat_agents_bar {
+            rows::running_agents(&state.entries)
+        } else {
+            Vec::new()
+        };
+        let agents = match running.len() {
+            0 => None,
+            1 => Some("1 sub-agent running".to_owned()),
+            count => Some(format!("{count} sub-agents running")),
+        };
+        let turn: Option<((&'static str, usize), String)> = match &state.status {
+            ChatStatus::Starting => Some((
+                ("chat-status-starting", 0),
+                format!("Starting {}…", chat.harness.name()),
+            )),
+            ChatStatus::Working { since_ms } => {
+                let elapsed = duration_label(now_ms().saturating_sub(*since_ms));
+                Some(match rows::live_activity(&state.entries, &model.folder) {
+                    Some((index, activity)) => (
+                        ("chat-status-entry", index),
+                        format!("{activity} · {elapsed}"),
+                    ),
+                    None => (("chat-status-working", 0), format!("Working · {elapsed}")),
+                })
+            }
+            ChatStatus::Ready | ChatStatus::Failed { .. } => None,
+        };
+        let (key, text) = match (turn, &agents) {
+            (Some((key, text)), Some(agents)) => (key, format!("{text} · {agents}")),
+            (Some(turn), None) => turn,
+            (None, Some(agents)) => (("chat-status-agents", 0), agents.clone()),
+            (None, None) => return slot.into_any_element(),
+        };
+        let open = model.agents_open && agents.is_some();
+        let toggle_id = chat.id.clone();
+        let clickable = agents.is_some();
+        let line = div()
+            .id("chat-status")
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+            .child(div().flex_none().child(controls::spinner(muted)))
+            .child(div().min_w_0().truncate().child(text))
+            .when(clickable, |line| {
+                line.cursor_pointer()
+                    .child(controls::glyph(
+                        if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        },
+                        muted,
+                    ))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(model) = this.chat.chats.get_mut(&toggle_id) {
+                            model.agents_open = !model.agents_open;
+                        }
+                        cx.notify();
+                    }))
+            });
+        // A line that opens the agents' list brightens as the pointer comes over it.
+        let line = div().min_w_0().flex().child(controls::hover_fade(
+            "chat-status-fade",
+            move |fade, _, _| {
+                line.text_color(color(if clickable {
+                    fade.mix(rest, lit, lit)
+                } else {
+                    rest
+                }))
+            },
+        ));
+        let line = if motion::reduced() {
+            line.into_any_element()
+        } else {
+            line.with_animation(
+                key,
+                Animation::new(motion::overlay_in()).with_easing(motion::ease_out_cubic),
+                |line, progress| line.opacity(progress),
+            )
+            .into_any_element()
+        };
+        let listed =
+            running
+                .iter()
+                .enumerate()
+                .filter(|_| open)
+                .map(|(position, &(tool, agent))| {
+                    let mut label = agent.id.clone();
+                    if let Some(doing) = agent.activity.clone().or_else(|| rows::agent_time(agent))
+                    {
+                        label.push_str(": ");
+                        label.push_str(&doing);
+                    }
+                    let (id, agent) = (chat.id.clone(), agent.id.clone());
+                    let on_click = cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.reveal_chat_tool(&id, tool, Some(agent.as_str()));
+                        cx.notify();
+                    });
+                    controls::hover_fade(("chat-status-agent-fade", position), move |fade, _, _| {
+                        div()
+                            .id(("chat-status-agent", position))
+                            .h(ui_rems(HEIGHT_INLINE))
+                            .min_w_0()
+                            .pl_5()
+                            .flex()
+                            .items_center()
+                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                            .text_color(color(fade.mix(rest, lit, lit)))
+                            .cursor_pointer()
+                            .child(div().min_w_0().truncate().child(label))
+                            .on_click(on_click)
+                    })
+                });
+        div()
+            .flex_none()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(slot.child(line))
+            .children(listed)
+            .into_any_element()
+    }
+
+    /// Prompts waiting for the running turn, oldest first, under a line saying when they
+    /// go, each with a pencil to edit it in the composer (the one being edited marked) and
+    /// × to drop it. A queue a stopped turn holds says it is paused, with Send now and
+    /// Clear.
     fn render_chat_queue(
         &self,
         chat: &ChatContent,
@@ -1071,7 +1201,15 @@ impl CompiApp {
     ) -> AnyElement {
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
-        let held = matches!(state.status, ChatStatus::Ready);
+        let harness = chat.harness.name();
+        let heading = if state.queue_held {
+            "Queue paused".to_owned()
+        } else if state.working() {
+            format!("Queued · sends when {harness} finishes")
+        } else {
+            format!("Queued · sends when {harness} is ready")
+        };
+        let (send_id, clear_id) = (chat.id.clone(), chat.id.clone());
         let rows = state.queued.iter().enumerate().map(|(index, queued)| {
             let queued_id = queued.id;
             let (edit_id, remove_id) = (chat.id.clone(), chat.id.clone());
@@ -1096,17 +1234,15 @@ impl CompiApp {
                     colors.surface
                 }))
                 .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                        .text_color(muted)
-                        .child(if edited {
-                            "Editing · Esc cancels"
-                        } else {
-                            "Queued"
-                        }),
-                )
+                .when(edited, |row| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                            .text_color(muted)
+                            .child("Editing · Esc cancels"),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
@@ -1146,14 +1282,37 @@ impl CompiApp {
             .flex()
             .flex_col()
             .gap_1()
-            .when(held, |queue| {
-                queue.child(
-                    div()
-                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                        .text_color(muted)
-                        .child("Stopped: these go after your next message"),
-                )
-            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                            .text_color(muted)
+                            .child(heading),
+                    )
+                    .when(state.queue_held, |line| {
+                        line.child(text_button("chat-queue-send", "Send now").soft().on_click(
+                            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.send_queued_chat(&send_id, window, cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            text_button("chat-queue-clear", "Clear")
+                                .ghost()
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.clear_queued_chat(&clear_id, window, cx);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
             .children(rows)
             .into_any_element()
     }
@@ -1363,6 +1522,7 @@ impl CompiApp {
                         .bg(color(colors.surface))
                         .child(remove(index, true)),
                 )
+                .tooltip_show_delay(controls::tooltip_delay())
                 .tooltip(controls::tooltip(draft.image.name.clone(), None, None))
         });
         div()
@@ -1794,6 +1954,7 @@ impl CompiApp {
                 .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                 .text_color(muted)
                 .child(div().min_w_0().truncate().child(label))
+                .tooltip_show_delay(controls::tooltip_delay())
                 .tooltip(controls::tooltip(
                     "Context used / context window",
                     usage

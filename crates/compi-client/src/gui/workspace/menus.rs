@@ -170,6 +170,8 @@ pub(in crate::gui) struct TabMenu {
     highlight: Option<TabMenuRow>,
     /// The open › submenu and the row the keyboard is on in it.
     submenu: Option<TabSubmenu>,
+    /// It fades out, closed, until it goes.
+    closing: bool,
 }
 
 /// A row of the tab menu that can be picked.
@@ -469,10 +471,32 @@ impl CompiApp {
             window,
             cx,
             |this, menu, _, cx| {
-                if this.context_menu.as_ref().is_some_and(|open| open.is(menu)) {
+                let Some(open) = this.context_menu.as_mut().filter(|open| open.is(menu)) else {
+                    return;
+                };
+                if motion::reduced() {
                     this.context_menu = None;
-                    cx.notify();
+                } else {
+                    // It fades out, then goes, unless another menu took its place.
+                    open.close();
+                    let menu = menu.clone();
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(motion::overlay_out()).await;
+                        this.update(cx, |this, cx| {
+                            if this
+                                .context_menu
+                                .as_ref()
+                                .is_some_and(|open| open.is(&menu))
+                            {
+                                this.context_menu = None;
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    })
+                    .detach();
                 }
+                cx.notify();
             },
         ));
         cx.notify();
@@ -631,8 +655,8 @@ impl CompiApp {
         self.popup = None;
         self.context_menu = None;
         let previous_focus = match self.tab_menu.take() {
-            Some(menu) => menu.previous_focus,
-            None => window.focused(cx),
+            Some(menu) if !menu.closing => menu.previous_focus,
+            _ => window.focused(cx),
         };
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -643,23 +667,50 @@ impl CompiApp {
             previous_focus,
             highlight: None,
             submenu: None,
+            closing: false,
         });
         cx.notify();
     }
 
     /// Closes the tab menu, returning the keyboard where it was unless something
-    /// else took it.
+    /// else took it. It fades out, then goes.
     pub(super) fn close_tab_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(menu) = self.tab_menu.take() else {
+        let Some(menu) = self.tab_menu.as_mut().filter(|menu| !menu.closing) else {
             return;
         };
-        if menu.focus.contains_focused(window, cx) || window.focused(cx).is_none() {
-            window.focus(
-                menu.previous_focus.as_ref().unwrap_or(&self.focus_handle),
-                cx,
-            );
+        let focus = menu.focus.clone();
+        let previous = menu.previous_focus.clone();
+        if motion::reduced() {
+            self.tab_menu = None;
+        } else {
+            menu.closing = true;
+            menu.submenu = None;
+            let closed = focus.clone();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(motion::overlay_out()).await;
+                this.update(cx, |this, cx| {
+                    if this
+                        .tab_menu
+                        .as_ref()
+                        .is_some_and(|menu| menu.closing && menu.focus == closed)
+                    {
+                        this.tab_menu = None;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+        if focus.contains_focused(window, cx) || window.focused(cx).is_none() {
+            window.focus(previous.as_ref().unwrap_or(&self.focus_handle), cx);
         }
         cx.notify();
+    }
+
+    /// The tab menu is open: shown, not fading out.
+    pub(super) fn tab_menu_open(&self) -> bool {
+        self.tab_menu.as_ref().is_some_and(|menu| !menu.closing)
     }
 
     /// The tab menu goes with its tab.
@@ -777,7 +828,7 @@ impl CompiApp {
     /// ↑↓ move, Enter picks, Delete closes the highlighted pane, → opens its
     /// submenu, ← and Escape go back; Escape on the menu closes it.
     fn tab_menu_key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(menu) = &self.tab_menu else {
+        let Some(menu) = self.tab_menu.as_ref().filter(|menu| !menu.closing) else {
             return;
         };
         let (tab_id, highlight) = (menu.tab_id.clone(), menu.highlight.clone());
@@ -979,7 +1030,7 @@ impl CompiApp {
     pub(super) fn render_menus(&self, window: &Window, cx: &Context<Self>) -> Vec<AnyElement> {
         let mut menus = Vec::new();
         if let Some(menu) = &self.context_menu {
-            menus.push(self.scaled(crate::config::UiTextArea::Interface, menu.render()));
+            menus.push(self.scaled(crate::config::UiTextArea::Interface, menu.render(window)));
         }
         if let Some(menu) = self.render_tab_menu(window, cx) {
             menus.push(self.scaled(crate::config::UiTextArea::Interface, menu));
@@ -1094,17 +1145,24 @@ impl CompiApp {
                         .id("tab-menu-backdrop")
                         .w(width)
                         .h(height)
-                        .occlude()
-                        .on_any_mouse_down(cx.listener(|this, _, window, cx| {
-                            this.close_tab_menu(window, cx);
-                            cx.stop_propagation();
-                        }))
-                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        // Closing, it no longer stands in the way.
+                        .when(!menu.closing, |backdrop| {
+                            backdrop
+                                .occlude()
+                                .on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                                    this.close_tab_menu(window, cx);
+                                    cx.stop_propagation();
+                                }))
+                                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        })
                         .child(
                             anchored()
                                 .position(menu.position)
                                 .snap_to_window_with_margin(px(8.0))
-                                .child(
+                                .child(motion::reveal(
+                                    "tab-menu-motion",
+                                    !menu.closing,
+                                    motion::OVERLAY,
                                     controls::menu_surface(cx)
                                         .id("tab-menu")
                                         .occlude()
@@ -1117,7 +1175,29 @@ impl CompiApp {
                                             },
                                         ))
                                         .children(rows),
-                                ),
+                                    // It grows from its top left corner, at the pointer.
+                                    |surface, frame| {
+                                        let shift =
+                                            frame.size.map_or_else(Point::default, |size| {
+                                                motion::grow_offset(
+                                                    Anchor::TopLeft,
+                                                    size,
+                                                    frame.progress,
+                                                )
+                                            });
+                                        div()
+                                            .relative()
+                                            .left(shift.x)
+                                            .top(shift.y)
+                                            .opacity(frame.progress)
+                                            .child(surface)
+                                            // Fading out, its rows take no more clicks.
+                                            .when(frame.closing, |surface| {
+                                                surface.child(div().absolute().inset_0().occlude())
+                                            })
+                                            .into_any_element()
+                                    },
+                                )),
                         ),
                 ),
             )
@@ -1137,7 +1217,7 @@ impl CompiApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
-        let pressed = color(self.colors().pressed);
+        let pressed = self.colors().pressed;
         let row = TabMenuRow::Pane(pane.pane_id.clone());
         let highlighted = menu.highlight.as_ref() == Some(&row);
         let open = menu
@@ -1149,7 +1229,6 @@ impl CompiApp {
         } else {
             theme.popover_foreground
         };
-        let group = SharedString::from(format!("tab-menu-pane-{index}"));
         let tab_id = menu.tab_id.clone();
         let (hover_row, click_id, close_tab, close_id, sub_id) = (
             row.clone(),
@@ -1160,8 +1239,7 @@ impl CompiApp {
         );
         let glyph = self.program_glyph(&pane.pane_id);
         let close_title = self.close_pane_title(&pane.pane_id);
-        controls::menu_row(("tab-menu-pane", index), lit, false, cx)
-            .group(group.clone())
+        let head = controls::menu_row(("tab-menu-pane", index), lit, false, cx)
             .relative()
             .gap_2()
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -1213,87 +1291,103 @@ impl CompiApp {
                         )
                     })
                     .children(glyph),
-            )
+            );
+        let close = div()
+            .id(("tab-menu-pane-close", index))
+            .relative()
+            .flex_none()
+            .size(ui_rems(HEIGHT_INLINE))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(ui_rems(RADIUS_CONTROL))
+            // Over the row's own hover fill, a step stronger.
             .child(
-                div()
-                    .id(("tab-menu-pane-close", index))
-                    .flex_none()
-                    .size(ui_rems(HEIGHT_INLINE))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(ui_rems(RADIUS_CONTROL))
-                    .when(!lit, |button| {
-                        button
-                            .invisible()
-                            .group_hover(group, |style| style.visible())
-                    })
-                    // Over the row's own hover fill, a step stronger.
-                    .hover(move |style| style.bg(pressed))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.close_tab_menu_pane(&close_tab, &close_id, window, cx);
-                        cx.stop_propagation();
-                    }))
-                    .tooltip(controls::tooltip(close_title, None, None))
-                    .child(controls::glyph(IconName::X, text)),
+                controls::hover_fill("hover", controls::CLEAR, pressed, pressed)
+                    .rounded(ui_rems(RADIUS_CONTROL)),
             )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.close_tab_menu_pane(&close_tab, &close_id, window, cx);
+                cx.stop_propagation();
+            }))
+            .tooltip_show_delay(controls::tooltip_delay())
+            .tooltip(controls::tooltip(close_title, None, None))
+            .child(controls::glyph(IconName::X, text));
+        let actions = div()
+            .id(("tab-menu-pane-actions", index))
+            .relative()
+            .flex_none()
+            .size(ui_rems(HEIGHT_INLINE))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(ui_rems(RADIUS_CONTROL))
             .child(
-                div()
-                    .id(("tab-menu-pane-actions", index))
-                    .flex_none()
-                    .size(ui_rems(HEIGHT_INLINE))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(ui_rems(RADIUS_CONTROL))
-                    .hover(move |style| style.bg(pressed))
-                    .on_hover(cx.listener({
-                        let sub_id = sub_id.clone();
-                        move |this, hovered: &bool, _, cx| {
-                            if *hovered && let Some(menu) = &mut this.tab_menu {
-                                if menu
-                                    .pane_submenu()
-                                    .is_none_or(|(pane_id, _)| pane_id != &sub_id)
-                                {
-                                    menu.submenu = Some(TabSubmenu::Pane(sub_id.clone(), None));
-                                }
-                                cx.notify();
-                            }
+                controls::hover_fill("hover", controls::CLEAR, pressed, pressed)
+                    .rounded(ui_rems(RADIUS_CONTROL)),
+            )
+            .on_hover(cx.listener({
+                let sub_id = sub_id.clone();
+                move |this, hovered: &bool, _, cx| {
+                    if *hovered && let Some(menu) = &mut this.tab_menu {
+                        if menu
+                            .pane_submenu()
+                            .is_none_or(|(pane_id, _)| pane_id != &sub_id)
+                        {
+                            menu.submenu = Some(TabSubmenu::Pane(sub_id.clone(), None));
                         }
-                    }))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(menu) = &mut this.tab_menu {
-                            if menu
-                                .pane_submenu()
-                                .is_none_or(|(pane_id, _)| pane_id != &sub_id)
-                            {
-                                menu.submenu = Some(TabSubmenu::Pane(sub_id.clone(), None));
-                            }
-                            menu.highlight = Some(TabMenuRow::Pane(sub_id.clone()));
-                        }
-                        cx.stop_propagation();
                         cx.notify();
-                    }))
-                    .child(controls::glyph(IconName::ChevronRight, text)),
-            )
-            .when_some(open, |row, (pane_id, highlight)| {
-                row.child(
-                    div()
-                        .absolute()
-                        .top(ui_rems(-4.0))
-                        .right(ui_rems(-4.0))
-                        .child(
-                            deferred(
-                                anchored()
-                                    .snap_to_window_with_margin(px(8.0))
-                                    .child(self.render_tab_menu_actions(pane_id, *highlight, cx)),
-                            )
-                            .with_priority(gpui_base::POPUP_PRIORITY + 1),
-                        ),
+                    }
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(menu) = &mut this.tab_menu {
+                    if menu
+                        .pane_submenu()
+                        .is_none_or(|(pane_id, _)| pane_id != &sub_id)
+                    {
+                        menu.submenu = Some(TabSubmenu::Pane(sub_id.clone(), None));
+                    }
+                    menu.highlight = Some(TabMenuRow::Pane(sub_id.clone()));
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child(controls::glyph(IconName::ChevronRight, text));
+        let submenu = open.map(|(pane_id, highlight)| {
+            div()
+                .absolute()
+                .top(ui_rems(-4.0))
+                .right(ui_rems(-4.0))
+                .child(
+                    deferred(
+                        anchored()
+                            .snap_to_window_with_margin(px(8.0))
+                            .child(self.render_tab_menu_actions(pane_id, *highlight, cx)),
+                    )
+                    .with_priority(gpui_base::POPUP_PRIORITY + 1),
                 )
-            })
+        });
+        // The close button shows on the lit row, which the pointer lights: it fades in
+        // and out with the highlight.
+        let close = motion::reveal(
+            ("tab-menu-pane-close-shown", index),
+            lit,
+            motion::HOVER,
+            close,
+            |close, frame| {
+                close
+                    .opacity(frame.progress)
+                    .when(frame.progress == 0.0, |close| close.invisible())
+                    .into_any_element()
+            },
+        )
+        .settled(true);
+        head.child(close)
+            .child(actions)
+            .children(submenu)
             .into_any_element()
     }
 

@@ -21,7 +21,7 @@ const LABEL_PILL: f32 = 18.0;
 const GROUP_LINE: f32 = 2.0;
 
 /// One chip of the tab strip.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Chip {
     /// A group's label, before its first visible tab.
     Label(TabGroupId),
@@ -46,6 +46,25 @@ impl PlacedChip {
 #[derive(Clone, Debug, Default)]
 pub(in crate::gui) struct TabStrip {
     pub(super) chips: Vec<PlacedChip>,
+    /// What `chips` were laid out from; see `CompiApp::refresh_tab_strip`.
+    key: Option<StripKey>,
+}
+
+/// What a strip layout is measured from: the same inputs lay it out the same way.
+#[derive(Clone, Debug, PartialEq)]
+struct StripKey {
+    tab_width: f32,
+    font: &'static str,
+    /// Each chip, with a label's face.
+    chips: Vec<(Chip, Option<LabelFace>)>,
+}
+
+/// What a group label's width is measured from: its text, and whether it shows an
+/// unnamed group's pill instead of a dot.
+#[derive(Clone, Debug, PartialEq)]
+struct LabelFace {
+    text: Option<String>,
+    pill: bool,
 }
 
 impl TabStrip {
@@ -64,7 +83,7 @@ impl TabStrip {
                 }
             })
             .collect();
-        Self { chips }
+        Self { chips, key: None }
     }
 
     fn chip_at(&self, x: f32) -> Option<&PlacedChip> {
@@ -472,34 +491,50 @@ impl CompiApp {
     }
 
     /// Lays the strip out for this frame: labels as wide as their text, tabs as
-    /// wide as the header gives them.
+    /// wide as the header gives them. Labels are shaped again only when the chips,
+    /// their text, the font or the tab width changed since the last layout.
     pub(super) fn refresh_tab_strip(&mut self, window: &Window) {
         let (window_width, _) = logical_viewport_dimensions(window);
         let tab_width = header_metrics(window_width, titlebar_leading_width(window)).tab_width;
-        let chips = self.tab_strip_chips();
-        let mut font = gpui::font(self.ui_font.family());
-        font.weight = FontWeight::MEDIUM;
         let session = self.selected_session_ref();
-        let strip = TabStrip::lay_out(chips, |chip| match chip {
-            Chip::Tab(_) => tab_width,
-            Chip::Label(id) => {
-                let Some(session) = session else {
-                    return 0.0;
+        let chips = self
+            .tab_strip_chips()
+            .into_iter()
+            .map(|chip| {
+                let label = match &chip {
+                    Chip::Label(id) => session.and_then(|session| {
+                        let group = session.group(id)?;
+                        let tabs = session
+                            .tabs
+                            .iter()
+                            .filter(|tab| tab.group.as_ref() == Some(id))
+                            .count();
+                        Some(LabelFace {
+                            text: label_text(group, tabs),
+                            pill: group.name.is_empty(),
+                        })
+                    }),
+                    Chip::Tab(_) => None,
                 };
-                let Some(group) = session.group(id) else {
-                    return 0.0;
-                };
-                let tabs = session
-                    .tabs
-                    .iter()
-                    .filter(|tab| tab.group.as_ref() == Some(id))
-                    .count();
-                let marker = if group.name.is_empty() {
-                    LABEL_PILL
-                } else {
-                    LABEL_DOT
-                };
-                let text = label_text(group, tabs).map_or(0.0, |text| {
+                (chip, label)
+            })
+            .collect();
+        let key = StripKey {
+            tab_width,
+            font: self.ui_font.family(),
+            chips,
+        };
+        if self.tab_strip.key.as_ref() == Some(&key) {
+            return;
+        }
+        let mut font = gpui::font(key.font);
+        font.weight = FontWeight::MEDIUM;
+        let mut widths = key.chips.iter().map(|(chip, label)| match (chip, label) {
+            (Chip::Tab(_), _) => tab_width,
+            (Chip::Label(_), None) => 0.0,
+            (Chip::Label(_), Some(face)) => {
+                let marker = if face.pill { LABEL_PILL } else { LABEL_DOT };
+                let text = face.text.as_ref().map_or(0.0, |text| {
                     let run = TextRun {
                         len: text.len(),
                         font: font.clone(),
@@ -509,7 +544,7 @@ impl CompiApp {
                         strikethrough: None,
                     };
                     let line = window.text_system().shape_line(
-                        text.into(),
+                        text.clone().into(),
                         px(UI_SMALL_TEXT_SIZE),
                         &[run],
                         None,
@@ -521,7 +556,51 @@ impl CompiApp {
                     .min(LABEL_MAX_WIDTH)
             }
         });
+        let mut strip = TabStrip::lay_out(
+            key.chips.iter().map(|(chip, _)| chip.clone()).collect(),
+            |_| widths.next().unwrap_or(0.0),
+        );
+        strip.key = Some(key);
         self.tab_strip = strip;
+    }
+
+    /// What the tab strip's chips show, as one number their view compares on each
+    /// notify of the window; see `regions`. Besides the state hashed here,
+    /// `Regions::tab_rev` is bumped where the strip changes out of its sight: a
+    /// selected tab scrolls into view at the strip's next layout, and the appearance or
+    /// the type scale is applied during a draw.
+    pub(super) fn tab_strip_stamp(&self, window: &Window) -> u64 {
+        if !self.tab_bar_visible() {
+            return 0;
+        }
+        let offset = self.tab_scroll_handle.offset();
+        let mut stamp = regions::Stamp::default();
+        stamp
+            .add(self.regions.tab_rev)
+            .add(self.regions.workspace)
+            .add((self.regions.status, self.config.program_status.tabs))
+            .add(self.selected_session_ref().map(|session| &session.id))
+            .add(self.selected_tab().map(|tab| &tab.id))
+            .add(regions::Debugged(&self.tab_strip_chips()))
+            .add(self.ui_font.family())
+            .add(self.tab_pick.tabs())
+            // Tooltips wait while a menu is open or a tab is dragged.
+            .add((
+                self.tab_menu_open(),
+                self.context_menu.is_some(),
+                self.dragging_tab.is_some(),
+                self.dragging_group.is_some(),
+            ))
+            .add(self.pane_drag_tab_target())
+            .add(regions::Debugged(&self.strip_drop_mark(window)))
+            .add(self.configured_shortcut(Command::RemoveTab))
+            .add(Arc::as_ptr(&self.theme))
+            .add_f32(self.effective_background_opacity())
+            .add_f32(f32::from(offset.x))
+            .add_f32(f32::from(offset.y));
+        self.names_stamp(&mut stamp);
+        self.projects_stamp(&mut stamp);
+        stamp.finish()
     }
 
     /// The strip's content x under window point `position`, when it is over the
@@ -914,81 +993,80 @@ impl CompiApp {
         } else {
             div().size(px(LABEL_DOT))
         };
-        div()
-            .id(("tab-group", index))
-            .group("tab-group")
-            .relative()
-            .h_full()
-            .w(px(width))
-            .flex_none()
-            .px(px(LABEL_PADDING))
-            .flex()
-            .items_center()
-            .gap(px(LABEL_GAP))
-            .text_size(px(UI_SMALL_TEXT_SIZE))
-            .text_color(color(if group.folded {
-                colors.muted
-            } else {
-                colors.foreground
-            }))
-            .hover(|style| style.cursor_pointer())
-            .child(
-                div()
-                    .absolute()
-                    .left(px(2.0))
-                    .right(px(2.0))
-                    .top(px(4.0))
-                    .bottom(px(4.0))
-                    .rounded(px(RADIUS_CONTROL))
-                    .group_hover("tab-group", move |style| {
-                        style.bg(color(colors.surface_hover)).opacity(header_alpha)
-                    })
-                    // A tab dragged over the label joins the group: the drop target.
-                    .when(lit, |chip| {
-                        chip.border_1().border_color(color(colors.accent))
-                    }),
-            )
-            .child(marker.flex_none().rounded_full().bg(tint))
-            .children(text.map(|text| {
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(text)
-            }))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(4.0))
-                    .right_0()
-                    .bottom_0()
-                    .h(px(GROUP_LINE))
-                    .bg(tint),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.dragging_group = Some(drag_id.clone());
-                    this.tab_drag_origin = Some(event.position);
-                    this.titlebar_drag = false;
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.open_group_menu(menu_id.clone(), event.position, window, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .when(tooltip, |label| {
-                label.tooltip(controls::tooltip(title, Some(detail.into()), None))
-            })
-            .into_any_element()
+        let on_drag = cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+            this.dragging_group = Some(drag_id.clone());
+            this.tab_drag_origin = Some(event.position);
+            this.titlebar_drag = false;
+            cx.stop_propagation();
+            cx.notify();
+        });
+        let on_menu = cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+            this.open_group_menu(menu_id.clone(), event.position, window, cx);
+            cx.stop_propagation();
+            cx.notify();
+        });
+        let folded = group.folded;
+        controls::hover_fade(("tab-group-fade", index), move |fade, _, _| {
+            let fill = fade.mix(controls::CLEAR, colors.surface_hover, colors.pressed);
+            div()
+                .id(("tab-group", index))
+                .relative()
+                .h_full()
+                .w(px(width))
+                .flex_none()
+                .px(px(LABEL_PADDING))
+                .flex()
+                .items_center()
+                .gap(px(LABEL_GAP))
+                .text_size(px(UI_SMALL_TEXT_SIZE))
+                .text_color(color(if folded {
+                    colors.muted
+                } else {
+                    colors.foreground
+                }))
+                .cursor_pointer()
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(2.0))
+                        .right(px(2.0))
+                        .top(px(4.0))
+                        .bottom(px(4.0))
+                        .rounded(px(RADIUS_CONTROL))
+                        .bg(color(fill).opacity(header_alpha))
+                        // A tab dragged over the label joins the group: the drop target.
+                        .when(lit, |chip| {
+                            chip.border_1().border_color(color(colors.accent))
+                        }),
+                )
+                .child(marker.flex_none().rounded_full().bg(tint))
+                .children(text.map(|text| {
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(text)
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(4.0))
+                        .right_0()
+                        .bottom_0()
+                        .h(px(GROUP_LINE))
+                        .bg(tint),
+                )
+                .on_mouse_down(MouseButton::Left, on_drag)
+                .on_mouse_down(MouseButton::Right, on_menu)
+                .when(tooltip, |label| {
+                    label
+                        .tooltip_show_delay(controls::tooltip_delay())
+                        .tooltip(controls::tooltip(title, Some(detail.into()), None))
+                })
+        })
+        .into_any_element()
     }
 
     /// The group label's menu: Rename group…, Colour ▸, Fold or Unfold, Move group to

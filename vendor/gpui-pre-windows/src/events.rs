@@ -97,9 +97,10 @@ impl WindowsWindowInner {
             WM_ACTIVATE => self.handle_activate_msg(wparam),
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
-            WM_SIZE => self.handle_size_msg(wparam, lparam),
+            WM_SIZE => self.handle_size_msg(handle, wparam, lparam),
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
-            WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
+            WM_ENTERSIZEMOVE => self.handle_size_move_loop(handle, true),
+            WM_ENTERMENULOOP => self.handle_size_move_loop(handle, false),
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
             WM_TIMER => self.handle_timer_msg(handle, wparam),
             WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
@@ -236,7 +237,12 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_size_msg(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+    fn handle_size_msg(
+        self: &Rc<Self>,
+        handle: HWND,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<isize> {
         // Minimizing and restoring both arrive as `WM_SIZE`; the deferred report
         // reads `IsIconic` at delivery, so one call covers both directions.
         self.report_visibility();
@@ -266,6 +272,13 @@ impl WindowsWindowInner {
         }
 
         self.handle_size_change(new_size, scale_factor, should_resize_renderer);
+        // Compi patch: inside the modal size/move loop, input outranks `WM_PAINT` and
+        // `WM_TIMER`, so while the pointer keeps moving neither is generated and the
+        // window would show its last frame, clipped or uncovered, until the drag ends.
+        // Drawing here presents every size the drag reaches, laid out at that size.
+        if self.state.in_size_move.get() {
+            self.draw_window(handle, false);
+        }
         Some(0)
     }
 
@@ -292,7 +305,11 @@ impl WindowsWindowInner {
         }
     }
 
-    fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
+    /// Starts the timer that runs foreground tasks and paints while a modal loop owns
+    /// the message pump; `sizing` marks a window size/move loop, whose size changes
+    /// draw synchronously (see `handle_size_msg`).
+    fn handle_size_move_loop(&self, handle: HWND, sizing: bool) -> Option<isize> {
+        self.state.in_size_move.set(sizing);
         unsafe {
             let ret = SetTimer(
                 Some(handle),
@@ -311,6 +328,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_size_move_loop_exit(&self, handle: HWND) -> Option<isize> {
+        self.state.in_size_move.set(false);
         unsafe {
             KillTimer(Some(handle), SIZE_MOVE_LOOP_TIMER_ID).log_err();
         }

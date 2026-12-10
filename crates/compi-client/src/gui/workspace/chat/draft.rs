@@ -51,7 +51,7 @@ pub(in crate::gui) fn split_draft(leaf: &LayoutNode) -> Option<&ChatContent> {
     leaf.shown_content().and_then(PaneContent::chat)
 }
 
-/// What a draft's "Open instead" row puts in its place.
+/// What a draft's "Open here" list puts in its place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OpenInstead {
     /// A new shell in the draft's folder.
@@ -69,15 +69,16 @@ pub(super) enum OpenInstead {
 }
 
 impl OpenInstead {
-    const ALL: [Self; 7] = [
+    /// The list's rows, in order.
+    const LISTED: [Self; 5] = [
         Self::Terminal,
         Self::Files,
         Self::Changes,
         Self::Review,
         Self::Browser,
-        Self::Monitor,
-        Self::Settings,
     ];
+    /// The rest, in the list heading's ⋯ menu.
+    const IN_MENU: [Self; 2] = [Self::Monitor, Self::Settings];
 
     fn label(self) -> &'static str {
         match self {
@@ -281,6 +282,7 @@ impl CompiApp {
             .child(
                 div()
                     .id("chat-draft-project-name")
+                    .relative()
                     .max_w_full()
                     .flex()
                     .items_center()
@@ -288,7 +290,15 @@ impl CompiApp {
                     .px_2()
                     .rounded(ui_rems(RADIUS_CONTROL))
                     .cursor_pointer()
-                    .hover(move |style| style.bg(color(colors.surface_hover)))
+                    .child(
+                        controls::hover_fill(
+                            "hover",
+                            controls::CLEAR,
+                            colors.surface_hover,
+                            colors.pressed,
+                        )
+                        .rounded(ui_rems(RADIUS_CONTROL)),
+                    )
                     // Before the first message, the thread can start in another project.
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         this.open_draft_project_menu(&menu_chat, event.position(), window, cx);
@@ -314,6 +324,7 @@ impl CompiApp {
                     .text_color(muted)
                     .child(draft_facts(&model.repo, &model.folder_label)),
             )
+            .tooltip_show_delay(controls::tooltip_delay())
             .tooltip(controls::tooltip(
                 model.folder.clone(),
                 Some("Click the project to start this thread in another".into()),
@@ -387,8 +398,8 @@ impl CompiApp {
     }
 
     /// What else the pane can be, as a list under the message box and as wide: a muted
-    /// heading, then one row each with its icon and name. Changes and Review are dimmed
-    /// outside a Git repository.
+    /// heading with a ⋯ menu of the rarer picks at its end, then one row each with its
+    /// icon and name. Changes and Review are dimmed outside a Git repository.
     fn render_open_instead(
         &self,
         chat: &ChatContent,
@@ -396,44 +407,88 @@ impl CompiApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let colors = *self.colors();
-        let muted = color(modal_text_color(colors.muted, &colors));
-        let foreground = color(colors.foreground);
-        let hover = color(colors.surface_hover);
-        let rows = OpenInstead::ALL
+        let muted_packed = modal_text_color(colors.muted, &colors);
+        let muted = color(muted_packed);
+        let (foreground, hover) = (colors.foreground, colors.surface_hover);
+        let rows = OpenInstead::LISTED
             .into_iter()
             .enumerate()
             .map(|(index, choice)| {
+                let row = move |text: u32| {
+                    div()
+                        .id("row")
+                        .h(ui_rems(HEIGHT_ROW))
+                        .px(ui_rems(10.0))
+                        .flex()
+                        .items_center()
+                        .gap(ui_rems(10.0))
+                        .rounded(ui_rems(RADIUS_CONTROL))
+                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                        .text_color(color(text))
+                        .child(controls::glyph(choice.icon(), muted))
+                        .child(div().flex_1().min_w_0().truncate().child(choice.label()))
+                };
                 let unavailable = matches!(choice, OpenInstead::Changes | OpenInstead::Review)
                     && matches!(model.repo, Repo::None);
-                let id = chat.id.clone();
-                div()
-                    .id(("chat-open-instead", index))
-                    .h(ui_rems(HEIGHT_ROW))
-                    .px(ui_rems(10.0))
-                    .flex()
-                    .items_center()
-                    .gap(ui_rems(10.0))
-                    .rounded(ui_rems(RADIUS_CONTROL))
-                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                    .text_color(muted)
-                    .when(unavailable, |row| {
-                        row.opacity(OPACITY_DISABLED).tooltip(controls::tooltip(
-                            choice.label(),
-                            Some("This folder is not in a Git repository".into()),
-                            None,
-                        ))
-                    })
-                    .when(!unavailable, |row| {
-                        row.cursor_pointer()
-                            .hover(|style| style.bg(hover).text_color(foreground))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.open_instead(&id, choice, window, cx);
-                                cx.notify();
-                            }))
-                    })
-                    .child(controls::glyph(choice.icon(), muted))
-                    .child(div().flex_1().min_w_0().truncate().child(choice.label()))
+                if unavailable {
+                    return div()
+                        .id(("chat-open-instead", index))
+                        .child(
+                            row(muted_packed)
+                                .opacity(OPACITY_DISABLED)
+                                .tooltip_show_delay(controls::tooltip_delay())
+                                .tooltip(controls::tooltip(
+                                    choice.label(),
+                                    Some("This folder is not in a Git repository".into()),
+                                    None,
+                                )),
+                        )
+                        .into_any_element();
+                }
+                let on_click = cx.listener({
+                    let id = chat.id.clone();
+                    move |this, _: &ClickEvent, window, cx| {
+                        this.open_instead(&id, choice, window, cx);
+                        cx.notify();
+                    }
+                });
+                controls::hover_fade(("chat-open-instead", index), move |tint, _, _| {
+                    row(tint.mix(muted_packed, foreground, foreground))
+                        .bg(color(tint.mix(controls::CLEAR, hover, hover)))
+                        .cursor_pointer()
+                        .on_click(on_click)
+                })
+                .into_any_element()
             });
+        let open = model.menu == Some(ChatMenu::OpenMore);
+        // Entries are built only for an open menu: a closed one draws just its button.
+        let more = OpenInstead::IN_MENU
+            .into_iter()
+            .filter(|_| open)
+            .map(|choice| {
+                let id = chat.id.clone();
+                menu_item(
+                    choice.label(),
+                    cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.open_instead(&id, choice, window, cx);
+                        cx.notify();
+                    }),
+                )
+                .icon(choice.icon())
+            })
+            .collect::<Vec<_>>();
+        let id = chat.id.clone();
+        let more = controls::menu(
+            "chat-open-more-menu",
+            icon_button("chat-open-more", IconName::Ellipsis, "More").menu_open(open),
+            open,
+            more,
+        )
+        .anchor(Anchor::TopRight)
+        .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
+            this.set_chat_menu(&id, ChatMenu::OpenMore, *open);
+            cx.notify();
+        }));
         div()
             .w_full()
             .flex()
@@ -442,11 +497,15 @@ impl CompiApp {
             .child(
                 div()
                     .mb_1()
-                    .px(ui_rems(10.0))
+                    .pl(ui_rems(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
-                    .child("Open here"),
+                    .child("Open here")
+                    .child(more),
             )
             .children(rows)
             .into_any_element()
@@ -981,28 +1040,31 @@ impl CompiApp {
         }));
         Some(if over_shell {
             let corner = SharedString::from(format!("draft-return-corner-{pane_id}"));
-            div()
-                .absolute()
-                .top_0()
-                .right_0()
-                .w(px(RETURN_CORNER_WIDTH))
-                .h(px(RETURN_CORNER_HEIGHT))
-                .group(corner.clone())
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(4.0))
-                        .right(px(4.0))
-                        .invisible()
-                        .group_hover(corner, |style| style.visible())
-                        .rounded(ui_rems(RADIUS_CONTROL))
-                        .border_1()
-                        .border_color(color(colors.border))
-                        .bg(color(colors.surface))
-                        .shadow_sm()
-                        .child(button),
-                )
-                .into_any_element()
+            // The button fades in as the pointer comes into the corner.
+            controls::hover_fade(corner.clone(), move |fade, _, _| {
+                div()
+                    .id(corner)
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .w(px(RETURN_CORNER_WIDTH))
+                    .h(px(RETURN_CORNER_HEIGHT))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(4.0))
+                            .right(px(4.0))
+                            .opacity(fade.hover)
+                            .when(fade.hover == 0.0, |corner| corner.invisible())
+                            .rounded(ui_rems(RADIUS_CONTROL))
+                            .border_1()
+                            .border_color(color(colors.border))
+                            .bg(color(colors.surface))
+                            .shadow_sm()
+                            .child(button),
+                    )
+            })
+            .into_any_element()
         } else {
             div()
                 .flex_none()

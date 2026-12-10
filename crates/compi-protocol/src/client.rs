@@ -292,6 +292,191 @@ fn child_stdin_file(stdin: ChildStdin) -> File {
     unsafe { File::from_raw_handle(stdin.into_raw_handle()) }
 }
 
+/// Waits until a connection has something to read, waking as soon as it does and using
+/// no CPU meanwhile. A wait leaves nothing of itself on the connection once it returns,
+/// so the client reads and writes it as before.
+#[derive(Default)]
+struct ReadableWait {
+    #[cfg(windows)]
+    waiter: Option<PipeWaiter>,
+}
+
+impl ReadableWait {
+    /// Whether `file` has something to read, or ended, within `timeout`.
+    #[cfg(unix)]
+    fn wait(&mut self, file: &File, timeout: Duration) -> Result<bool> {
+        use std::os::fd::AsRawFd;
+        let mut poll = libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // Rounded up: a remainder under a millisecond would not wait at all.
+        let milliseconds = i32::try_from(timeout.as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
+        loop {
+            let ready = unsafe { libc::poll(&mut poll, 1, milliseconds) };
+            if ready >= 0 {
+                return Ok(ready > 0);
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error.into());
+            }
+        }
+    }
+
+    /// Whether `file` has something to read, or ended, within `timeout`.
+    #[cfg(windows)]
+    fn wait(&mut self, file: &File, timeout: Duration) -> Result<bool> {
+        let waiter = match &mut self.waiter {
+            Some(waiter) => waiter,
+            None => self.waiter.insert(PipeWaiter::start(file)?),
+        };
+        waiter.wait(timeout)
+    }
+}
+
+/// A connection's one waiting thread: asked to, it blocks in a zero-byte read of the
+/// pipe, which returns once data arrives without taking any. A synchronous pipe handle
+/// has no wait with a timeout, so a wait that times out cancels that read
+/// (`CancelSynchronousIo`), as libuv does for such pipes.
+#[cfg(windows)]
+struct PipeWaiter {
+    state: Arc<std::sync::atomic::AtomicU8>,
+    asks: std::sync::mpsc::Sender<()>,
+    answers: std::sync::mpsc::Receiver<bool>,
+    /// The thread's handle as an address, for `CancelSynchronousIo`; `thread` keeps it
+    /// open.
+    thread_handle: usize,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl PipeWaiter {
+    /// Not asked to wait.
+    const IDLE: u8 = 0;
+    /// Asked; its read has not started.
+    const ASKED: u8 = 1;
+    /// In its read.
+    const READING: u8 = 2;
+    /// Asked, then called off before its read started.
+    const WITHDRAWN: u8 = 3;
+
+    fn start(file: &File) -> Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::{atomic::AtomicU8, mpsc};
+        // An address, as `HANDLE` is not `Send`. The thread reads the pipe only during a
+        // wait, which the client's `&mut self` keeps the pipe open through.
+        let pipe = file.as_raw_handle() as usize;
+        let state = Arc::new(AtomicU8::new(Self::IDLE));
+        let (asks, asked) = mpsc::channel();
+        let (answer, answers) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("compi-pipe-wait".into())
+            .spawn({
+                let state = state.clone();
+                move || Self::run(pipe, &state, &asked, &answer)
+            })?;
+        Ok(Self {
+            state,
+            asks,
+            answers,
+            thread_handle: thread.as_raw_handle() as usize,
+            thread: Some(thread),
+        })
+    }
+
+    /// The thread: one zero-byte read per ask, answering whether data came.
+    fn run(
+        pipe: usize,
+        state: &std::sync::atomic::AtomicU8,
+        asked: &std::sync::mpsc::Receiver<()>,
+        answer: &std::sync::mpsc::Sender<bool>,
+    ) {
+        use windows::Win32::Foundation::{ERROR_OPERATION_ABORTED, HANDLE};
+        use windows::Win32::Storage::FileSystem::ReadFile;
+        while asked.recv().is_ok() {
+            let reading = state
+                .compare_exchange(
+                    Self::ASKED,
+                    Self::READING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok();
+            let arrived = reading
+                && {
+                    let mut nothing = [0_u8; 1];
+                    let mut read = 0;
+                    let result = unsafe {
+                        ReadFile(
+                            HANDLE(pipe as *mut _),
+                            Some(&mut nothing[..0]),
+                            Some(&mut read),
+                            None,
+                        )
+                    };
+                    // Data, or the pipe ending or failing, which the read that follows
+                    // reports; only a cancel means nothing came.
+                    !matches!(result, Err(error) if error.code() == ERROR_OPERATION_ABORTED.to_hresult())
+                };
+            state.store(Self::IDLE, Ordering::Release);
+            if answer.send(arrived).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Whether the pipe has something to read within `timeout`. It returns with the
+    /// thread's read over, so the client is free to use the pipe.
+    fn wait(&mut self, timeout: Duration) -> Result<bool> {
+        use std::sync::mpsc::RecvTimeoutError;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::IO::CancelSynchronousIo;
+        const STOPPED: &str = "the connection's waiting thread stopped";
+        self.state.store(Self::ASKED, Ordering::Release);
+        self.asks.send(()).map_err(|_| STOPPED)?;
+        match self.answers.recv_timeout(timeout) {
+            Ok(arrived) => return Ok(arrived),
+            Err(RecvTimeoutError::Disconnected) => return Err(STOPPED.into()),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        // Called off before its read starts, the thread skips it. In it, the read is
+        // cancelled until it returns: a cancel just before the read begins does nothing.
+        if self
+            .state
+            .compare_exchange(
+                Self::ASKED,
+                Self::WITHDRAWN,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            while self.state.load(Ordering::Acquire) == Self::READING {
+                let _ = unsafe { CancelSynchronousIo(HANDLE(self.thread_handle as *mut _)) };
+                std::thread::yield_now();
+            }
+        }
+        // Its answer is on its way now: data that came as the wait ended counts.
+        self.answers.recv().map_err(|_| STOPPED.into())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PipeWaiter {
+    /// The thread waits only during `wait`, so it is idle here and ends with its asks.
+    fn drop(&mut self) {
+        drop(std::mem::replace(
+            &mut self.asks,
+            std::sync::mpsc::channel().0,
+        ));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// A daemon endpoint found by [`DaemonClient::local_daemons`]. `status` is
 /// `None` when the endpoint answers but cannot be inspected.
 #[derive(Debug, Clone)]
@@ -314,6 +499,8 @@ pub struct DaemonClient {
     program_status: BTreeMap<SurfaceId, SurfaceProgramStatus>,
     /// Kept current by `ChatProgramStatusChanged` after `watch_program_status`.
     chat_program_status: BTreeMap<String, ChatProgramStatus>,
+    /// Wakes `wait_event` as the connection has something to read.
+    readable: ReadableWait,
 }
 
 impl DaemonClient {
@@ -837,8 +1024,9 @@ impl DaemonClient {
     }
 
     /// Sends a chat request answered by `ChatAccepted`: `SendChat`, `RemoveQueuedChat`,
-    /// `EditQueuedChat`, `CancelChat`, `AnswerChatPermission`, `AnswerChatQuestion`,
-    /// `SetChatOption`, `ResumeChat` or `RestartChat`.
+    /// `EditQueuedChat`, `SendQueuedChat`, `ClearQueuedChat`, `CancelChat`,
+    /// `AnswerChatPermission`, `AnswerChatQuestion`, `SetChatOption`, `ResumeChat` or
+    /// `RestartChat`.
     pub fn chat_request(&mut self, message: ClientMessage) -> Result<()> {
         // A first send can run Git checkout hooks, just like an explicit GitWrite.
         let reply = if matches!(&message, ClientMessage::HandoffChat { .. }) {
@@ -1624,6 +1812,21 @@ impl DaemonClient {
         }
     }
 
+    /// Waits up to `timeout` for the next event and returns it as soon as it is whole;
+    /// `None` when none came in time. It wakes as data arrives and spends no CPU waiting.
+    pub fn wait_event(&mut self, timeout: Duration) -> Result<Option<ServerEvent>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(event) = self.poll_event()? {
+                return Ok(Some(event));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || !self.readable.wait(self.connection.reader(), remaining)? {
+                return Ok(None);
+            }
+        }
+    }
+
     pub fn take_pending_screen(&mut self) -> Option<crate::ScreenMessage> {
         if let Some(bytes) = self.pending_screen_sizes.pop_front() {
             self.pending_screen_bytes -= bytes;
@@ -1684,6 +1887,7 @@ impl DaemonClient {
             workspace: None,
             program_status: BTreeMap::new(),
             chat_program_status: BTreeMap::new(),
+            readable: ReadableWait::default(),
         }
     }
 
@@ -1705,6 +1909,7 @@ impl DaemonClient {
             workspace,
             program_status: BTreeMap::new(),
             chat_program_status: BTreeMap::new(),
+            readable: ReadableWait::default(),
         }
     }
 
@@ -2029,5 +2234,140 @@ mod tests {
             })
         ));
         assert!(client.read_event().unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::mpsc;
+
+    /// A connected pair: the client's end, and the daemon's end that writes to it.
+    #[cfg(windows)]
+    fn connection() -> (File, File) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let security = identity::PipeSecurity::for_current_user().unwrap();
+        let name = format!(
+            r"\\.\pipe\compi-wait-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let server = pipe::create_server(&name, &security, true).unwrap();
+        let accepting = std::thread::spawn(move || {
+            pipe::accept(&server).unwrap();
+            server
+        });
+        let client = pipe::connect(&name, Duration::from_secs(2)).unwrap();
+        (client, accepting.join().unwrap())
+    }
+
+    #[cfg(unix)]
+    fn connection() -> (File, File) {
+        use std::os::fd::OwnedFd;
+        let (client, daemon) = std::os::unix::net::UnixStream::pair().unwrap();
+        (
+            File::from(OwnedFd::from(client)),
+            File::from(OwnedFd::from(daemon)),
+        )
+    }
+
+    fn hello(version: u32) -> Vec<u8> {
+        let payload = crate::encode_server(&crate::ServerControl {
+            request_id: None,
+            message: ServerMessage::Hello {
+                protocol_version: version,
+            },
+        })
+        .unwrap();
+        let mut bytes = Vec::new();
+        frame::write(&mut bytes, CONTROL_FRAME, &payload).unwrap();
+        bytes
+    }
+
+    fn is_hello(event: Option<ServerEvent>, version: u32) -> bool {
+        matches!(
+            event,
+            Some(ServerEvent::Control {
+                message: ServerMessage::Hello { protocol_version },
+                ..
+            }) if protocol_version == version
+        )
+    }
+
+    #[test]
+    fn an_event_wakes_the_wait_as_it_arrives() {
+        let (client, mut daemon) = connection();
+        let mut client = DaemonClient::from_parts(client, 1);
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            daemon.write_all(&hello(7)).unwrap();
+            daemon
+        });
+        let started = Instant::now();
+        assert!(is_hello(
+            client.wait_event(Duration::from_secs(60)).unwrap(),
+            7
+        ));
+        // It woke for the event, not at its timeout.
+        assert!(started.elapsed() < Duration::from_secs(10));
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn a_quiet_wait_sleeps_to_its_timeout_and_loses_nothing() {
+        let (reader, mut daemon) = connection();
+        let mut wait = ReadableWait::default();
+        let started = Instant::now();
+        assert!(!wait.wait(&reader, Duration::from_millis(150)).unwrap());
+        assert!(started.elapsed() >= Duration::from_millis(150));
+
+        let mut client = DaemonClient::from_parts(reader, 1);
+        assert!(
+            client
+                .wait_event(Duration::from_millis(50))
+                .unwrap()
+                .is_none()
+        );
+        // Half a frame is not an event yet; the rest completes it.
+        let bytes = hello(9);
+        let (head, tail) = bytes.split_at(3);
+        daemon.write_all(head).unwrap();
+        assert!(
+            client
+                .wait_event(Duration::from_millis(50))
+                .unwrap()
+                .is_none()
+        );
+        daemon.write_all(tail).unwrap();
+        daemon.write_all(&hello(10)).unwrap();
+        assert!(is_hello(
+            client.wait_event(Duration::from_secs(60)).unwrap(),
+            9
+        ));
+        assert!(is_hello(
+            client.wait_event(Duration::from_secs(60)).unwrap(),
+            10
+        ));
+    }
+
+    #[test]
+    fn dropping_a_client_that_waited_closes_its_connection() {
+        let (client, mut daemon) = connection();
+        let mut client = DaemonClient::from_parts(client, 1);
+        assert!(
+            client
+                .wait_event(Duration::from_millis(20))
+                .unwrap()
+                .is_none()
+        );
+        let (dropped, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(client);
+            let _ = dropped.send(());
+        });
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("dropping the client returns");
+        assert!(!matches!(frame::read(&mut daemon), Ok(Some(_))));
     }
 }

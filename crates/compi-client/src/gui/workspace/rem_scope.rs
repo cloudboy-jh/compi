@@ -77,7 +77,7 @@ impl Element for WithRemSize {
 }
 
 impl CompiApp {
-    /// How much `area` is scaled from its default size: 1 at 14 px.
+    /// How much `area` is scaled from its default size: 1 at `DEFAULT_UI_TEXT_SIZE`.
     pub(in crate::gui) fn ui_scale(&self, area: UiTextArea) -> f32 {
         self.config.ui_text_sizes.get(area) / DEFAULT_UI_TEXT_SIZE
     }

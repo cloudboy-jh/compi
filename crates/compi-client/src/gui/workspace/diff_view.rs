@@ -1890,7 +1890,6 @@ fn fold_row(
     down: bool,
 ) -> AnyElement {
     let palette = frame.palette;
-    let group = SharedString::from(format!("diff-fold-{gap}"));
     let partial = hidden > EXPAND_STEP;
     let view = frame.view.clone();
     let click = move |direction: Expand| {
@@ -1907,17 +1906,17 @@ fn fold_row(
                 .ok();
         }
     };
-    // Hidden until the row is hovered; hovering a button hovers its row, so it stays.
-    let on_hover = |control: controls::Control| {
+    // Hidden until the row is hovered, fading in with it; hovering a button hovers its
+    // row, so it stays.
+    let reveal = |control: controls::Control, shown: f32| {
         div()
             .flex_none()
-            .opacity(0.0)
-            .group_hover(group.clone(), |style| style.opacity(1.0))
+            .opacity(shown)
             .child(control.tab_stop(false))
     };
     let mut arrows = Vec::new();
     if partial && down {
-        arrows.push(on_hover(
+        arrows.push(
             icon_button(
                 ("fold-down", gap),
                 IconName::ChevronDown,
@@ -1925,10 +1924,10 @@ fn fold_row(
             )
             .detail("After the hunk above. Alt+click shows all lines.")
             .on_click(click(Expand::Down)),
-        ));
+        );
     }
     if partial && up {
-        arrows.push(on_hover(
+        arrows.push(
             icon_button(
                 ("fold-up", gap),
                 IconName::ChevronUp,
@@ -1936,77 +1935,73 @@ fn fold_row(
             )
             .detail("Before the hunk below. Alt+click shows all lines.")
             .on_click(click(Expand::Up)),
-        ));
+        );
     }
     let default = match (partial, up) {
         (false, _) => Expand::All,
         (true, true) => Expand::Up,
         (true, false) => Expand::Down,
     };
-    div()
-        .id(("diff-fold", gap))
-        .group(group.clone())
+    let show_all = partial.then(|| {
+        text_button(("fold-all", gap), "Show all")
+            .ghost()
+            .detail(format!("Shows all {hidden} unchanged lines"))
+            .on_click(click(Expand::All))
+    });
+    let label = div()
+        .flex_none()
         .flex()
         .items_center()
-        .w_full()
-        .h(px(frame.line + 6.0))
-        .text_color(palette.muted)
-        .cursor_pointer()
-        .hover(move |style| style.bg(palette.hover))
-        .on_click(click(default))
-        .child(
-            div()
-                .flex_none()
-                .min_w(px(frame.gutter))
-                .pr(px(frame.cell * 0.5))
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(2.0))
-                .children(arrows),
-        )
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap_1()
-                .whitespace_nowrap()
-                .child(controls::glyph(IconName::Ellipsis, palette.muted))
-                .child(format!("{hidden} unchanged lines")),
-        )
-        .when_some(function, |row, function| {
-            row.child(
+        .gap_1()
+        .whitespace_nowrap()
+        .child(controls::glyph(IconName::Ellipsis, palette.muted))
+        .child(format!("{hidden} unchanged lines"));
+    let function = function.map(|function| {
+        div()
+            .min_w_0()
+            .ml(px(frame.cell * 2.0))
+            .text_color(palette.dim)
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .child(function.to_owned())
+    });
+    let hairline = div()
+        .flex_1()
+        .min_w(px(frame.cell * 2.0))
+        .h(px(1.0))
+        .mx(px(frame.cell))
+        .bg(palette.border);
+    let on_click = click(default);
+    let (line, gutter, cell) = (frame.line, frame.gutter, frame.cell);
+    controls::hover_fade(("diff-fold-fade", gap), move |fade, _, _| {
+        div()
+            .id(("diff-fold", gap))
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(line + 6.0))
+            .text_color(palette.muted)
+            .cursor_pointer()
+            .bg(palette.hover.opacity(fade.hover))
+            .on_click(on_click)
+            .child(
                 div()
-                    .min_w_0()
-                    .ml(px(frame.cell * 2.0))
-                    .text_color(palette.dim)
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(function.to_owned()),
+                    .flex_none()
+                    .min_w(px(gutter))
+                    .pr(px(cell * 0.5))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(2.0))
+                    .children(arrows.into_iter().map(|arrow| reveal(arrow, fade.hover))),
             )
-        })
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(frame.cell * 2.0))
-                .h(px(1.0))
-                .mx(px(frame.cell))
-                .bg(palette.border),
-        )
-        .when(partial, |row| {
-            row.child(
-                on_hover(
-                    text_button(("fold-all", gap), "Show all")
-                        .ghost()
-                        .detail(format!("Shows all {hidden} unchanged lines"))
-                        .on_click(click(Expand::All)),
-                )
-                .mr(px(frame.cell)),
-            )
-        })
-        .into_any_element()
+            .child(label)
+            .children(function)
+            .child(hairline)
+            .children(show_all.map(|show_all| reveal(show_all, fade.hover).mr(px(cell))))
+    })
+    .into_any_element()
 }
 
 fn message(text: SharedString, cx: &App) -> AnyElement {

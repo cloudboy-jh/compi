@@ -33,20 +33,24 @@ impl CompiApp {
         } else {
             colors.accent
         };
-        // Hover moves the fill toward the background, as the primary button's does.
-        let hover = blend_rgb(tint, colors.background & 0x00ff_ffff, 0.12);
+        // Hover and press move the fill toward the background, as the primary button's do.
+        let away = colors.background & 0x00ff_ffff;
+        let (hover, pressed) = (blend_rgb(tint, away, 0.12), blend_rgb(tint, away, 0.22));
         Some(
             div()
                 .id("update-button")
+                .relative()
                 .flex_none()
                 .size(ui_rems(HEIGHT_CONTROL))
                 .rounded_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(color(tint))
+                .child(
+                    controls::hover_fill("hover", tint, hover, pressed)
+                        .rounded(ui_rems(HEIGHT_CONTROL / 2.0)),
+                )
                 .cursor_pointer()
-                .hover(move |style| style.bg(color(hover)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.press_card_action(action, window, cx);
@@ -58,6 +62,7 @@ impl CompiApp {
                         cx.stop_propagation();
                     }),
                 )
+                .tooltip_show_delay(controls::tooltip_delay())
                 .tooltip(controls::tooltip(
                     card.title.clone(),
                     Some(detail.into()),

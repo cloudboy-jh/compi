@@ -220,16 +220,15 @@ fn dock_layout(
 }
 
 impl CompiApp {
-    /// The `⋯` grip of tiled pane `index`, revealed while the pointer is over the pane
-    /// (`group`). `width` is the pane's width.
+    /// The `⋯` grip of tiled pane `index`, built for how far the pointer is over the
+    /// pane (0 to 1), which it fades in with. `width` is the pane's width.
     pub(super) fn render_pane_grip(
         &self,
         index: usize,
-        group: SharedString,
         pane_id: PaneId,
         width: f32,
         cx: &Context<Self>,
-    ) -> AnyElement {
+    ) -> impl FnOnce(f32) -> AnyElement + 'static {
         let colors = *self.colors();
         let dot = || {
             div()
@@ -237,40 +236,50 @@ impl CompiApp {
                 .rounded_full()
                 .bg(color(colors.muted))
         };
-        div()
-            .absolute()
-            .top_0()
-            .left(px(((width - GRIP_WIDTH) / 2.0).max(0.0)))
-            .h(px(TERMINAL_PADDING))
+        let grip = div()
+            .id(("pane-grip", index))
+            .relative()
+            .w(px(GRIP_WIDTH))
+            .h_full()
             .flex()
             .items_center()
-            .invisible()
-            .group_hover(group, |style| style.visible())
+            .justify_center()
+            .gap(px(GRIP_DOT))
+            .rounded_full()
             .child(
-                div()
-                    .id(("pane-grip", index))
-                    .w(px(GRIP_WIDTH))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(GRIP_DOT))
-                    .rounded_full()
-                    .hover(move |style| style.bg(color(colors.surface_hover)))
-                    .cursor(gpui::CursorStyle::OpenHand)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            window.focus(&this.focus_handle, cx);
-                            this.focus_pane(pane_id.clone());
-                            this.start_pane_drag(pane_id.clone(), event.position);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
-                    .children([dot(), dot(), dot()]),
+                controls::hover_fill(
+                    "hover",
+                    controls::CLEAR,
+                    colors.surface_hover,
+                    colors.pressed,
+                )
+                .rounded(px(TERMINAL_PADDING.min(GRIP_WIDTH) / 2.0)),
             )
-            .into_any_element()
+            .cursor(gpui::CursorStyle::OpenHand)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    this.focus_pane(pane_id.clone());
+                    this.start_pane_drag(pane_id.clone(), event.position);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .children([dot(), dot(), dot()]);
+        move |reveal| {
+            div()
+                .absolute()
+                .top_0()
+                .left(px(((width - GRIP_WIDTH) / 2.0).max(0.0)))
+                .h(px(TERMINAL_PADDING))
+                .flex()
+                .items_center()
+                .opacity(reveal)
+                .when(reveal == 0.0, |grip| grip.invisible())
+                .child(grip)
+                .into_any_element()
+        }
     }
 
     /// The tiled pane's menu from its grip ⋯, hanging under the grip.
@@ -782,7 +791,7 @@ impl CompiApp {
         Some(
             card.with_animation(
                 ("pane-drag-card", drag.pickup as usize),
-                Animation::new(motion::TRANSITION).with_easing(ease_out_quint()),
+                Animation::new(motion::press()).with_easing(ease_out_quint()),
                 move |card, progress| {
                     card.opacity(0.4 + 0.6 * progress)
                         .top(top + px(PICKUP_RISE * (1.0 - progress)))

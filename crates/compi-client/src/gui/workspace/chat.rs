@@ -28,7 +28,7 @@ use crate::chat::now_ms;
 use crate::gui::controls::{self, IconName, icon_button, text_button};
 use compi_protocol::chat::{
     ChatAnswer, ChatAnswers, ChatApproval, ChatContent, ChatDelivery, ChatEntry, ChatEvent,
-    ChatHarness, ChatImage, ChatLoginStep, ChatPermission, ChatPicks, ChatQuestion,
+    ChatHarness, ChatImage, ChatLoginStep, ChatPermission, ChatPicks, ChatQuestion, ChatQueued,
     ChatSessionInfo, ChatState, ChatStatus, ChatWorktree, unnamed_worktree_branch,
 };
 use compi_protocol::{ContentEnvironment, ContentTab, FolderContent, GitScope, PaneContent};
@@ -37,7 +37,7 @@ use gpui::{
     UniformListScrollHandle, WeakEntity, img, uniform_list,
 };
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_component::text::{TextView, TextViewState};
+use gpui_component::text::{TextView, TextViewMotion, TextViewState};
 use gpui_component::{RopeExt as _, Sizable as _, Size};
 use std::rc::Rc;
 
@@ -50,6 +50,7 @@ mod scroller;
 mod sessions;
 mod sign_in;
 mod timeline;
+mod transcript;
 
 use composer::{
     CompiCommand, Completion, DraftImage, QuestionForm, QueuedEdit, Recall, cost_label, fenced,
@@ -60,6 +61,7 @@ use models::{ModelPicker, PickerAnchor, PickerColumn};
 use rows::{ChatRow, RowFrame};
 use scroller::TranscriptScroll;
 use sessions::SessionSheet;
+use transcript::TranscriptView;
 
 /// The composer grows with its text between these many lines.
 const COMPOSER_MIN_ROWS: usize = 1;
@@ -67,6 +69,8 @@ const COMPOSER_MAX_ROWS: usize = 8;
 /// The chat pane's group, so the composer card lights up while files are dragged over
 /// any part of the pane.
 const CHAT_DROP_GROUP: &str = "chat-drop";
+/// A prompt on its way shows a little faint until the daemon's transcript has it.
+const PENDING_OPACITY: f32 = 0.6;
 /// The keys that do the other of steering and queueing while a turn runs; see
 /// `ChatModel::delivery`.
 pub(super) const SECONDARY_KEY: &str = if cfg!(target_os = "macos") {
@@ -82,6 +86,14 @@ pub(in crate::gui) struct ChatUpdate {
     event: ChatWatchEvent,
 }
 
+impl ChatUpdate {
+    /// Text streaming into an entry: its view redraws once it parsed the text, so the
+    /// change needs no redraw of its own before then.
+    pub(in crate::gui) fn streams_text(&self) -> bool {
+        matches!(self.event, ChatWatchEvent::Changed(ChatEvent::Text { .. }))
+    }
+}
+
 enum ChatWatchEvent {
     /// Watching: the chat's whole state. Boxed: it is several times the size of the rest.
     Watching(Box<ChatState>),
@@ -91,6 +103,7 @@ enum ChatWatchEvent {
 }
 
 /// How a chat's watcher stands.
+#[derive(Hash)]
 enum Link {
     Connecting,
     Live,
@@ -107,6 +120,8 @@ enum ChatMenu {
     Models,
     /// The other settings.
     More,
+    /// The ⋯ menu on a new-thread draft's Open here list.
+    OpenMore,
 }
 
 /// Whether the chat's folder is in a Git repository, read once: Open in diff needs one,
@@ -124,6 +139,15 @@ enum Repo {
     None,
 }
 
+/// Why Open in diff cannot act in a chat whose folder stands as `repo`.
+fn diff_refusal(repo: &Repo) -> Option<&'static str> {
+    match repo {
+        Repo::At { .. } => None,
+        Repo::Reading => Some("Checking for a Git repository"),
+        Repo::None => Some("The chat's folder is not in a Git repository"),
+    }
+}
+
 /// How many files `listing` has changes in: each path once, staged or not, leaving out
 /// changes to line endings alone.
 fn changed_files(listing: &compi_protocol::GitChanges) -> usize {
@@ -138,6 +162,143 @@ fn changed_files(listing: &compi_protocol::GitChanges) -> usize {
     paths.len()
 }
 
+/// A prompt shown at the transcript's end before the daemon's transcript has it; its row
+/// follows the entries' rows, and the daemon's entry for it takes that row's place.
+#[derive(Clone, Debug, PartialEq)]
+struct Pending {
+    /// The entry the daemon adds for it.
+    entry: ChatEntry,
+    /// The send it came from (`ChatModel::take_sent`).
+    send: u64,
+    /// How many entries the transcript had when it was sent: its entry comes after them.
+    after: usize,
+    /// The daemon accepted it.
+    accepted: bool,
+}
+
+impl Pending {
+    /// Whether the daemon's prompt `text`, with `files` and `images`, is this one.
+    fn is(&self, text: &str, files: &[String], images: &[String]) -> bool {
+        matches!(
+            &self.entry,
+            ChatEntry::User { text: sent, files: sent_files, images: sent_images, .. }
+                if sent == text && sent_files == files && sent_images == images
+        )
+    }
+}
+
+/// The pending prompt the daemon's new `entry` is: the first one it repeats.
+fn pending_entry(pending: &[Pending], entry: &ChatEntry) -> Option<usize> {
+    let ChatEntry::User {
+        text,
+        files,
+        images,
+        ..
+    } = entry
+    else {
+        return None;
+    };
+    pending.iter().position(|sent| sent.is(text, files, images))
+}
+
+/// The pending prompts the daemon queued, in order, its queue going from `was` to `now`:
+/// each prompt newly queued is the first pending one it repeats. They show in the queue.
+fn queued_pending(pending: &[Pending], was: &[ChatQueued], now: &[ChatQueued]) -> Vec<usize> {
+    let mut queued = Vec::new();
+    for item in now
+        .iter()
+        .filter(|item| !was.iter().any(|old| old.id == item.id))
+    {
+        if let Some(at) = (0..pending.len()).find(|at| {
+            !queued.contains(at) && pending[*at].is(&item.text, &item.files, &item.images)
+        }) {
+            queued.push(at);
+        }
+    }
+    queued.sort_unstable();
+    queued
+}
+
+/// The pending prompts a whole new state settles, in order: those its transcript holds
+/// past the entries there were when each was sent, each entry one prompt; those its queue
+/// holds; and those the daemon accepted, which the whole state no longer owes an entry.
+fn settled_pending(pending: &[Pending], state: &ChatState) -> Vec<usize> {
+    let mut settled = vec![false; pending.len()];
+    let mut claim = |text: &str, files: &[String], images: &[String], at: Option<usize>| {
+        if let Some(found) = (0..pending.len()).find(|&found| {
+            !settled[found]
+                && at.is_none_or(|at| pending[found].after <= at)
+                && pending[found].is(text, files, images)
+        }) {
+            settled[found] = true;
+        }
+    };
+    for (at, entry) in state.entries.iter().enumerate() {
+        if let ChatEntry::User {
+            text,
+            files,
+            images,
+            ..
+        } = entry
+        {
+            claim(text, files, images, Some(at));
+        }
+    }
+    for item in &state.queued {
+        claim(&item.text, &item.files, &item.images, None);
+    }
+    (0..pending.len())
+        .filter(|&at| settled[at] || pending[at].accepted)
+        .collect()
+}
+
+/// A prompt taken from the composer and on its way, with what the composer gets back if
+/// the daemon refuses it.
+struct Unsent {
+    send: u64,
+    draft: SharedString,
+    attachments: Vec<String>,
+    images: Vec<DraftImage>,
+}
+
+/// What the composer holds once a refused prompt `sent` comes back to it, `typed` having
+/// been typed since: the prompt, then what was typed.
+fn restored_draft(sent: &str, typed: &str) -> String {
+    if typed.trim().is_empty() {
+        sent.to_owned()
+    } else {
+        format!("{}\n{typed}", sent.trim_end())
+    }
+}
+
+/// What a request's outcome does to the composer.
+enum FromComposer {
+    /// Nothing: the request did not come from it.
+    No,
+    /// `draft` clears once accepted, unless the reader typed on (`ChatModel::clear_sent`).
+    ClearOnAccept(SharedString),
+    /// The prompt `ChatModel::take_sent` took as this send: let go once accepted, given
+    /// back if refused.
+    Sent(u64),
+}
+
+/// How streamed text fades in: over [`super::motion::stream_fade()`], opacity only, easing
+/// out; at once while motion is reduced.
+fn stream_motion() -> TextViewMotion {
+    if super::motion::reduced() {
+        return TextViewMotion::default();
+    }
+    TextViewMotion::default()
+        .with_stream_fade(super::motion::stream_fade())
+        // CSS's ease-out cubic, the curve of `motion::ease_out_cubic`.
+        .with_stream_fade_easing(gpui_base::Easing::CubicBezier {
+            x1: 0.33,
+            y1: 1.0,
+            x2: 0.68,
+            y2: 1.0,
+        })
+}
+
 /// One chat's client state.
 struct ChatModel {
     /// What the watcher asks the daemon for: the pane's chat, its session kept current.
@@ -146,13 +307,25 @@ struct ChatModel {
     link: Link,
     /// The chat as the daemon last reported it; `None` before its first report.
     state: Option<ChatState>,
-    /// One per entry of `state`.
+    /// One per entry of `state`, then one per `pending` prompt.
     rows: Rc<Vec<ChatRow>>,
+    /// Prompts shown before the daemon's transcript has them, in the order sent.
+    pending: Vec<Pending>,
+    /// The prompt on its way, which a refusal gives back to the composer.
+    unsent: Option<Unsent>,
+    /// Prompts sent so far, numbering each send.
+    sends: u64,
     /// How each entry shows: folded into its turn's or run's line, or as itself.
     plan: Rc<Vec<timeline::Shown>>,
     /// The turns and runs of calls the reader unfolded.
     unfolded: timeline::Unfolded,
     scroller: TranscriptScroll,
+    /// The transcript as a view of its own, drawn again only when what it shows changed.
+    transcript: Entity<TranscriptView>,
+    /// Counts changes to what the transcript draws that its stamp does not hold: its
+    /// rows, how they fold, the pending prompts, a scroll by key; see
+    /// `CompiApp::transcript_shows`. Each is followed by a notify of the window.
+    transcript_rev: u64,
     composer: Entity<TextareaState>,
     _composer_events: Subscription,
     /// Keyboard focus of the pane; the composer and the transcript's text sit inside it.
@@ -201,6 +374,8 @@ struct ChatModel {
     start: Arc<Mutex<ChatPicks>>,
     /// The providers list (`/providers`) shows above the message box.
     providers_open: bool,
+    /// The status line's running sub-agents are listed under it.
+    agents_open: bool,
     /// The update the user dismissed; its card stays hidden while the daemon shows it.
     update_seen: Option<compi_protocol::chat::ChatAgentUpdate>,
     /// A draft's column width, from its pane's width as last drawn; zero until then.
@@ -403,9 +578,15 @@ impl ChatModel {
         )
     }
 
-    /// Whether the chat `chat` (this model's) is still a draft: nothing sent yet.
+    /// What the transcript draws changed; see `transcript_rev`.
+    fn touch_transcript(&mut self) {
+        self.transcript_rev += 1;
+    }
+
+    /// Whether the chat `chat` (this model's) is still a draft: nothing sent yet. A first
+    /// prompt on its way already shows the transcript.
     fn draft(&self, chat: &ChatContent) -> bool {
-        draft::is_draft(self.state.as_ref(), chat.session.as_deref())
+        self.pending.is_empty() && draft::is_draft(self.state.as_ref(), chat.session.as_deref())
     }
 
     /// The permissions picked for this chat; `None` follows Settings → Agents → Approvals.
@@ -476,14 +657,18 @@ impl ChatModel {
 
     /// Takes the chat's whole state. Entries that only went on keep their rows (their
     /// views grow, what the reader unfolded stays), so a reconnect keeps the transcript
-    /// where the reader is; anything else starts the transcript over.
+    /// where the reader is; anything else starts the transcript over. Pending prompts the
+    /// state settles go; the rest stay at the end.
     fn adopt(&mut self, state: ChatState, cx: &mut App) {
+        self.touch_transcript();
+        self.remove_pending_at(settled_pending(&self.pending, &state));
         let old = self
             .state
             .as_ref()
             .map_or(&[][..], |state| state.entries.as_slice());
         let new = state.entries.as_slice();
         let rows = Rc::make_mut(&mut self.rows);
+        let pending = rows.split_off(rows.len() - self.pending.len());
         let kept = rows.len() == old.len()
             && old.len() <= new.len()
             && old
@@ -505,22 +690,24 @@ impl ChatModel {
                     .map(|entry| rows::chat_row(entry, &self.folder, cx)),
             );
             if added > 0 {
-                self.scroller.append(added);
+                self.scroller.insert(old.len(), added);
             }
         } else {
             *rows = new
                 .iter()
                 .map(|entry| rows::chat_row(entry, &self.folder, cx))
                 .collect();
-            self.scroller.reset(rows.len());
+            self.scroller.reset(rows.len() + pending.len());
             self.unfolded = timeline::Unfolded::default();
         }
+        rows.extend(pending);
         self.state = Some(state);
         self.replan();
     }
 
     /// Works out again how entries show (a turn settled, a call came in, the reader
-    /// unfolded something), laying out again each row that changed.
+    /// unfolded something), laying out again each row that changed and drawing the
+    /// transcript again when any did.
     fn replan(&mut self) {
         let Some(state) = &self.state else {
             return;
@@ -534,6 +721,9 @@ impl ChatModel {
             if was != now {
                 self.scroller.remeasure_row(index);
             }
+        }
+        if *self.plan != plan {
+            self.transcript_rev += 1;
         }
         self.plan = Rc::new(plan);
     }
@@ -558,15 +748,40 @@ impl ChatModel {
         let Some(state) = self.state.as_mut() else {
             return;
         };
+        if transcript::changes_transcript(&event) {
+            self.transcript_rev += 1;
+        }
         match event {
             ChatEvent::Entry { entry } => {
-                Rc::make_mut(&mut self.rows).push(rows::chat_row(&entry, &self.folder, cx));
+                let at = state.entries.len();
+                let rows = Rc::make_mut(&mut self.rows);
+                match pending_entry(&self.pending, &entry) {
+                    // The daemon's entry for a pending prompt takes its row, drawn as is.
+                    Some(found) => {
+                        let sent = self.pending.remove(found);
+                        if found > 0 {
+                            let row = rows.remove(at + found);
+                            rows.insert(at, row);
+                            self.scroller.remove(at + found, 1);
+                            self.scroller.insert(at, 1);
+                        }
+                        rows::update_row(&mut rows[at], &sent.entry, &entry, &self.folder, cx);
+                        self.scroller.remeasure_row(at);
+                    }
+                    None => {
+                        rows.insert(at, rows::chat_row(&entry, &self.folder, cx));
+                        self.scroller.insert(at, 1);
+                    }
+                }
                 state.entries.push(entry);
-                self.scroller.append(1);
             }
             ChatEvent::Text { index, text } => {
                 if let Some(view) = self.rows.get(index).and_then(ChatRow::text_view) {
-                    view.update(cx, |view, cx| view.push_str(&text, cx));
+                    let motion = stream_motion();
+                    view.update(cx, |view, cx| {
+                        view.set_motion(motion);
+                        view.push_str(&text, cx);
+                    });
                     self.scroller.remeasure_row(index);
                 }
                 state.apply(ChatEvent::Text { index, text });
@@ -583,9 +798,128 @@ impl ChatModel {
                 }
                 state.apply(ChatEvent::Replace { index, entry });
             }
+            // A pending prompt the daemon queued shows in the queue instead.
+            ChatEvent::Queued { queued } => {
+                let moved = queued_pending(&self.pending, &state.queued, &queued);
+                state.apply(ChatEvent::Queued { queued });
+                self.remove_pending_at(moved);
+            }
+            // A turn that ended owes no entry to the prompts it accepted: one it never
+            // took goes on in a turn of its own, with an entry of its own.
+            ChatEvent::Status { status } => {
+                let ended = !matches!(status, ChatStatus::Working { .. });
+                state.apply(ChatEvent::Status { status });
+                if ended {
+                    let accepted = (0..self.pending.len())
+                        .filter(|&at| self.pending[at].accepted)
+                        .collect();
+                    self.remove_pending_at(accepted);
+                }
+            }
             event => state.apply(event),
         }
         self.replan();
+    }
+
+    /// Whether a prompt handed over as `delivery` goes into the transcript at once: a
+    /// prompt, and a steer (a harness that cannot steer queues it, and `ChatEvent::Queued`
+    /// moves it to the queue). A queued prompt shows in the queue first.
+    fn shows_at_once(delivery: ChatDelivery) -> bool {
+        matches!(delivery, ChatDelivery::Prompt | ChatDelivery::Steer)
+    }
+
+    /// Takes the composer's prompt, `draft`, as sent, at once: the composer and its
+    /// attachments clear, and with `shown` the prompt shows at the transcript's end, the
+    /// transcript gliding to it, until the daemon's entry for it takes its place. The
+    /// send's number answers for the request's outcome.
+    fn take_sent(
+        &mut self,
+        draft: SharedString,
+        shown: Option<ChatEntry>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> u64 {
+        self.sends += 1;
+        let send = self.sends;
+        self.unsent = Some(Unsent {
+            send,
+            draft,
+            attachments: std::mem::take(&mut self.attachments),
+            images: std::mem::take(&mut self.images),
+        });
+        self.composer.update(cx, |composer, cx| {
+            composer.set_value(String::new(), window, cx);
+        });
+        self.recall = None;
+        self.completion = None;
+        if let Some(entry) = shown {
+            let at = self.rows.len();
+            Rc::make_mut(&mut self.rows).push(rows::chat_row(&entry, &self.folder, cx));
+            self.pending.push(Pending {
+                entry,
+                send,
+                after: at - self.pending.len(),
+                accepted: false,
+            });
+            self.scroller.insert(at, 1);
+            self.scroller.follow();
+            self.touch_transcript();
+        }
+        send
+    }
+
+    /// The daemon accepted send `send`: its images are let go, and its pending prompt
+    /// waits for its entry.
+    fn sent(&mut self, send: u64, cx: &mut App) {
+        if let Some(unsent) = self.unsent.take_if(|unsent| unsent.send == send) {
+            for image in &unsent.images {
+                image.release(cx);
+            }
+        }
+        if let Some(pending) = self.pending.iter_mut().find(|pending| pending.send == send) {
+            pending.accepted = true;
+        }
+    }
+
+    /// The daemon refused send `send`: its pending prompt goes, and the composer gets the
+    /// prompt back, before anything typed since, with its attachments.
+    fn unsend(&mut self, send: u64, window: &mut Window, cx: &mut App) {
+        if let Some(at) = self.pending.iter().position(|pending| pending.send == send) {
+            self.remove_pending(at);
+        }
+        let Some(unsent) = self.unsent.take_if(|unsent| unsent.send == send) else {
+            return;
+        };
+        let text = restored_draft(&unsent.draft, &self.composer.read(cx).value());
+        self.composer.update(cx, |composer, cx| {
+            composer.set_value(text, window, cx);
+        });
+        let mut attachments = unsent.attachments;
+        for path in std::mem::take(&mut self.attachments) {
+            if !attachments.contains(&path) {
+                attachments.push(path);
+            }
+        }
+        self.attachments = attachments;
+        let mut images = unsent.images;
+        images.append(&mut self.images);
+        self.images = images;
+    }
+
+    /// Pending prompt `at` goes, with its row.
+    fn remove_pending(&mut self, at: usize) {
+        let row = self.rows.len() - self.pending.len() + at;
+        Rc::make_mut(&mut self.rows).remove(row);
+        self.pending.remove(at);
+        self.scroller.remove(row, 1);
+        self.touch_transcript();
+    }
+
+    /// The pending prompts at `ats` (ascending) go, with their rows.
+    fn remove_pending_at(&mut self, ats: Vec<usize>) {
+        for at in ats.into_iter().rev() {
+            self.remove_pending(at);
+        }
     }
 
     /// Clears the composer and its attachments after `draft` was sent, unless the reader
@@ -947,9 +1281,10 @@ impl CompiApp {
     }
 
     /// Lays every chat's transcript out again, after its text size changed.
-    pub(super) fn remeasure_chats(&self) {
-        for model in self.chat.chats.values() {
+    pub(super) fn remeasure_chats(&mut self) {
+        for model in self.chat.chats.values_mut() {
             model.scroller.remeasure();
+            model.touch_transcript();
         }
     }
 
@@ -1194,15 +1529,21 @@ impl CompiApp {
             },
         );
         self.read_chat_repo(chat, cx);
+        let app = cx.entity();
         ChatModel {
             watched: Arc::new(Mutex::new(chat.clone())),
             slot: WatchSlot::default(),
             link: Link::Connecting,
             state: None,
             rows: Rc::default(),
+            pending: Vec::new(),
+            unsent: None,
+            sends: 0,
             plan: Rc::default(),
             unfolded: timeline::Unfolded::default(),
-            scroller: TranscriptScroll::new(cx.entity().downgrade()),
+            scroller: TranscriptScroll::new(),
+            transcript: cx.new(|cx| TranscriptView::new(&app, &chat.id, cx)),
+            transcript_rev: 0,
             composer,
             _composer_events: events,
             focus: cx.focus_handle(),
@@ -1228,6 +1569,7 @@ impl CompiApp {
             approval: Arc::new(Mutex::new(approval)),
             start: Arc::default(),
             providers_open: false,
+            agents_open: false,
             update_seen: None,
             draft_width: Rc::default(),
             draft_branches_loading: false,
@@ -1372,12 +1714,12 @@ impl CompiApp {
     }
 
     /// Sends `message` about chat `chat` on a connection of its own; a failure shows in
-    /// the pane. A prompt sent from `draft` is cleared from the composer once accepted.
+    /// the pane, and the outcome does to the composer what `composer` says.
     fn chat_request(
         &mut self,
         chat: &str,
         message: ClientMessage,
-        draft: Option<SharedString>,
+        composer: FromComposer,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1418,8 +1760,12 @@ impl CompiApp {
                     model.requests = model.requests.saturating_sub(1);
                     match result {
                         Ok(()) => {
-                            if let Some(draft) = draft {
-                                model.clear_sent(&draft, window, cx);
+                            match composer {
+                                FromComposer::No => {}
+                                FromComposer::ClearOnAccept(draft) => {
+                                    model.clear_sent(&draft, window, cx);
+                                }
+                                FromComposer::Sent(send) => model.sent(send, cx),
                             }
                             if let Some(value) = remember {
                                 this.remember_models(
@@ -1429,7 +1775,12 @@ impl CompiApp {
                                 );
                             }
                         }
-                        Err(error) => model.error = Some(error),
+                        Err(error) => {
+                            if let FromComposer::Sent(send) = composer {
+                                model.unsend(send, window, cx);
+                            }
+                            model.error = Some(error);
+                        }
                     }
                 }
                 cx.notify();
@@ -1620,7 +1971,7 @@ impl CompiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.chat_request(chat, message, None, window, cx);
+        self.chat_request(chat, message, FromComposer::No, window, cx);
     }
 
     /// Names thread `chat` `title` for good, wherever it shows.
@@ -1667,7 +2018,13 @@ impl CompiApp {
                 queued: edit.id,
                 text: text.to_owned(),
             };
-            self.chat_request(chat, message, Some(draft), window, cx);
+            self.chat_request(
+                chat,
+                message,
+                FromComposer::ClearOnAccept(draft),
+                window,
+                cx,
+            );
             return;
         }
         // A sign-in waiting for a code takes what was typed.
@@ -1681,7 +2038,13 @@ impl CompiApp {
                 chat: chat.to_owned(),
                 code: text.to_owned(),
             };
-            self.chat_request(chat, message, Some(draft), window, cx);
+            self.chat_request(
+                chat,
+                message,
+                FromComposer::ClearOnAccept(draft),
+                window,
+                cx,
+            );
             return;
         }
         let harness_commands = model
@@ -1707,7 +2070,15 @@ impl CompiApp {
             .iter()
             .map(|draft| draft.image.clone())
             .collect();
-        let message = if let Some((pane_id, content)) = self.chat_pane(chat)
+        // The prompt as the daemon's transcript will show it.
+        let entry = ChatEntry::User {
+            text: text_owned.clone(),
+            files: files.clone(),
+            images: images.iter().map(|image| image.name.clone()).collect(),
+            sent_ms: None,
+            ended_ms: None,
+        };
+        let (message, at_once) = if let Some((pane_id, content)) = self.chat_pane(chat)
             && model.draft(&content)
         {
             // A pending picker mutation must reach the daemon before this prompt.
@@ -1719,7 +2090,7 @@ impl CompiApp {
                 content.project_folder(),
                 self.pane_project(&pane_id),
             );
-            ClientMessage::HandoffChat {
+            let message = ClientMessage::HandoffChat {
                 chat: content.id,
                 text: text_owned,
                 files,
@@ -1730,17 +2101,23 @@ impl CompiApp {
                 picks: self
                     .config
                     .new_session_picks(content.harness, Some(&project)),
-            }
+            };
+            (message, true)
         } else {
-            ClientMessage::SendChat {
+            let message = ClientMessage::SendChat {
                 chat: chat.to_owned(),
                 text: text_owned,
                 files,
                 images,
                 delivery,
-            }
+            };
+            (message, ChatModel::shows_at_once(delivery))
         };
-        self.chat_request(chat, message, Some(draft), window, cx);
+        let Some(model) = self.chat.chats.get_mut(chat) else {
+            return;
+        };
+        let send = model.take_sent(draft, at_once.then_some(entry), window, cx);
+        self.chat_request(chat, message, FromComposer::Sent(send), window, cx);
     }
 
     /// Drops queued prompt `queued` before it is sent.
@@ -1754,6 +2131,22 @@ impl CompiApp {
         let message = ClientMessage::RemoveQueuedChat {
             chat: chat.to_owned(),
             queued,
+        };
+        self.chat_action(chat, message, window, cx);
+    }
+
+    /// Sends the queue a stopped turn holds: its first prompt now, the rest after it.
+    fn send_queued_chat(&mut self, chat: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let message = ClientMessage::SendQueuedChat {
+            chat: chat.to_owned(),
+        };
+        self.chat_action(chat, message, window, cx);
+    }
+
+    /// Drops every queued prompt.
+    fn clear_queued_chat(&mut self, chat: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let message = ClientMessage::ClearQueuedChat {
+            chat: chat.to_owned(),
         };
         self.chat_action(chat, message, window, cx);
     }
@@ -1989,6 +2382,7 @@ impl CompiApp {
         if let Some(row) = Rc::make_mut(&mut model.rows).get_mut(index) {
             row.toggle();
             model.scroller.remeasure_row(index);
+            model.touch_transcript();
         }
     }
 
@@ -2037,6 +2431,7 @@ impl CompiApp {
         if let Some(row) = Rc::make_mut(&mut model.rows).get_mut(index) {
             row.toggle_agent(agent, part);
             model.scroller.remeasure_row(index);
+            model.touch_transcript();
         }
     }
 
@@ -2048,6 +2443,7 @@ impl CompiApp {
         if let Some(row) = Rc::make_mut(&mut model.rows).get_mut(index) {
             row.toggle_output(&model.folder, cx);
             model.scroller.remeasure_row(index);
+            model.touch_transcript();
         }
     }
 
@@ -2062,19 +2458,8 @@ impl CompiApp {
             row.unfold(agent);
             model.scroller.remeasure_row(index);
             model.scroller.scroll_to_row(index);
+            model.touch_transcript();
         }
-    }
-
-    /// Opens every agent call named by the running bar or a wave's final card.
-    fn reveal_chat_agent_tools(&mut self, chat: &str, tools: &[usize]) {
-        let Some((&first, rest)) = tools.split_first() else {
-            return;
-        };
-        // Reveal the first last, so opening the other calls keeps this scroll target.
-        for &tool in rest {
-            self.reveal_chat_tool(chat, tool, None);
-        }
-        self.reveal_chat_tool(chat, first, None);
     }
 
     /// Open in diff: the uncommitted change of `path`, which a tool of chat `chat`
@@ -2284,8 +2669,10 @@ impl CompiApp {
     /// Page Up and Page Down scroll chat `chat`'s transcript by a page less a line, and
     /// Ctrl+End (Cmd+Down) goes back to the newest entry, while no list or menu of the
     /// chat is open; whether `key` was one of them.
-    fn chat_scroll_key(&self, chat: &str, key: &Keystroke) -> bool {
-        let Some(model) = self.chat.chats.get(chat) else {
+    fn chat_scroll_key(&mut self, chat: &str, key: &Keystroke) -> bool {
+        // A line of message text stays in view across a page.
+        let line = self.chat_body_size() * 1.5;
+        let Some(model) = self.chat.chats.get_mut(chat) else {
             return false;
         };
         if model.menu.is_some()
@@ -2305,14 +2692,11 @@ impl CompiApp {
                 modifiers.control && !modifiers.platform && key.key == "end"
             };
         match key.key.as_str() {
-            "pageup" | "pagedown" if plain => {
-                // A line of message text stays in view across the page.
-                let line = self.chat_body_size() * 1.5;
-                model.scroller.page(key.key == "pagedown", line);
-            }
+            "pageup" | "pagedown" if plain => model.scroller.page(key.key == "pagedown", line),
             _ if latest => model.scroller.scroll_to_end(),
             _ => return false,
         }
+        model.touch_transcript();
         true
     }
 
@@ -2355,6 +2739,9 @@ impl CompiApp {
             cx.notify();
             return;
         }
+        let Some(model) = self.chat.chats.get(&chat) else {
+            return;
+        };
         let modifiers = &key.modifiers;
         let plain = !modifiers.control && !modifiers.alt && !modifiers.platform && !modifiers.shift;
         let escape = key.key == "escape" && plain;
@@ -2455,8 +2842,13 @@ impl CompiApp {
                 if model.draft(chat) {
                     pane.child(self.render_chat_draft(pane_id, chat, model, cx))
                 } else {
-                    pane.child(self.render_chat_transcript(chat, model, cx))
-                        .children(self.render_chat_agents(chat, model, cx))
+                    // The transcript is a view of its own (`transcript`), drawn again
+                    // only when what it shows changed; this sizes it.
+                    let transcript = model
+                        .transcript
+                        .clone()
+                        .cached(StyleRefinement::default().size_full());
+                    pane.child(div().flex_1().min_h_0().min_w_0().child(transcript))
                         .child(self.render_chat_footer(chat, model, false, cx))
                 }
             })
@@ -2572,6 +2964,7 @@ impl CompiApp {
                         .bg(color(colors.surface_hover))
                         .child(controls::glyph(IconName::GitBranch, muted))
                         .child(truncated(worktree.branch.clone()))
+                        .tooltip_show_delay(controls::tooltip_delay())
                         .tooltip(controls::tooltip(
                             format!("Worktree: {}", worktree.branch),
                             Some(format!("{} · {place}", chat.folder).into()),
@@ -2583,6 +2976,7 @@ impl CompiApp {
                 header.child(
                     meta("chat-folder")
                         .child(truncated(model.folder_label.to_string()))
+                        .tooltip_show_delay(controls::tooltip_delay())
                         .tooltip(controls::tooltip(
                             chat.folder.clone(),
                             Some(place.clone().into()),
@@ -2613,6 +3007,7 @@ impl CompiApp {
                         .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                         .text_color(muted)
                         .child("Reconnecting…")
+                        .tooltip_show_delay(controls::tooltip_delay())
                         .tooltip(controls::tooltip(error, None, None)),
                 )
             })
@@ -2652,9 +3047,9 @@ impl CompiApp {
             .into_any_element()
     }
 
-    /// Restart (`RestartChat`) for a chat whose harness failed.
-    fn chat_restart_button(&self, chat: &ChatContent, cx: &Context<Self>) -> AnyElement {
-        let id = chat.id.clone();
+    /// Restart (`RestartChat`) for chat `chat`, whose harness failed.
+    fn chat_restart_button(&self, chat: &str, cx: &Context<Self>) -> AnyElement {
+        let id = chat.to_owned();
         text_button("chat-restart", "Retry")
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.restart_chat(&id, window, cx);
@@ -2663,15 +3058,17 @@ impl CompiApp {
             .into_any_element()
     }
 
-    /// The transcript, following the newest entry while the reader is at the bottom and
-    /// staying put while they read further up; before there is one, what is happening.
+    /// Chat `chat`'s transcript, following the newest entry while the reader is at the
+    /// bottom and staying put while they read further up; before there is one, what is
+    /// happening. Drawn by the chat's `TranscriptView`.
     fn render_chat_transcript(
         &self,
-        chat: &ChatContent,
+        chat: &str,
         model: &ChatModel,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let harness = chat.harness.name();
+        let harness = model.harness();
+        let name = harness.name();
         let Some(state) = &model.state else {
             return match &model.link {
                 Link::Reconnecting(error) => self.chat_message(
@@ -2681,23 +3078,23 @@ impl CompiApp {
                     cx,
                 ),
                 Link::Connecting | Link::Live => {
-                    self.chat_message(format!("Starting {harness}…").into(), None, None, cx)
+                    self.chat_message(format!("Starting {name}…").into(), None, None, cx)
                 }
             };
         };
-        if state.entries.is_empty() {
+        if state.entries.is_empty() && model.pending.is_empty() {
             return match &state.status {
                 ChatStatus::Starting => {
-                    self.chat_message(format!("Starting {harness}…").into(), None, None, cx)
+                    self.chat_message(format!("Starting {name}…").into(), None, None, cx)
                 }
                 ChatStatus::Failed { message } => self.chat_message(
-                    format!("{harness} stopped").into(),
+                    format!("{name} stopped").into(),
                     Some(message.clone()),
                     Some(self.chat_restart_button(chat, cx)),
                     cx,
                 ),
                 ChatStatus::Ready | ChatStatus::Working { .. } => self.chat_message(
-                    format!("Ask {harness} about {}", model.folder_label).into(),
+                    format!("Ask {name} about {}", model.folder_label).into(),
                     None,
                     None,
                     cx,
@@ -2707,19 +3104,15 @@ impl CompiApp {
         let rows = model.rows.clone();
         let frame = Rc::new(RowFrame {
             app: cx.entity().downgrade(),
-            chat: chat.id.as_str().into(),
+            chat: chat.into(),
             colors: *self.colors(),
             body_size: self.chat_body_size(),
             mono: self.typography.font.family.clone(),
-            mark: harness_mark(chat.harness),
+            mark: harness_mark(harness),
             permission: state.permission.clone(),
             // Retry resends the last prompt after a turn that failed.
             retry: model.send_refusal(ChatDelivery::Prompt).is_none(),
-            diff_refusal: match &model.repo {
-                Repo::At { .. } => None,
-                Repo::Reading => Some("Checking for a Git repository"),
-                Repo::None => Some("The chat's folder is not in a Git repository"),
-            },
+            diff_refusal: diff_refusal(&model.repo),
             dark: self.theme.is_dark(),
             syntax: gpui_component::theme::Theme::global(cx)
                 .highlight_theme
@@ -2731,138 +3124,20 @@ impl CompiApp {
             .min_w_0()
             .child({
                 let plan = model.plan.clone();
-                model.scroller.render(
-                    move |index, cx| rows::render_row(&rows, &plan, index, &frame, cx),
-                    cx,
-                )
+                let pending_from = model.rows.len() - model.pending.len();
+                model.scroller.render(move |index, cx| {
+                    let row = rows::render_row(&rows, &plan, index, &frame, cx);
+                    if index < pending_from {
+                        return row;
+                    }
+                    div()
+                        .w_full()
+                        .opacity(PENDING_OPACITY)
+                        .child(row)
+                        .into_any_element()
+                })
             })
             .into_any_element()
-    }
-
-    /// Over the composer while sub-agents of the chat run: how many, then each by name
-    /// with what it does (or how long it has run). A click on the count opens every
-    /// running agent's call; a click on an agent unfolds its task, steps and result in the
-    /// transcript and scrolls to it. Settings → Agents → Agents bar turns it off.
-    fn render_chat_agents(
-        &self,
-        chat: &ChatContent,
-        model: &ChatModel,
-        cx: &Context<Self>,
-    ) -> Option<AnyElement> {
-        if !self.config.chat_agents_bar {
-            return None;
-        }
-        let running = rows::running_agents(&model.state.as_ref()?.entries);
-        let &(tool, _) = running.last()?;
-        let count = format!(
-            "{} {} running",
-            running.len(),
-            if running.len() == 1 {
-                "agent"
-            } else {
-                "agents"
-            }
-        );
-        let colors = *self.colors();
-        let muted = color(modal_text_color(colors.muted, &colors));
-        let hover = color(colors.surface_hover);
-        let foreground = color(colors.foreground);
-        // Every agent of the latest running call, so its dots show who is done.
-        let statuses: Vec<_> = match model.state.as_ref()?.entries.get(tool) {
-            Some(ChatEntry::Tool(call)) => call.agents.iter().map(|agent| agent.status).collect(),
-            _ => running.iter().map(|(_, agent)| agent.status).collect(),
-        };
-        let agents: Vec<_> = running
-            .iter()
-            .enumerate()
-            .map(|(position, &(tool, agent))| {
-                let mut label = agent.id.clone();
-                if let Some(doing) = agent.activity.clone().or_else(|| rows::agent_time(agent)) {
-                    label.push_str(": ");
-                    label.push_str(&doing);
-                }
-                let (id, agent) = (chat.id.clone(), agent.id.clone());
-                div()
-                    .id(("chat-agents-agent", position))
-                    .min_w_0()
-                    .h_full()
-                    .px_1()
-                    .flex()
-                    .items_center()
-                    .rounded(ui_rems(RADIUS_CONTROL))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(hover).text_color(foreground))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(label),
-                    )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.reveal_chat_tool(&id, tool, Some(agent.as_str()));
-                        cx.notify();
-                    }))
-            })
-            .collect();
-        let id = chat.id.clone();
-        let mut tools = Vec::new();
-        for &(tool, _) in &running {
-            if tools.last() != Some(&tool) {
-                tools.push(tool);
-            }
-        }
-        Some(
-            div()
-                .flex_none()
-                .px_3()
-                .pt_1()
-                .child(
-                    div()
-                        .h(ui_rems(HEIGHT_CONTROL))
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                        .text_color(muted)
-                        .child(
-                            div()
-                                .id("chat-agents")
-                                .flex_none()
-                                .h_full()
-                                .px_1()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .rounded(ui_rems(RADIUS_CONTROL))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(hover).text_color(foreground))
-                                .child(rows::agents_mark(
-                                    harness_mark(chat.harness),
-                                    statuses,
-                                    &colors,
-                                ))
-                                .child(div().whitespace_nowrap().child(count))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.reveal_chat_agent_tools(&id, &tools);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .overflow_hidden()
-                                .children(agents),
-                        ),
-                )
-                .into_any_element(),
-        )
     }
 }
 
@@ -2882,5 +3157,114 @@ mod tests {
             chat_escape(true, true, true, true),
             ChatEscape::EndQueuedEdit
         );
+    }
+
+    fn prompt(text: &str) -> ChatEntry {
+        ChatEntry::User {
+            text: text.into(),
+            files: Vec::new(),
+            images: Vec::new(),
+            sent_ms: None,
+            ended_ms: None,
+        }
+    }
+
+    fn pending(text: &str, send: u64, after: usize) -> Pending {
+        Pending {
+            entry: prompt(text),
+            send,
+            after,
+            accepted: false,
+        }
+    }
+
+    fn queued(id: u64, text: &str) -> ChatQueued {
+        ChatQueued {
+            id,
+            text: text.into(),
+            files: Vec::new(),
+            images: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_daemons_entry_takes_the_place_of_the_prompt_it_repeats() {
+        let sent = [pending("fix it", 1, 0), pending("and test it", 2, 0)];
+        assert_eq!(pending_entry(&sent, &prompt("fix it")), Some(0));
+        // A later prompt can arrive first: a steer the harness takes before the next turn.
+        assert_eq!(pending_entry(&sent, &prompt("and test it")), Some(1));
+        // Another prompt, the agent's reply or a switch line is not one of them.
+        assert_eq!(pending_entry(&sent, &prompt("something else")), None);
+        assert_eq!(
+            pending_entry(
+                &sent,
+                &ChatEntry::Agent {
+                    text: "fix it".into()
+                }
+            ),
+            None
+        );
+        // Its attachments must match too.
+        let with_file = ChatEntry::User {
+            text: "fix it".into(),
+            files: vec!["C:/repo/a.rs".into()],
+            images: Vec::new(),
+            sent_ms: Some(1),
+            ended_ms: None,
+        };
+        assert_eq!(pending_entry(&sent, &with_file), None);
+    }
+
+    #[test]
+    fn the_same_prompt_sent_twice_is_taken_once_per_entry() {
+        let mut sent = vec![pending("again", 1, 0), pending("again", 2, 0)];
+        let first = pending_entry(&sent, &prompt("again")).unwrap();
+        assert_eq!(sent.remove(first).send, 1);
+        let second = pending_entry(&sent, &prompt("again")).unwrap();
+        assert_eq!(sent.remove(second).send, 2);
+        assert_eq!(pending_entry(&sent, &prompt("again")), None);
+    }
+
+    #[test]
+    fn a_prompt_the_daemon_queued_leaves_the_transcript_for_the_queue() {
+        let sent = [pending("steer this", 1, 3), pending("and this", 2, 3)];
+        let was = [queued(7, "steer this")];
+        // The same text queued earlier is not this prompt; only what was newly queued is.
+        assert_eq!(queued_pending(&sent, &was, &was), Vec::<usize>::new());
+        let now = [queued(7, "steer this"), queued(8, "steer this")];
+        assert_eq!(queued_pending(&sent, &was, &now), vec![0]);
+        let both = [queued(8, "and this"), queued(9, "steer this")];
+        assert_eq!(queued_pending(&sent, &[], &both), vec![0, 1]);
+    }
+
+    #[test]
+    fn a_whole_state_settles_what_it_holds_and_what_was_accepted() {
+        let mut sent = vec![
+            pending("first", 1, 1),
+            pending("queued", 2, 1),
+            pending("on its way", 3, 1),
+            pending("taken", 4, 1),
+        ];
+        sent[3].accepted = true;
+        let state = ChatState {
+            // "first" before the send does not count; the one after it does.
+            entries: vec![prompt("first"), prompt("first")],
+            queued: vec![queued(1, "queued")],
+            ..ChatState::default()
+        };
+        assert_eq!(settled_pending(&sent, &state), vec![0, 1, 3]);
+        // An entry from before the send settles nothing.
+        let earlier = ChatState {
+            entries: vec![prompt("first")],
+            ..ChatState::default()
+        };
+        assert_eq!(settled_pending(&sent[..1], &earlier), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_refused_prompt_comes_back_before_what_was_typed_since() {
+        assert_eq!(restored_draft("fix it", ""), "fix it");
+        assert_eq!(restored_draft("fix it", "  \n"), "fix it");
+        assert_eq!(restored_draft("fix it\n", "and test"), "fix it\nand test");
     }
 }

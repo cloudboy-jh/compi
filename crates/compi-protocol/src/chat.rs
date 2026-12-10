@@ -555,6 +555,11 @@ pub struct ChatState {
     /// Prompts waiting for the running turn to end, sent in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued: Vec<ChatQueued>,
+    /// A turn that did not end on its own (stopped, failed, cut short) holds `queued`:
+    /// nothing goes until the user sends it (`SendQueuedChat`), clears it
+    /// (`ClearQueuedChat`), or sends or queues another prompt, which goes first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queue_held: bool,
     /// The model providers signed in with a subscription plan, with what is left of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plans: Vec<ChatPlan>,
@@ -619,6 +624,7 @@ impl ChatState {
             ChatEvent::Permission { permission } => self.permission = permission,
             ChatEvent::Question { question } => self.question = question,
             ChatEvent::Queued { queued } => self.queued = queued,
+            ChatEvent::QueueHeld { held } => self.queue_held = held,
             ChatEvent::Plans { plans } => self.plans = plans,
             ChatEvent::Providers { providers } => self.providers = providers,
             ChatEvent::Login { login } => self.login = login,
@@ -1277,6 +1283,10 @@ pub enum ChatEvent {
     /// The queued prompts, all of them.
     Queued {
         queued: Vec<ChatQueued>,
+    },
+    /// Whether a stopped turn holds the queue (`ChatState::queue_held`).
+    QueueHeld {
+        held: bool,
     },
     Plans {
         plans: Vec<ChatPlan>,

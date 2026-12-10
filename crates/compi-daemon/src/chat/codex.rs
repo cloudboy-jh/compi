@@ -3,9 +3,11 @@
 //! experimental API on, for collaboration modes), says `initialized`, lists the models
 //! (`model/list`) and opens the chat's thread: `thread/resume` for a chat with a session,
 //! else `thread/start`. Each prompt is a turn (`turn/start`, stopped by
-//! `turn/interrupt`); Codex streams it as items (`item/started`, their deltas,
-//! `item/completed`) and ends it with `turn/completed`. It asks for approvals and the
-//! user's answers as requests of its own, which Compi answers.
+//! `turn/interrupt`); a prompt sent while one runs goes into it (`turn/steer`), unless
+//! a setting changed since it began: that takes a turn of its own. Codex streams a turn
+//! as items (`item/started`, their deltas, `item/completed`) and ends it with
+//! `turn/completed`. It asks for approvals and the user's answers as requests of its
+//! own, which Compi answers.
 //!
 //! A thread is the chat's session. Replies and plan-mode plans stream into agent entries,
 //! reasoning into thoughts; commands, file changes, MCP, web and other tool calls,
@@ -54,8 +56,7 @@ pub(super) const WIRE: Wire = Wire {
     line: |_, _, _| {},
     session_with_first_prompt: false,
     prompt,
-    // Codex takes prompts as turns of their own: they queue.
-    steer: None,
+    steer: Some((can_steer, steer)),
     cancel,
     interrupt,
     answer,
@@ -152,6 +153,8 @@ enum Pending {
     StartThread,
     ResumeThread,
     Turn,
+    /// A prompt handed to the running turn (`turn/steer`).
+    Steer(Prompt),
     /// Requests whose answer changes nothing (`turn/interrupt`, `thread/unsubscribe`).
     Quiet,
     /// The threads for a window, page by page.
@@ -398,6 +401,18 @@ fn response(inner: &mut Inner, id: &Value, message: &Value) {
             if inner.state.working() {
                 inner.prompt_ended(Err(error));
             }
+        }
+        // The turn took the prompt: it shows where the turn took it.
+        (Pending::Steer(prompt), Ok(_)) => {
+            inner.end_thought();
+            inner.activity_ms = super::now_ms();
+            inner.push_prompt(&prompt);
+        }
+        // The turn ended first, or Codex declined: the prompt waits its turn, first in
+        // line.
+        (Pending::Steer(prompt), Err(_)) => {
+            inner.enqueue(prompt, true);
+            inner.send_queued();
         }
         (Pending::Quiet, _) => {}
         (
@@ -854,6 +869,35 @@ fn turn_named(inner: &mut Inner, turn: &str) {
     if std::mem::take(&mut codex.interrupt_due) {
         interrupt(inner);
     }
+}
+
+/// Whether the running turn takes a prompt now: Codex named it, no stop is under way,
+/// and the model, reasoning effort and mode are as it began with, since `turn/steer`
+/// carries no settings.
+fn can_steer(inner: &Inner) -> bool {
+    let codex = inner.codex_state();
+    codex.thread.is_some()
+        && codex.turn.is_some()
+        && !codex.interrupting
+        && !codex.interrupt_due
+        && codex.model == codex.thread_model
+        && codex.effort == codex.thread_effort
+        && codex.mode == codex.thread_mode
+}
+
+/// Hands `prompt` to the running turn (`turn/steer`); it shows once Codex took it.
+fn steer(inner: &mut Inner, harness: &str, prompt: Prompt) -> Result<(), String> {
+    let codex = inner.codex_state();
+    let (Some(thread), Some(turn)) = (codex.thread.clone(), codex.turn.clone()) else {
+        return Err(format!("{harness} has no turn running"));
+    };
+    let params = json!({
+        "threadId": thread,
+        "expectedTurnId": turn,
+        "input": prompt_input(&prompt),
+    });
+    request(inner, "turn/steer", params, Pending::Steer(prompt));
+    Ok(())
 }
 
 /// Stops the running turn: what Codex waits on is cancelled.

@@ -33,6 +33,7 @@ pub(in crate::gui) mod program_status;
 pub(in crate::gui) mod project_icon_picker;
 pub(in crate::gui) mod project_settings;
 pub(in crate::gui) mod prompt;
+pub(in crate::gui) mod regions;
 pub(in crate::gui) mod rem_scope;
 pub(in crate::gui) mod remote;
 pub(in crate::gui) mod review;
@@ -638,6 +639,21 @@ pub(super) struct DividerDrag {
     revision: u64,
     index: usize,
     tree: LayoutNode,
+    /// The pane sizes content is laid out at while the divider moves, and when they
+    /// were taken: text re-measures and shells reflow at most every `DIVIDER_SETTLE`.
+    settled: (Instant, HashMap<PaneId, (f32, f32)>),
+}
+
+/// How often a moving divider lets pane content re-measure and shells reflow.
+const DIVIDER_SETTLE: Duration = Duration::from_millis(100);
+
+/// Each tiled pane's size in `layout`.
+fn settled_sizes(layout: &WorkspaceLayout) -> HashMap<PaneId, (f32, f32)> {
+    layout
+        .panes
+        .iter()
+        .map(|pane| (pane.pane_id.clone(), (pane.rect.width, pane.rect.height)))
+        .collect()
 }
 
 /// Height of a floating pane's title strip, above its terminal body.
@@ -969,6 +985,8 @@ impl CompiApp {
             &config.path,
             cx,
         );
+        let sidebar = sidebar::SidebarUi::new(window, cx);
+        let regions = regions::Regions::new(sidebar.search_input(), window, cx);
         let mut this = Self {
             started_at,
             target,
@@ -1005,7 +1023,8 @@ impl CompiApp {
             remote: Default::default(),
             tab_scroll_handle: ScrollHandle::new(),
             workspace_scroll: ScrollHandle::new(),
-            sidebar: sidebar::SidebarUi::new(window, cx),
+            sidebar,
+            regions,
             sidebar_open: false,
             whats_new_expanded: false,
             settings_update_notes_expanded: false,
@@ -1079,6 +1098,7 @@ impl CompiApp {
             pane_zoom: PaneZoomState::default(),
             layout: None,
             divider_drag: None,
+            closing_focus: None,
             preview_layout: None,
             last_resize: Instant::now() - Duration::from_secs(1),
             loading_surfaces: false,
@@ -1215,25 +1235,87 @@ impl CompiApp {
         })
         .detach();
         this.watch_content_files(window, cx);
-        cx.spawn(async move |weak, cx| {
+        /// Handles `first`, then the events waiting behind it for up to
+        /// [`UI_EVENT_BUDGET`], so input is never starved; whether there were any. Text
+        /// streaming into a chat redraws once its view parsed it, not before.
+        fn take_events(
+            this: &mut CompiApp,
+            first: Option<UiEvent>,
+            events: &async_channel::Receiver<UiEvent>,
+            cx: &mut Context<CompiApp>,
+        ) -> bool {
+            let started = Instant::now();
+            let mut next = first.or_else(|| events.try_recv().ok());
+            let took = next.is_some();
+            let mut redraw = false;
+            while let Some(event) = next {
+                redraw |= !matches!(&event, UiEvent::Chat(update) if update.streams_text());
+                this.handle_event(event, cx);
+                next = (started.elapsed() < UI_EVENT_BUDGET)
+                    .then(|| events.try_recv().ok())
+                    .flatten();
+            }
+            if redraw {
+                cx.notify();
+            }
+            took
+        }
+        // An event after a quiet spell is handled at once. While more keep coming, each
+        // frame takes what arrived since the last just before it draws, so a stream shows
+        // once per frame. A window that draws no frames (hidden) takes them after
+        // `UI_EVENT_FRAME_WAIT` instead.
+        cx.spawn_in(window, async move |weak, cx| {
+            // What the frame took, sent by the frame.
+            let (frame_tx, frame_rx) = async_channel::bounded::<bool>(1);
+            let mut frame_due = false;
             while let Ok(first) = rx.recv().await {
-                let started = Instant::now();
                 if weak
-                    .update(cx, |this, cx| {
-                        this.handle_event(first, cx);
-                        while started.elapsed() < UI_EVENT_BUDGET {
-                            let Ok(event) = rx.try_recv() else {
-                                break;
-                            };
-                            this.handle_event(event, cx);
-                        }
-                        cx.notify();
-                    })
+                    .update(cx, |this, cx| take_events(this, Some(first), &rx, cx))
                     .is_err()
                 {
-                    break;
+                    return;
                 }
-                cx.background_executor().timer(UI_EVENT_YIELD).await;
+                loop {
+                    if !frame_due {
+                        let (weak, rx, frame_tx) = (weak.clone(), rx.clone(), frame_tx.clone());
+                        let scheduled = cx.update(|window, _| {
+                            window.on_next_frame(move |_, cx| {
+                                let took = weak
+                                    .update(cx, |this, cx| take_events(this, None, &rx, cx))
+                                    .unwrap_or(false);
+                                let _ = frame_tx.try_send(took);
+                            });
+                        });
+                        if scheduled.is_err() {
+                            return;
+                        }
+                        frame_due = true;
+                    }
+                    let waited = gpui::FutureExt::with_timeout(
+                        frame_rx.recv(),
+                        UI_EVENT_FRAME_WAIT,
+                        cx.background_executor(),
+                    )
+                    .await;
+                    let took = match waited {
+                        Ok(Ok(took)) => {
+                            frame_due = false;
+                            took
+                        }
+                        Ok(Err(_)) => return,
+                        // No frame came: the frame asked for stays due and takes later
+                        // events once it comes.
+                        Err(_) => {
+                            match weak.update(cx, |this, cx| take_events(this, None, &rx, cx)) {
+                                Ok(took) => took,
+                                Err(_) => return,
+                            }
+                        }
+                    };
+                    if !took {
+                        break;
+                    }
+                }
             }
         })
         .detach();
@@ -1908,6 +1990,17 @@ impl CompiApp {
                 .map(|tab| (tab.id.clone(), tab.layout.clone())),
             _ => None,
         };
+        let relayout = matches!(
+            &operation,
+            WorkspaceMutation::SplitPane { .. }
+                | WorkspaceMutation::RemovePane { .. }
+                | WorkspaceMutation::DetachPane { .. }
+        );
+        let leaving = match &operation {
+            WorkspaceMutation::RemovePane { pane_id }
+            | WorkspaceMutation::DetachPane { pane_id } => Some(pane_id.clone()),
+            _ => None,
+        };
         let mutation = MutationRequest {
             server_id: workspace.server_id.clone(),
             expected_generation: workspace.server_generation.clone(),
@@ -1922,6 +2015,31 @@ impl CompiApp {
         let mutation_id = mutation.mutation_id.clone();
         let sessions = workspace.sessions.clone();
         self.mutation_pending = true;
+        if relayout {
+            // Panes glide to the layout the reply brings; a new pane grows from its split.
+            self.arm_landing();
+        }
+        if let Some(pane) = leaving {
+            // A pane leaving the shown tab goes at once: its neighbours take its room
+            // while the reply is on its way (the surface may end first, leaving the pane
+            // blank), and the reply's own tree replaces this preview.
+            let tree = self
+                .selected_tab()
+                .filter(|tab| leaf_node(&tab.layout, &pane).is_some())
+                .map(|tab| tab.layout.clone());
+            self.preview_layout = tree
+                .as_ref()
+                .and_then(|tree| layout::without_panes(tree, &|id| *id == pane));
+            // The keyboard goes with the room to the pane taking it, so nothing typed
+            // before the reply reaches the closing pane; a refusal brings it back.
+            if self.preview_layout.is_some()
+                && self.focused_pane() == Some(&pane)
+                && let Some(heir) = tree.as_ref().and_then(|tree| heir_pane(tree, &pane))
+            {
+                self.focus_pane(heir);
+                self.closing_focus = Some(pane);
+            }
+        }
         let sender = self.event_tx.clone();
         let target = self.target.clone();
         thread::spawn(move || {
@@ -2308,6 +2426,7 @@ impl CompiApp {
             let shell_focus = self.shell_focus();
             self.state.reconcile(self.workspace.as_ref(), &workspace);
             self.sidebar.workspace_changed();
+            self.regions.workspace += 1;
             self.workspace = Some(workspace);
             self.sync_visible_views();
             self.views_settled(shell_focus);
@@ -2315,6 +2434,10 @@ impl CompiApp {
             self.refresh_unsaved_prompt();
             self.save_state();
         } else {
+            // The same revision can still carry other surface details.
+            if self.workspace.as_ref() != Some(&workspace) {
+                self.regions.workspace += 1;
+            }
             self.workspace = Some(workspace);
         }
         self.reap_retired_views();
@@ -2440,6 +2563,7 @@ impl CompiApp {
             }
             UiEvent::ProjectIconFound { project, icon } => {
                 self.project_icons.found(project, icon, cx);
+                self.regions.touch_sidebar();
             }
             UiEvent::PaletteProjectFilesSearched { request, result } => {
                 self.palette_project_files_searched(request, result);
@@ -2489,14 +2613,21 @@ impl CompiApp {
                 result,
             } => self.prompt_responded(job, request, result),
             UiEvent::ProgramStatusWatched { surfaces, chats } => {
-                self.program_status.replace_all(surfaces, chats)
+                self.program_status.replace_all(surfaces, chats);
+                self.regions.status += 1;
             }
             UiEvent::ProgramStatusChanged(status) => {
                 self.notice_program_status(&status, cx);
+                if self.program_status.status(&status.surface_id) != Some(&status) {
+                    self.regions.status += 1;
+                }
                 self.program_status.update(status);
             }
             UiEvent::ChatProgramStatusChanged(status) => {
                 self.notice_chat_program_status(&status, cx);
+                if self.program_status.chat_records(&status.chat_id) != status.records.as_slice() {
+                    self.regions.status += 1;
+                }
                 self.program_status.update_chat(status);
             }
             UiEvent::Monitor(event) => self.monitor_event(event),
@@ -2534,6 +2665,7 @@ impl CompiApp {
                 self.mutation_pending = false;
                 self.preview_layout = None;
                 self.divider_drag = None;
+                let closing_focus = self.closing_focus.take();
                 match result {
                     Ok((workspace, receipt)) => {
                         self.global_error = None;
@@ -2564,6 +2696,10 @@ impl CompiApp {
                         self.remote_split_finished(None);
                         self.sidebar_mutation_finished(None, cx);
                         self.draft_mutation_finished(None, cx);
+                        // The pane stays: the keyboard returns to it with the old layout.
+                        if let Some(pane) = closing_focus {
+                            self.focus_pane(pane);
+                        }
                     }
                 }
                 self.open_pending();
@@ -3118,6 +3254,7 @@ impl CompiApp {
                     pending_scroll: None,
                     resized_at: None,
                     wheel: input::WheelAccumulator::default(),
+                    history_glide: HistoryGlide::default(),
                     selection: None,
                     selecting: false,
                     mouse_reporting_down: false,
@@ -3251,7 +3388,9 @@ impl CompiApp {
         self.sync_visible_views();
         self.save_state();
         if let Some(index) = self.strip_index(&id) {
+            // The strip scrolls at its next layout, which only a draw of it runs.
             self.tab_scroll_handle.scroll_to_item(index);
+            self.regions.touch_tab_strip();
         }
     }
 
@@ -3328,7 +3467,8 @@ impl CompiApp {
     }
 
     /// The surface behind panes and tabs: the app background, or in Comfy the terminal
-    /// background slightly darkened so islands read against it whatever the themes.
+    /// background darkened so islands read against it by tone alone, whatever the
+    /// themes: they rest without an edge line.
     /// Terminal colours themselves are never changed.
     fn canvas_color(&self) -> u32 {
         if !self.comfy() {
@@ -3337,7 +3477,7 @@ impl CompiApp {
         let terminal = self.terminal_theme.terminal().background & 0x00ff_ffff;
         let channel = |shift: u32| ((terminal >> shift) & 0xff) as f32 / 255.0;
         let luminance = 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0);
-        blend_rgb(terminal, 0, if luminance < 0.5 { 0.3 } else { 0.06 })
+        blend_rgb(terminal, 0, if luminance < 0.5 { 0.3 } else { 0.08 })
     }
 
     /// Comfy's canvas tone at the window's background opacity, painted around the
@@ -3408,7 +3548,17 @@ impl CompiApp {
         }
     }
 
+    /// Lays the panes out for the window as it is now; returns whether another frame
+    /// is owed (a landing plays, or a resize waits). Nothing is computed while the inputs
+    /// of the last settled pass hold.
     fn rebuild_layout(&mut self, window: &Window, force: bool) -> bool {
+        if self
+            .regions
+            .layout
+            .holds(&self.layout_key(window), force, self.motion.landing())
+        {
+            return false;
+        }
         let (viewport_width, viewport_height) = logical_viewport_dimensions(window);
         let metrics = self.metrics();
         let available = layout::Size {
@@ -3484,10 +3634,22 @@ impl CompiApp {
             Instant::now(),
         );
         let landing = motion == motion::MotionStep::Landing;
+        // A moving divider lets content re-measure and shells reflow at most every
+        // `DIVIDER_SETTLE`; its release forces both.
+        if let (Some(drag), Some((_, layout))) = (&mut self.divider_drag, &tiled)
+            && (force || drag.settled.0.elapsed() >= DIVIDER_SETTLE)
+        {
+            drag.settled = (Instant::now(), settled_sizes(layout));
+        }
+        let throttle = if self.divider_drag.is_some() {
+            DIVIDER_SETTLE
+        } else {
+            Duration::from_millis(32)
+        };
         let resize_due = !landing
             && (force
                 || motion == motion::MotionStep::Landed
-                || self.last_resize.elapsed() >= Duration::from_millis(32));
+                || self.last_resize.elapsed() >= throttle);
         let mut needs_frame = landing;
         let tiled_panes = tiled.as_ref().map_or(&[][..], |(_, layout)| &layout.panes);
         let geometries = tiled_panes
@@ -3528,7 +3690,44 @@ impl CompiApp {
         }
         self.layout = tiled.map(|(_, layout)| layout);
         self.zoom_layout = zoom_layout;
+        // Taken after the resizes above, which moved terminal grids to this layout.
+        let key = self.layout_key(window);
+        self.regions.layout.record(key, !needs_frame);
         needs_frame
+    }
+
+    /// What `rebuild_layout` computes from; see `regions::LayoutKey`.
+    fn layout_key(&self, window: &Window) -> regions::LayoutKey {
+        let metrics = self.metrics();
+        let selected = self.selected_tab().map(|tab| tab.id.clone());
+        let mut views = regions::Stamp::default();
+        for view in &self.surface_views {
+            views
+                .add(view.id)
+                .add(&view.pane_id)
+                .add((view.cols, view.rows));
+        }
+        views.add(self.focused_view().map(|view| view.id));
+        regions::LayoutKey {
+            viewport: logical_viewport_dimensions(window),
+            extent: self.sidebar_extent(),
+            metrics: [
+                metrics.cell_width,
+                metrics.line_height,
+                metrics.divider_thickness,
+                metrics.margin,
+                metrics.scale_factor,
+            ],
+            workspace: self.regions.workspace,
+            zoom: selected
+                .as_ref()
+                .and_then(|tab| self.pane_zoom.pane(tab).cloned()),
+            selected,
+            preview: self.preview_layout.is_some(),
+            floating: self.state.floating.clone(),
+            views: views.finish(),
+            held: (self.layout.is_some(), self.zoom_layout.is_some()),
+        }
     }
 
     /// Floating frames from their saved fractions, never smaller than one minimum
@@ -3672,6 +3871,31 @@ fn collect_leaves(tree: &LayoutNode, output: &mut Vec<(PaneId, Option<SurfaceId>
             collect_leaves(second, output);
         }
     }
+}
+
+/// The pane that takes `pane`'s room when it closes: the leaf of its sibling nearest
+/// to it (the sibling's last leaf when `pane` is the second side, else its first).
+fn heir_pane(tree: &LayoutNode, pane: &PaneId) -> Option<PaneId> {
+    let LayoutNode::Split { first, second, .. } = tree else {
+        return None;
+    };
+    let edge = |node: &LayoutNode, last: bool| {
+        let mut leaves = Vec::new();
+        collect_leaves(node, &mut leaves);
+        let leaf = if last {
+            leaves.pop()
+        } else {
+            leaves.into_iter().next()
+        };
+        leaf.map(|(pane, _)| pane)
+    };
+    if first.leaf_pane() == Some(pane) {
+        return edge(second, false);
+    }
+    if second.leaf_pane() == Some(pane) {
+        return edge(first, true);
+    }
+    heir_pane(first, pane).or_else(|| heir_pane(second, pane))
 }
 
 fn set_ratio(tree: &mut LayoutNode, path: &[bool], value: f32) {
@@ -3952,42 +4176,6 @@ impl CompiApp {
         if self.handle_tree_key(key, window, cx) {
             return true;
         }
-        if key.key == "escape" && self.cancel_pane_drag() {
-            cx.notify();
-            return true;
-        }
-        if key.key == "escape" && self.cancel_sidebar_drag(window, cx) {
-            cx.notify();
-            return true;
-        }
-        if key.key == "escape" && (self.dragging_tab.is_some() || self.dragging_group.is_some()) {
-            self.dragging_tab = None;
-            self.dragging_group = None;
-            self.tab_drag_origin = None;
-            self.drag_position = None;
-            cx.notify();
-            return true;
-        }
-        if key.key == "escape" && !self.tab_pick.tabs().is_empty() {
-            self.clear_tab_pick();
-            cx.notify();
-            return true;
-        }
-        if key.key == "escape" && self.divider_drag.is_some() {
-            self.divider_drag = None;
-            self.preview_layout = None;
-            self.rebuild_layout(window, true);
-            cx.notify();
-            return true;
-        }
-        if key.key == "escape"
-            && let Some(drag) = self.float_drag.take()
-        {
-            self.state.set_float_rect(&drag.pane_id, drag.before);
-            self.rebuild_layout(window, true);
-            cx.notify();
-            return true;
-        }
         if self.overlay.is_some() {
             if self.overlay_closing_since.is_some() {
                 return true;
@@ -4097,6 +4285,42 @@ impl CompiApp {
                     }
                 }
             }
+            cx.notify();
+            return true;
+        }
+        if key.key == "escape" && self.cancel_pane_drag() {
+            cx.notify();
+            return true;
+        }
+        if key.key == "escape" && self.cancel_sidebar_drag(window, cx) {
+            cx.notify();
+            return true;
+        }
+        if key.key == "escape" && (self.dragging_tab.is_some() || self.dragging_group.is_some()) {
+            self.dragging_tab = None;
+            self.dragging_group = None;
+            self.tab_drag_origin = None;
+            self.drag_position = None;
+            cx.notify();
+            return true;
+        }
+        if key.key == "escape" && !self.tab_pick.tabs().is_empty() {
+            self.clear_tab_pick();
+            cx.notify();
+            return true;
+        }
+        if key.key == "escape" && self.divider_drag.is_some() {
+            self.divider_drag = None;
+            self.preview_layout = None;
+            self.rebuild_layout(window, true);
+            cx.notify();
+            return true;
+        }
+        if key.key == "escape"
+            && let Some(drag) = self.float_drag.take()
+        {
+            self.state.set_float_rect(&drag.pane_id, drag.before);
+            self.rebuild_layout(window, true);
             cx.notify();
             return true;
         }
@@ -4575,12 +4799,14 @@ impl CompiApp {
                 }
             }
             Command::ToggleSidebar => {
+                self.arm_landing();
                 self.sidebar_open = !self.sidebar_open;
                 if self.sidebar_open {
                     self.clear_whats_new_dot(window, cx);
                 }
             }
             Command::ResetSidebarWidth => {
+                self.arm_landing();
                 self.sidebar_width = self.config.configured_sidebar_width;
                 self.state.sidebar_width = self.sidebar_width;
                 self.save_state();
@@ -5524,6 +5750,27 @@ impl CompiApp {
         choices
     }
 
+    /// Every image this window's caches hold for drawing: live terminals' graphics,
+    /// previews, the inspected image, Monitor's icons and content panes' images.
+    fn cached_images(&self) -> impl Iterator<Item = &Arc<RenderImage>> {
+        self.surface_views
+            .iter()
+            .filter(|view| !view.stop.load(Ordering::Acquire))
+            .flat_map(|view| view.image_cache.values().map(|(_, image)| image))
+            .chain(
+                self.image_previews
+                    .iter()
+                    .map(|preview| &preview.image.thumbnail),
+            )
+            .chain(
+                self.image_inspector
+                    .iter()
+                    .filter_map(|inspector| inspector.image.as_ref()),
+            )
+            .chain(self.monitor.icon_images())
+            .chain(self.content.images())
+    }
+
     pub(super) fn render_workspace_window(
         &mut self,
         window: &mut Window,
@@ -5569,9 +5816,13 @@ impl CompiApp {
                 ui_text_sizes,
                 window,
             );
+            self.regions.redraw_views(window);
+            self.redraw_transcripts(window);
         }
         if self.refresh_typography(window) {
             self.rebuild_layout(window, true);
+            self.regions.redraw_views(window);
+            self.redraw_transcripts(window);
         }
         self.restart_visible_lost_shell();
         self.prune_tab_menu(window, cx);
@@ -5584,7 +5835,7 @@ impl CompiApp {
         }
         self.sync_editor_theme(cx);
         controls::set_spinner_style(self.config.spinner);
-        motion::set_motion(self.config.motion);
+        motion::set_motion(self.config.motion, cx);
         self.prepare_views(window, cx);
         self.prepare_content(window, cx);
         self.prepare_settings(window, cx);
@@ -5607,40 +5858,33 @@ impl CompiApp {
             window.on_next_frame(move |_, cx| cx.notify(view_id));
         }
         // Release sprite-atlas entries as application caches release offscreen
-        // graphics, removed previews, and closed inspections.
-        self.rendered_image_ids.clear();
-        let images = self
-            .surface_views
-            .iter()
-            .filter(|view| !view.stop.load(Ordering::Acquire))
-            .flat_map(|view| view.image_cache.values().map(|(_, image)| image))
-            .chain(
-                self.image_previews
-                    .iter()
-                    .map(|preview| &preview.image.thumbnail),
-            )
-            .chain(
-                self.image_inspector
-                    .iter()
-                    .filter_map(|inspector| inspector.image.as_ref()),
-            )
-            .chain(self.monitor.icon_images())
-            .chain(self.content.images());
-        for image in images {
-            let id = Arc::as_ptr(image) as usize;
-            self.rendered_image_ids.insert(id);
-            self.rendered_images
-                .entry(id)
-                .or_insert_with(|| image.clone());
-        }
-        self.rendered_images.retain(|id, image| {
-            if self.rendered_image_ids.contains(id) {
-                true
-            } else {
-                let _ = window.drop_image(image.clone());
-                false
+        // graphics, removed previews, and closed inspections. While the caches hold
+        // the images of the last scan, there is nothing to match.
+        let images = regions::ImageSetKey::of(
+            self.cached_images()
+                .map(|image| Arc::as_ptr(image) as usize),
+        );
+        if self.regions.images.due(images, self.rendered_images.len()) {
+            let mut ids = std::mem::take(&mut self.rendered_image_ids);
+            let mut rendered = std::mem::take(&mut self.rendered_images);
+            ids.clear();
+            for image in self.cached_images() {
+                let id = Arc::as_ptr(image) as usize;
+                ids.insert(id);
+                rendered.entry(id).or_insert_with(|| image.clone());
             }
-        });
+            rendered.retain(|id, image| {
+                if ids.contains(id) {
+                    true
+                } else {
+                    let _ = window.drop_image(image.clone());
+                    false
+                }
+            });
+            self.regions.images.scanned(images, rendered.len());
+            self.rendered_image_ids = ids;
+            self.rendered_images = rendered;
+        }
         let colors = *self.colors();
         let title = self
             .selected_tab()
@@ -5751,10 +5995,22 @@ impl CompiApp {
                     .min_h_0()
                     .min_w_0()
                     .when(self.sidebar_open, |row| {
-                        row.child(self.scaled(
-                            crate::config::UiTextArea::Sidebar,
-                            self.render_sidebar(window, cx),
-                        ))
+                        // Its own view, drawn again only when what it shows changed.
+                        row.child(
+                            self.scaled(
+                                crate::config::UiTextArea::Sidebar,
+                                div()
+                                    .w(px(self.sidebar_extent()))
+                                    .h_full()
+                                    .flex_none()
+                                    .child(
+                                        self.regions
+                                            .sidebar
+                                            .clone()
+                                            .cached(gpui::StyleRefinement::default().size_full()),
+                                    ),
+                            ),
+                        )
                     })
                     .child(self.render_panes(cx)),
             )
@@ -5903,24 +6159,25 @@ impl CompiApp {
             None => label.to_owned(),
         };
         // A toggle that is on (the sidebar shown, a zoomed pane) has the selected fill.
+        let (rest, hover) = if active {
+            (colors.selected, colors.selected)
+        } else {
+            (controls::CLEAR, colors.surface_hover)
+        };
+        let fill = controls::hover_fill("hover", rest, hover, colors.pressed)
+            .rounded(px(RADIUS_CONTROL))
+            .inert(disabled);
         div()
             .id(id)
+            .relative()
             .size(px(HEIGHT_TOOLBAR))
             .rounded(px(RADIUS_CONTROL))
             .flex()
             .items_center()
             .justify_center()
             .when(disabled, |button| button.opacity(OPACITY_DISABLED))
-            .when(active, |button| button.bg(color(colors.selected)))
-            .hover(move |style| {
-                if disabled {
-                    style
-                } else if active {
-                    style.cursor_pointer()
-                } else {
-                    style.bg(color(colors.surface_hover)).cursor_pointer()
-                }
-            })
+            .child(fill)
+            .when(!disabled, |button| button.cursor_pointer())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when(!disabled, |button| {
                 button.on_click(cx.listener(move |this, _, window, cx| {
@@ -5928,6 +6185,7 @@ impl CompiApp {
                     cx.stop_propagation();
                 }))
             })
+            .tooltip_show_delay(controls::tooltip_delay())
             .tooltip(controls::tooltip(title, reason.map(Into::into), None))
             .child(chrome_icon(
                 icon,
@@ -5944,12 +6202,22 @@ impl CompiApp {
         let colors = *self.colors();
         div()
             .id("pane-actions-menu")
+            .relative()
             .size(px(HEIGHT_TOOLBAR))
             .rounded(px(RADIUS_CONTROL))
             .flex()
             .items_center()
             .justify_center()
-            .hover(move |style| style.bg(color(colors.surface_hover)).cursor_pointer())
+            .child(
+                controls::hover_fill(
+                    "hover",
+                    controls::CLEAR,
+                    colors.surface_hover,
+                    colors.pressed,
+                )
+                .rounded(px(RADIUS_CONTROL)),
+            )
+            .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_header_pane_menu(window, cx);
@@ -5957,7 +6225,9 @@ impl CompiApp {
                 cx.notify();
             }))
             .when(self.context_menu.is_none(), |button| {
-                button.tooltip(controls::tooltip("Pane actions", None, None))
+                button
+                    .tooltip_show_delay(controls::tooltip_delay())
+                    .tooltip(controls::tooltip("Pane actions", None, None))
             })
             .child(chrome_icon(ChromeIcon::PaneActions, color(colors.muted)))
             .into_any_element()
@@ -5971,15 +6241,18 @@ impl CompiApp {
         }
     }
 
-    fn render_titlebar(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+    /// The tab strip's chips and the new-tab drop space, scrolling sideways; drawn by
+    /// `regions::TabStripView` inside the title bar.
+    fn render_tab_chips(
+        &self,
+        motion: &mut motion::StripMotion<tab_groups::Chip>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let colors = *self.colors();
         let header_alpha = self.effective_background_opacity();
         let (window_width, _) = logical_viewport_dimensions(window);
-        let leading_width = titlebar_leading_width(window);
-        let metrics = header_metrics(window_width, leading_width);
-        let trailing_width =
-            WINDOW_CONTROLS_WIDTH + HEADER_BUTTON_SLOT_WIDTH + metrics.pane_actions_width;
-        let tab_region_right = (window_width - trailing_width).max(leading_width);
+        let metrics = header_metrics(window_width, titlebar_leading_width(window));
         let session = self
             .workspace
             .as_ref()
@@ -6035,184 +6308,227 @@ impl CompiApp {
                 .reduce(|lines, line| format!("{lines}\n{line}"))
                 .map(SharedString::from);
             // Not over its own menu or while the tab is dragged.
-            let tooltip = self.tab_menu.is_none()
+            let tooltip = !self.tab_menu_open()
                 && self.context_menu.is_none()
                 && self.dragging_tab.is_none()
                 && self.dragging_group.is_none();
             let program_status =
                 headline.map(|headline| self.program_status_glyph(headline, false));
-            div()
-                .id(("terminal-tab", index))
-                .group("terminal-tab")
-                .relative()
-                .h_full()
-                .w(px(width))
-                .flex_none()
-                .px_3()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_color(color(if selected {
-                    colors.foreground
-                } else {
-                    colors.muted
-                }))
-                .hover(|style| style.cursor_pointer())
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(2.0))
-                        .right(px(2.0))
-                        .top(px(chip_inset))
-                        .bottom(px(chip_inset))
-                        .rounded(px(RADIUS_CONTROL))
-                        .when(selected || picked, |tab| {
-                            tab.bg(color(colors.selected).opacity(header_alpha))
-                        })
-                        .when(!selected && !picked, |tab| {
-                            tab.group_hover("terminal-tab", move |style| {
-                                style.bg(color(colors.surface_hover).opacity(header_alpha))
+            let on_press = cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                let shift = event.modifiers.shift;
+                let toggle = event.modifiers.control || event.modifiers.platform;
+                if shift || toggle {
+                    // Picking only: the tab is not opened, and no drag starts.
+                    let order = this.strip_tab_order();
+                    this.pick_click(&order, &id, shift, toggle);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                this.select_terminal(id.clone(), false);
+                this.pick_click(&[], &id, false, false);
+                this.dragging_tab = Some(id.clone());
+                this.tab_drag_origin = Some(event.position);
+                this.titlebar_drag = false;
+                cx.stop_propagation();
+                cx.notify();
+            });
+            let on_menu = cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                // Picked tabs act together; otherwise the menu targets this tab
+                // without switching to it, its pane actions on its own panes.
+                let picked = context_session.clone().is_some_and(|session_id| {
+                    this.open_pick_menu(context_id.clone(), session_id, event.position, window, cx)
+                });
+                if !picked {
+                    this.open_tab_menu(context_id.clone(), event.position, window, cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+            });
+            let on_close = cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.select_terminal(close_id.clone(), false);
+                this.execute(Command::RemoveTab, window, cx);
+                cx.stop_propagation();
+            });
+            // The hover fill and the close button fade in together as the pointer
+            // comes over the chip.
+            controls::hover_fade(("tab-chip", index), move |fade, _, _| {
+                div()
+                    .id(("terminal-tab", index))
+                    .relative()
+                    .h_full()
+                    .w(px(width))
+                    .flex_none()
+                    // Narrower than its content while it widens in.
+                    .overflow_hidden()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_color(color(if selected {
+                        colors.foreground
+                    } else {
+                        colors.muted
+                    }))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(2.0))
+                            .right(px(2.0))
+                            .top(px(chip_inset))
+                            .bottom(px(chip_inset))
+                            .rounded(px(RADIUS_CONTROL))
+                            // The selected chip's fill is the strip's sliding highlight.
+                            .when(picked && !selected, |tab| {
+                                tab.bg(color(colors.selected).opacity(header_alpha))
                             })
-                        })
-                        // A pane dragged over the tab: the active drop target.
-                        .when(drop_here, |tab| {
-                            tab.border_1()
-                                .border_color(color(colors.accent))
-                                .bg(color(colors.accent).opacity(pane_drag::ZONE_FILL_ALPHA))
-                        }),
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                        let shift = event.modifiers.shift;
-                        let toggle = event.modifiers.control || event.modifiers.platform;
-                        if shift || toggle {
-                            // Picking only: the tab is not opened, and no drag starts.
-                            let order = this.strip_tab_order();
-                            this.pick_click(&order, &id, shift, toggle);
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                        this.select_terminal(id.clone(), false);
-                        this.pick_click(&[], &id, false, false);
-                        this.dragging_tab = Some(id.clone());
-                        this.tab_drag_origin = Some(event.position);
-                        this.titlebar_drag = false;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        // Picked tabs act together; otherwise the menu targets this tab
-                        // without switching to it, its pane actions on its own panes.
-                        let picked = context_session.clone().is_some_and(|session_id| {
-                            this.open_pick_menu(
-                                context_id.clone(),
-                                session_id,
-                                event.position,
-                                window,
-                                cx,
-                            )
-                        });
-                        if !picked {
-                            this.open_tab_menu(context_id.clone(), event.position, window, cx);
-                        }
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    // Glyph and title share one hover: the full title and, when panes
-                    // report, their status. The close button keeps its own.
-                    div()
-                        .id(("tab-label", index))
-                        .min_w_0()
-                        .flex_1()
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .children(program_status)
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_initial()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(primary),
-                                )
-                                .when_some(secondary, |label, secondary| {
-                                    label.child(div().flex_none().child("·")).child(
+                            .when(!selected && !picked, |tab| {
+                                let fill =
+                                    fade.mix(controls::CLEAR, colors.surface_hover, colors.pressed);
+                                tab.bg(color(fill).opacity(header_alpha))
+                            })
+                            // A pane dragged over the tab: the active drop target.
+                            .when(drop_here, |tab| {
+                                tab.border_1()
+                                    .border_color(color(colors.accent))
+                                    .bg(color(colors.accent).opacity(pane_drag::ZONE_FILL_ALPHA))
+                            }),
+                    )
+                    .on_mouse_down(MouseButton::Left, on_press)
+                    .on_mouse_down(MouseButton::Right, on_menu)
+                    .child(
+                        // Glyph and title share one hover: the full title and, when panes
+                        // report, their status. The close button keeps its own.
+                        div()
+                            .id(("tab-label", index))
+                            .min_w_0()
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .children(program_status)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
                                         div()
                                             .min_w_0()
-                                            .flex_none()
+                                            .flex_initial()
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
-                                            .child(secondary),
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(primary),
                                     )
-                                }),
-                        )
-                        .when(tooltip, |label| {
-                            label.tooltip(controls::tooltip(tooltip_title, tooltip_detail, None))
-                        }),
-                )
-                .child(
-                    div()
-                        .id(("close-tab", index))
-                        .size(px(HEIGHT_INLINE))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(RADIUS_CONTROL))
-                        .invisible()
-                        .group_hover("terminal-tab", |style| style.visible())
-                        // Over the tab's own hover or selected fill, so one step stronger.
-                        .hover(move |style| style.bg(color(colors.pressed)))
-                        .cursor_pointer()
-                        .text_color(color(colors.muted))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_terminal(close_id.clone(), false);
-                            this.execute(Command::RemoveTab, window, cx);
-                            cx.stop_propagation();
-                        }))
-                        .tooltip(controls::tooltip(
-                            close_title.clone(),
-                            Some("Ends the processes in its panes".into()),
-                            None,
-                        ))
-                        .child(chrome_icon(ChromeIcon::Close, color(colors.muted))),
-                )
-                .when_some(line, |chip, (tint, last)| {
-                    chip.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right(px(if last { 4.0 } else { 0.0 }))
-                            .bottom_0()
-                            .h(px(2.0))
-                            .bg(color(tint)),
+                                    .when_some(secondary, |label, secondary| {
+                                        label.child(div().flex_none().child("·")).child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_none()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .child(secondary),
+                                        )
+                                    }),
+                            )
+                            .when(tooltip, |label| {
+                                label
+                                    .tooltip_show_delay(controls::tooltip_delay())
+                                    .tooltip(controls::tooltip(tooltip_title, tooltip_detail, None))
+                            }),
                     )
-                })
-                .into_any_element()
+                    .child(
+                        div()
+                            .flex_none()
+                            .opacity(fade.hover)
+                            .when(fade.hover == 0.0, |close| close.invisible())
+                            .child(controls::hover_fade(
+                                ("close-tab-fade", index),
+                                move |press, _, _| {
+                                    // Over the tab's own hover or selected fill, so one
+                                    // step stronger.
+                                    let fill =
+                                        press.mix(controls::CLEAR, colors.pressed, colors.pressed);
+                                    div()
+                                        .id(("close-tab", index))
+                                        .size(px(HEIGHT_INLINE))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(RADIUS_CONTROL))
+                                        .bg(color(fill))
+                                        .cursor_pointer()
+                                        .text_color(color(colors.muted))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(on_close)
+                                        .tooltip_show_delay(controls::tooltip_delay())
+                                        .tooltip(controls::tooltip(
+                                            close_title,
+                                            Some("Ends the processes in its panes".into()),
+                                            None,
+                                        ))
+                                        .child(chrome_icon(ChromeIcon::Close, color(colors.muted)))
+                                },
+                            )),
+                    )
+                    .when_some(line, |chip, (tint, last)| {
+                        chip.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right(px(if last { 4.0 } else { 0.0 }))
+                                .bottom_0()
+                                .h(px(2.0))
+                                .bg(color(tint)),
+                        )
+                    })
+            })
+            .into_any_element()
         };
-        let tabs = chips.iter().enumerate().filter_map(|(index, placed)| {
+        let selected = self
+            .selected_tab()
+            .map(|tab| tab_groups::Chip::Tab(tab.id.clone()));
+        let frame = motion.frame_at(
+            regions::stamp_of(session.map(|session| &session.id)),
+            chips
+                .iter()
+                .map(|placed| (placed.chip.clone(), placed.end - placed.start)),
+            selected.as_ref(),
+            Instant::now(),
+            motion::reduced(),
+        );
+        if frame.moving {
+            window.request_animation_frame();
+        }
+        let origin = chips.first().map_or(0.0, |placed| placed.start);
+        let highlight = frame.highlight.map(|(x, width)| {
+            div()
+                .absolute()
+                .left(px(origin + x + 2.0))
+                .w(px((width - 4.0).max(0.0)))
+                .top(px(chip_inset))
+                .bottom(px(chip_inset))
+                .rounded(px(RADIUS_CONTROL))
+                .bg(color(colors.selected).opacity(header_alpha))
+        });
+        let tabs = frame.chips.into_iter().filter_map(|drawn| {
+            if drawn.leaving {
+                // A closed chip's room, collapsing where it stood.
+                return Some(div().h_full().w(px(drawn.width)).flex_none().into_any_element());
+            }
+            let index = chips.iter().position(|placed| placed.chip == drawn.key)?;
+            let placed = &chips[index];
             let session = session?;
-            let width = placed.end - placed.start;
+            let width = drawn.width;
             let group_of = |id: &TabId| {
                 session
                     .tabs
@@ -6246,6 +6562,56 @@ impl CompiApp {
                 }
             }
         });
+        div()
+            .id("terminal-tabs")
+            .size_full()
+            .flex()
+            .overflow_x_scroll()
+            .track_scroll(&self.tab_scroll_handle)
+            .on_scroll_wheel(cx.listener(Self::on_tab_scroll))
+            .children(highlight)
+            .children(tabs)
+            .when(new_tab_drop, |strip| {
+                strip.child(
+                    div()
+                        .relative()
+                        .h_full()
+                        .w(px(metrics.tab_width))
+                        .flex_none()
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .text_color(color(colors.foreground))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(2.0))
+                                .right(px(2.0))
+                                .top(px(chip_inset))
+                                .bottom(px(chip_inset))
+                                .rounded(px(RADIUS_CONTROL))
+                                .border_1()
+                                .border_color(color(colors.accent))
+                                .bg(color(colors.accent).opacity(pane_drag::ZONE_FILL_ALPHA)),
+                        )
+                        .child("New tab"),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_titlebar(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let colors = *self.colors();
+        let header_alpha = self.effective_background_opacity();
+        let (window_width, _) = logical_viewport_dimensions(window);
+        let leading_width = titlebar_leading_width(window);
+        let metrics = header_metrics(window_width, leading_width);
+        let trailing_width =
+            WINDOW_CONTROLS_WIDTH + HEADER_BUTTON_SLOT_WIDTH + metrics.pane_actions_width;
+        let tab_region_right = (window_width - trailing_width).max(leading_width);
+        let drop_mark = self.strip_drop_mark(window);
+        // The drop bar is toolbar-high, as the chips are, centred in the bar.
+        let chip_inset = (CHROME_HEIGHT - HEIGHT_TOOLBAR) / 2.0;
         div()
             .id("workspace-titlebar")
             .h(px(CHROME_HEIGHT))
@@ -6375,45 +6741,20 @@ impl CompiApp {
                 },
             )
             .when(self.tab_bar_visible(), |bar| {
+                // The chips are their own view, drawn again only when what they show
+                // changed; the bar around them stays the window's.
                 bar.child(
                     div()
-                        .id("terminal-tabs")
                         .absolute()
                         .left(px(leading_width))
                         .right(px(trailing_width))
                         .h_full()
-                        .flex()
-                        .overflow_x_scroll()
-                        .track_scroll(&self.tab_scroll_handle)
-                        .on_scroll_wheel(cx.listener(Self::on_tab_scroll))
-                        .children(tabs)
-                        .when(new_tab_drop, |strip| {
-                            strip.child(
-                                div()
-                                    .relative()
-                                    .h_full()
-                                    .w(px(metrics.tab_width))
-                                    .flex_none()
-                                    .px_3()
-                                    .flex()
-                                    .items_center()
-                                    .text_color(color(colors.foreground))
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .left(px(2.0))
-                                            .right(px(2.0))
-                                            .top(px(chip_inset))
-                                            .bottom(px(chip_inset))
-                                            .rounded(px(RADIUS_CONTROL))
-                                            .border_1()
-                                            .border_color(color(colors.accent))
-                                            .bg(color(colors.accent)
-                                                .opacity(pane_drag::ZONE_FILL_ALPHA)),
-                                    )
-                                    .child("New tab"),
-                            )
-                        }),
+                        .child(
+                            self.regions
+                                .tab_strip
+                                .clone()
+                                .cached(gpui::StyleRefinement::default().size_full()),
+                        ),
                 )
             })
             .child(
@@ -6546,30 +6887,33 @@ impl CompiApp {
     /// A thin line shows on hover or drag.
     fn render_sidebar_gap_handle(&self, cx: &Context<Self>) -> impl IntoElement {
         let tint = self.colors().muted;
+        let rest = if self.sidebar_drag {
+            tint
+        } else {
+            controls::CLEAR
+        };
         let line = 2.0 * self.seam_width();
-        div()
-            .id("sidebar-divider")
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .left(px((PANE_GUTTER - SEAM_GRAB) / 2.0))
-            .w(px(SEAM_GRAB))
-            .group("sidebar-seam")
-            .cursor(gpui::CursorStyle::ResizeLeftRight)
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px((SEAM_GRAB - line) / 2.0))
-                    .w(px(line))
-                    .when(self.sidebar_drag, |line| line.bg(color(tint)))
-                    .group_hover("sidebar-seam", move |style| style.bg(color(tint))),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(Self::on_sidebar_divider_down),
-            )
+        let on_down = cx.listener(Self::on_sidebar_divider_down);
+        controls::hover_fade("sidebar-seam", move |fade, _, _| {
+            div()
+                .id("sidebar-divider")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px((PANE_GUTTER - SEAM_GRAB) / 2.0))
+                .w(px(SEAM_GRAB))
+                .cursor(gpui::CursorStyle::ResizeLeftRight)
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px((SEAM_GRAB - line) / 2.0))
+                        .w(px(line))
+                        .bg(color(fade.mix(rest, tint, tint))),
+                )
+                .on_mouse_down(MouseButton::Left, on_down)
+        })
     }
 
     fn render_panes(&self, cx: &Context<Self>) -> AnyElement {
@@ -6655,7 +6999,7 @@ impl CompiApp {
                                 )
                                 .size(px(36.0)),
                             )
-                            .child(div().text_size(px(18.0)).child("No open tabs"))
+                            .child(div().text_size(px(UI_TITLE_TEXT_SIZE)).child("No open tabs"))
                             .child(div().w_full().text_color(color(colors.muted)).child(
                                 if hidden {
                                     "Start a shell, or bring back a hidden tab. Hidden tabs keep running."
@@ -6668,6 +7012,57 @@ impl CompiApp {
             );
         };
         let comfy = self.comfy();
+        let leaving = self.leaving_rects();
+        // Settings pages fading out where they stood: under the pane now there, which
+        // comes in over them; over a pane's closing room, clipped to it as it collapses.
+        let (mut settings_under, mut settings_over) = (Vec::new(), Vec::new());
+        for (pane_id, stood) in self.settings_exits() {
+            let shown = layout
+                .panes
+                .iter()
+                .find(|pane| pane.pane_id == pane_id)
+                .map(|pane| self.drawn_rect(&pane.pane_id, pane.rect));
+            let within = |room: &layout::Rect| {
+                room.x >= stood.x - 1.0
+                    && room.y >= stood.y - 1.0
+                    && room.x + room.width <= stood.x + stood.width + 1.0
+                    && room.y + room.height <= stood.y + stood.height + 1.0
+            };
+            let clip = shown
+                .or_else(|| leaving.iter().copied().find(within))
+                .unwrap_or(stood);
+            let Some(page) = self.render_settings_exit(&pane_id, cx) else {
+                continue;
+            };
+            let page = div()
+                .absolute()
+                .left(px(clip.x))
+                .top(px(clip.y))
+                .w(px(clip.width))
+                .h(px(clip.height))
+                .overflow_hidden()
+                .when(comfy, |room| room.rounded(px(PANE_RADIUS)))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(stood.x - clip.x))
+                        .top(px(stood.y - clip.y))
+                        .w(px(stood.width))
+                        .h(px(stood.height))
+                        .flex()
+                        .flex_col()
+                        .bg(material_color(
+                            colors.background,
+                            self.effective_background_opacity(),
+                        ))
+                        .child(page),
+                );
+            if shown.is_some() {
+                settings_under.push(page);
+            } else {
+                settings_over.push(page);
+            }
+        }
         // Focus needs marking only when there is another pane to tell it apart from.
         let mark_focus = layout.panes.len() + self.float_layouts.len() > 1;
         // While a pane is being moved, the drop zones are the only emphasis.
@@ -6678,57 +7073,57 @@ impl CompiApp {
         let shadow = comfy && self.effective_background_opacity() >= 1.0;
         let panes = layout.panes.iter().enumerate().map(|(index, geometry)| {
             let focused = self.focused_pane() == Some(&geometry.pane_id);
-            // Comfy islands keep the theme's edge so they read against any canvas colour;
-            // Compact panes are separated by seams.
-            let edge = if marking && focused && indicator == FocusIndicator::Outline {
-                Some(colors.accent)
-            } else {
-                comfy.then_some(colors.border)
-            };
-            let group = SharedString::from(format!("pane-{index}"));
+            // Islands are told apart from the canvas by tone and spacing, not an edge line
+            // (Compact panes by seams); only the Outline focus indicator draws one.
+            let edge = (marking && focused && indicator == FocusIndicator::Outline)
+                .then_some(colors.accent);
             let rect = self.drawn_rect(&geometry.pane_id, geometry.rect);
+            if geometry.surface_id.is_none() || self.shows_view(&geometry.pane_id) {
+                self.note_settings_drawn(&geometry.pane_id, rect);
+            }
             let pane = self
                 .render_pane(("pane", index), geometry, rect, cx)
-                .group(group.clone())
                 .when(comfy, |pane| pane.rounded(px(PANE_RADIUS)))
-                .when(shadow, |pane| pane.shadow(island_shadow(false)));
-            self.decorate_dragged_pane(pane, &geometry.pane_id)
-                .when(
-                    marking && !focused && indicator == FocusIndicator::Dim,
-                    |pane| pane.child(self.render_focus_dim(radius)),
-                )
-                .when(self.pane_drag.is_none(), |pane| {
-                    pane.child(self.render_pane_grip(
-                        index,
-                        group,
-                        geometry.pane_id.clone(),
-                        rect.width,
-                        cx,
-                    ))
-                })
-                .when(
-                    self.pane_drag.is_none() && self.config.program_status.panes,
-                    |pane| pane.children(self.render_pane_program_status(index, &geometry.pane_id)),
-                )
-                .when(self.pane_drag.is_none(), |pane| {
-                    pane.children(self.render_draft_return(&geometry.pane_id, true, cx))
-                })
-                .when_some(edge, |pane, edge| {
-                    // Drawn late so the outline is never covered; it has no hitbox.
-                    pane.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .when(comfy, |outline| outline.rounded(px(PANE_RADIUS)))
-                            .border_1()
-                            .border_color(color(edge)),
-                    )
-                })
-                // Over the edge, which would otherwise cover the line on the top edge.
-                .when(
-                    marking && focused && indicator == FocusIndicator::Marker,
-                    |pane| pane.child(self.render_focus_marker(&geometry.pane_id, radius)),
-                )
+                .when(shadow, |pane| pane.shadow(island_shadow(false)))
+                // What replaces a Settings page comes in over it as it fades.
+                .when_some(self.settings_fade_in(&geometry.pane_id), |pane, shown| {
+                    pane.opacity(shown)
+                });
+            let pane = self.decorate_dragged_pane(pane, &geometry.pane_id).when(
+                marking && !focused && indicator == FocusIndicator::Dim,
+                |pane| pane.child(self.render_focus_dim(radius)),
+            );
+            let still = self.pane_drag.is_none();
+            let grip = still
+                .then(|| self.render_pane_grip(index, geometry.pane_id.clone(), rect.width, cx));
+            let mut over = Vec::new();
+            if still && self.config.program_status.panes {
+                over.extend(self.render_pane_program_status(index, &geometry.pane_id));
+            }
+            if still {
+                over.extend(self.render_draft_return(&geometry.pane_id, true, cx));
+            }
+            if let Some(edge) = edge {
+                // Drawn late so the outline is never covered; it has no hitbox.
+                over.push(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .when(comfy, |outline| outline.rounded(px(PANE_RADIUS)))
+                        .border_1()
+                        .border_color(color(edge))
+                        .into_any_element(),
+                );
+            }
+            // Over the edge, which would otherwise cover the line on the top edge.
+            if marking && focused && indicator == FocusIndicator::Marker {
+                over.push(self.render_focus_marker(&geometry.pane_id, radius));
+            }
+            // The grip fades in while the pointer is over the pane.
+            controls::hover_fade(("pane-fade", index), move |fade, _, _| {
+                pane.children(grip.map(|grip| grip(fade.hover)))
+                    .children(over)
+            })
         });
         let dividers = layout.dividers.iter().enumerate().map(|(index, divider)| {
             let dragging = self
@@ -6786,49 +7181,49 @@ impl CompiApp {
             } else {
                 (!comfy).then_some(colors.border)
             };
-            div()
-                .id(("split-divider", index))
-                .absolute()
-                .left(px(zone.x))
-                .top(px(zone.y))
-                .w(px(zone.width))
-                .h(px(zone.height))
-                .group("split-seam")
-                .cursor(if side_by_side {
-                    gpui::CursorStyle::ResizeLeftRight
-                } else {
-                    gpui::CursorStyle::ResizeUpDown
-                })
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(line.x - zone.x))
-                        .top(px(line.y - zone.y))
-                        .w(px(line.width))
-                        .h(px(line.height))
-                        .when_some(line_color, |line, fill| line.bg(color(fill)))
-                        .group_hover("split-seam", move |style| style.bg(color(colors.muted))),
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        if let (Some(workspace), Some(tab), Some(layout)) =
-                            (&this.workspace, this.selected_tab(), &this.layout)
-                        {
-                            if let Some(reason) = layout.dividers[index].disabled_reason() {
-                                this.global_error = Some(reason.into());
-                            } else {
-                                this.divider_drag = Some(DividerDrag {
-                                    revision: workspace.revision,
-                                    index,
-                                    tree: tab.layout.clone(),
-                                });
-                            }
-                        }
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                )
+            let on_down = cx.listener(move |this, _, _, cx| {
+                if let (Some(workspace), Some(tab), Some(layout)) =
+                    (&this.workspace, this.selected_tab(), &this.layout)
+                {
+                    if let Some(reason) = layout.dividers[index].disabled_reason() {
+                        this.global_error = Some(reason.into());
+                    } else {
+                        this.divider_drag = Some(DividerDrag {
+                            revision: workspace.revision,
+                            index,
+                            tree: tab.layout.clone(),
+                            settled: (Instant::now(), settled_sizes(layout)),
+                        });
+                    }
+                }
+                cx.stop_propagation();
+                cx.notify();
+            });
+            let rest = line_color.unwrap_or(controls::CLEAR);
+            controls::hover_fade(("split-seam", index), move |fade, _, _| {
+                div()
+                    .id(("split-divider", index))
+                    .absolute()
+                    .left(px(zone.x))
+                    .top(px(zone.y))
+                    .w(px(zone.width))
+                    .h(px(zone.height))
+                    .cursor(if side_by_side {
+                        gpui::CursorStyle::ResizeLeftRight
+                    } else {
+                        gpui::CursorStyle::ResizeUpDown
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(line.x - zone.x))
+                            .top(px(line.y - zone.y))
+                            .w(px(line.width))
+                            .h(px(line.height))
+                            .bg(color(fade.mix(rest, colors.muted, colors.muted))),
+                    )
+                    .on_mouse_down(MouseButton::Left, on_down)
+            })
         });
         div()
             .flex_1()
@@ -6858,6 +7253,7 @@ impl CompiApp {
                                     .panes
                                     .iter()
                                     .map(|pane| self.drawn_rect(&pane.pane_id, pane.rect))
+                                    .chain(leaving.iter().copied())
                                     .collect();
                                 canvas.child(self.comfy_canvas(move |bounds| {
                                     islands
@@ -6874,7 +7270,23 @@ impl CompiApp {
                                         .collect()
                                 }))
                             })
+                            // A closed pane's room, collapsing as its neighbour widens.
+                            .children(leaving.iter().map(|rect| {
+                                div()
+                                    .absolute()
+                                    .left(px(rect.x))
+                                    .top(px(rect.y))
+                                    .w(px(rect.width))
+                                    .h(px(rect.height))
+                                    .when(comfy, |room| room.rounded(px(PANE_RADIUS)))
+                                    .bg(material_color(
+                                        self.terminal_theme.terminal().background,
+                                        self.effective_background_opacity(),
+                                    ))
+                            }))
+                            .children(settings_under)
                             .children(panes)
+                            .children(settings_over)
                             // Seams sit where panes are going; they show once panes land.
                             .when(!self.motion.landing(), |canvas| canvas.children(dividers))
                             .children(self.render_drop_preview(layout)),
@@ -6915,7 +7327,31 @@ impl CompiApp {
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         if geometry.surface_id.is_none() || self.shows_view(&geometry.pane_id) {
-            return self.render_content_pane(id, geometry, rect, cx);
+            // Content is laid out at its settled size, clipped to the frame: while a
+            // divider moves, text re-measures at most every `DIVIDER_SETTLE`.
+            let (width, height) = self
+                .divider_drag
+                .as_ref()
+                .and_then(|drag| drag.settled.1.get(&geometry.pane_id).copied())
+                .unwrap_or((rect.width, rect.height));
+            let body = layout::Rect {
+                x: 0.0,
+                y: 0.0,
+                width,
+                height,
+            };
+            let content = self
+                .render_content_pane("pane-content", geometry, body, cx)
+                .when(self.comfy(), |content| content.rounded(px(PANE_RADIUS)));
+            return div()
+                .id(id)
+                .absolute()
+                .left(px(rect.x))
+                .top(px(rect.y))
+                .w(px(rect.width))
+                .h(px(rect.height))
+                .overflow_hidden()
+                .child(content);
         }
         let colors = *self.colors();
         let pane_id = geometry.pane_id.clone();
@@ -6961,11 +7397,18 @@ impl CompiApp {
             if snapshot.modes.alternate_screen || snapshot.scrollback.is_empty() {
                 return None;
             }
-            let track = (geometry.rect.height - 2.0 * thumb_inset).max(1.0);
+            let track = (rect.height - 2.0 * thumb_inset).max(1.0);
             let visible = snapshot.cells.len().max(1) as f32;
-            let history = snapshot.scrollback.len() as f32;
+            let history_len = snapshot.scrollback.len();
+            let history = history_len as f32;
             let thumb = (track * visible / (visible + history)).max(18.0).min(track);
-            let progress = 1.0 - view.scroll_offset.min(snapshot.scrollback.len()) as f32 / history;
+            // The thumb follows the rows as they are drawn, gliding with a wheel notch.
+            let position = view.history_glide.position(
+                view.scroll_offset.min(history_len),
+                history_len,
+                Instant::now(),
+            );
+            let progress = 1.0 - position / history;
             Some(((track - thumb) * progress, thumb))
         });
         let input = cx.entity();
@@ -7204,11 +7647,9 @@ impl CompiApp {
         let menu_id = pane_id.clone();
         let actions_id = pane_id.clone();
         let close_id = pane_id.clone();
-        let group = SharedString::from(format!("floating-{index}"));
         let close_title = self.close_pane_title(&pane_id);
-        div()
+        let shell = div()
             .id(("floating-frame", index))
-            .group(group.clone())
             .absolute()
             .left(px(frame.x))
             .top(px(frame.y))
@@ -7229,118 +7670,99 @@ impl CompiApp {
                     cx.stop_propagation();
                     cx.notify();
                 }),
+            );
+        let title_bar = div()
+            .id(("floating-title", index))
+            .absolute()
+            .left(px(0.0))
+            .top(px(0.0))
+            .w(px(frame.width))
+            .h(px(FLOAT_TITLE_HEIGHT))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded_t(px(radius))
+            .border_b_1()
+            .border_color(color(colors.border))
+            .text_size(px(UI_SMALL_TEXT_SIZE))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.focus_pane(move_id.clone());
+                    this.start_float_drag(move_id.clone(), FloatDragMode::Move, event.position);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
             )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.focus_pane(menu_id.clone());
+                    this.open_pane_menu(&menu_id, event.position, Anchor::TopLeft, window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .children(program_status)
             .child(
                 div()
-                    .id(("floating-title", index))
-                    .absolute()
-                    .left(px(0.0))
-                    .top(px(0.0))
-                    .w(px(frame.width))
-                    .h(px(FLOAT_TITLE_HEIGHT))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .rounded_t(px(radius))
-                    .border_b_1()
-                    .border_color(color(colors.border))
-                    .text_size(px(UI_SMALL_TEXT_SIZE))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                            this.focus_pane(move_id.clone());
-                            this.start_float_drag(
-                                move_id.clone(),
-                                FloatDragMode::Move,
-                                event.position,
-                            );
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            this.focus_pane(menu_id.clone());
-                            this.open_pane_menu(
-                                &menu_id,
-                                event.position,
-                                Anchor::TopLeft,
-                                window,
-                                cx,
-                            );
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
-                    .children(program_status)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_color(color(if focused {
-                                colors.foreground
-                            } else {
-                                colors.muted
-                            }))
-                            .child(match tab_label {
-                                Some(tab) => format!("{title} · {tab}"),
-                                None => title,
-                            }),
-                    )
-                    .child(
-                        // Hidden until the pointer is over the float; Dock is in the menu.
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .invisible()
-                            .group_hover(group, |style| style.visible())
-                            .child(
-                                controls::icon_button(
-                                    ("floating-actions", index),
-                                    controls::IconName::Ellipsis,
-                                    "Pane actions",
-                                )
-                                .menu_open(self.context_menu.is_some())
-                                .on_click(cx.listener(
-                                    move |this, event: &ClickEvent, window, cx| {
-                                        this.open_pane_menu(
-                                            &actions_id,
-                                            event.position(),
-                                            Anchor::TopLeft,
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            )
-                            .child(
-                                controls::icon_button(
-                                    ("floating-close", index),
-                                    controls::IconName::X,
-                                    close_title,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _: &ClickEvent, window, cx| {
-                                        this.close_pane(&close_id, window, cx);
-                                        window.focus(&this.focus_handle, cx);
-                                        this.rebuild_layout(window, true);
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    ),
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(color(if focused {
+                        colors.foreground
+                    } else {
+                        colors.muted
+                    }))
+                    .child(match tab_label {
+                        Some(tab) => format!("{title} · {tab}"),
+                        None => title,
+                    }),
+            );
+        let actions = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .child(
+                controls::icon_button(
+                    ("floating-actions", index),
+                    controls::IconName::Ellipsis,
+                    "Pane actions",
+                )
+                .menu_open(self.context_menu.is_some())
+                .on_click(cx.listener(
+                    move |this, event: &ClickEvent, window, cx| {
+                        this.open_pane_menu(
+                            &actions_id,
+                            event.position(),
+                            Anchor::TopLeft,
+                            window,
+                            cx,
+                        );
+                    },
+                )),
             )
             .child(
-                self.render_pane(("floating-pane", index), &float.pane, body, cx)
-                    .rounded_b(px(radius)),
-            )
-            .child(handle(
+                controls::icon_button(
+                    ("floating-close", index),
+                    controls::IconName::X,
+                    close_title,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.close_pane(&close_id, window, cx);
+                    window.focus(&this.focus_handle, cx);
+                    this.rebuild_layout(window, true);
+                    cx.notify();
+                })),
+            );
+        let mut below = vec![
+            self.render_pane(("floating-pane", index), &float.pane, body, cx)
+                .rounded_b(px(radius))
+                .into_any_element(),
+            handle(
                 "floating-resize-right",
                 FloatDragMode::Right,
                 layout::Rect {
@@ -7349,8 +7771,9 @@ impl CompiApp {
                     width: FLOAT_RESIZE_HANDLE,
                     height: body.height,
                 },
-            ))
-            .child(handle(
+            )
+            .into_any_element(),
+            handle(
                 "floating-resize-bottom",
                 FloatDragMode::Bottom,
                 layout::Rect {
@@ -7359,8 +7782,9 @@ impl CompiApp {
                     width: frame.width,
                     height: FLOAT_RESIZE_HANDLE,
                 },
-            ))
-            .child(handle(
+            )
+            .into_any_element(),
+            handle(
                 "floating-resize-corner",
                 FloatDragMode::Corner,
                 layout::Rect {
@@ -7369,28 +7793,46 @@ impl CompiApp {
                     width: 2.0 * FLOAT_RESIZE_HANDLE,
                     height: 2.0 * FLOAT_RESIZE_HANDLE,
                 },
-            ))
-            .when(
-                marking && !focused && indicator == FocusIndicator::Dim,
-                |frame| frame.child(self.render_focus_dim(radius)),
             )
-            .child(
-                // Drawn last so the outline is never covered; it has no hitbox. The
-                // keyboard owner's accent border is its focus mark under every
-                // focus-indicator setting.
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(px(radius))
-                    .border_1()
-                    .border_color(color(if focused {
-                        colors.accent
-                    } else {
-                        colors.border
-                    })),
-            )
-            .children(self.record_browser_float(index))
-            .into_any_element()
+            .into_any_element(),
+        ];
+        if marking && !focused && indicator == FocusIndicator::Dim {
+            below.push(self.render_focus_dim(radius).into_any_element());
+        }
+        below.push(
+            // Drawn last so the outline is never covered; it has no hitbox. The
+            // keyboard owner's accent border is its focus mark under every
+            // focus-indicator setting.
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(radius))
+                .border_1()
+                .border_color(color(if focused {
+                    colors.accent
+                } else {
+                    colors.border
+                }))
+                .into_any_element(),
+        );
+        below.extend(
+            self.record_browser_float(index)
+                .map(IntoElement::into_any_element),
+        );
+        // The actions are hidden until the pointer is over the float, fading in and
+        // out with it; Dock is in the menu.
+        controls::hover_fade(("floating-fade", index), move |fade, _, _| {
+            shell
+                .child(
+                    title_bar.child(
+                        actions
+                            .opacity(fade.hover)
+                            .when(fade.hover == 0.0, |actions| actions.invisible()),
+                    ),
+                )
+                .children(below)
+        })
+        .into_any_element()
     }
 
     /// The floating pane's title, plus its tab's label when that tab is not selected.
@@ -7473,7 +7915,7 @@ impl CompiApp {
     }
 
     /// The pane area when no tiled pane shows. In Comfy it is an island like a pane:
-    /// inset by the gutter on the canvas, rounded, with the same edge and shadow.
+    /// inset by the gutter on the canvas, rounded, with the same shadow and no edge.
     fn render_empty_island(&self, content: impl IntoElement) -> AnyElement {
         let comfy = self.comfy();
         let island = div()
@@ -7513,15 +7955,7 @@ impl CompiApp {
                     .rounded(px(PANE_RADIUS))
                     .when(self.effective_background_opacity() >= 1.0, |island| {
                         island.shadow(island_shadow(false))
-                    })
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .rounded(px(PANE_RADIUS))
-                            .border_1()
-                            .border_color(color(self.colors().border)),
-                    ),
+                    }),
             )
             .into_any_element()
     }
@@ -7800,6 +8234,16 @@ impl CompiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A tab or group label's press ends with this release, whatever else is under
+        // way: left set, it would take a later Escape from whatever has the keyboard.
+        if self.dragging_tab.is_some() || self.dragging_group.is_some() {
+            let moved = self.drag_position.take().is_some();
+            self.tab_drag_origin = None;
+            self.titlebar_drag = false;
+            self.finish_strip_drag(event.position, moved, window, cx);
+            cx.notify();
+            return;
+        }
         if let Some(origin) = self.opacity_drag_origin.take() {
             let opacity = self.terminal_opacity;
             self.terminal_opacity = origin;
@@ -8778,6 +9222,40 @@ impl ControlPoll {
 
 #[cfg(test)]
 mod tests {
+    use super::heir_pane;
+    use compi_protocol::{LayoutNode, SplitAxis, SurfaceId};
+
+    #[test]
+    fn a_closing_pane_leaves_the_keyboard_to_the_neighbour_taking_its_room() {
+        let leaf = |id: &str| LayoutNode::terminal(PaneId::new(id), SurfaceId::new(id));
+        let split = |axis, first, second| LayoutNode::Split {
+            axis,
+            ratio: 0.5,
+            first: Box::new(first),
+            second: Box::new(second),
+        };
+        // a beside ((b over c) beside d).
+        let tree = split(
+            SplitAxis::Horizontal,
+            leaf("a"),
+            split(
+                SplitAxis::Horizontal,
+                split(SplitAxis::Vertical, leaf("b"), leaf("c")),
+                leaf("d"),
+            ),
+        );
+        let heir = |pane: &str| heir_pane(&tree, &PaneId::new(pane));
+        // The first side's room goes to the nearest leaf of what follows it.
+        assert_eq!(heir("a"), Some(PaneId::new("b")));
+        assert_eq!(heir("b"), Some(PaneId::new("c")));
+        // The second side's room goes to the nearest leaf before it.
+        assert_eq!(heir("c"), Some(PaneId::new("b")));
+        assert_eq!(heir("d"), Some(PaneId::new("c")));
+        // A lone pane, or one not in the tree, has no heir.
+        assert_eq!(heir("x"), None);
+        assert_eq!(heir_pane(&leaf("a"), &PaneId::new("a")), None);
+    }
+
     use super::{
         AppearanceField, AppearanceSettings, BackgroundEffect, LoadedConfig, ThemeId,
         WindowAppearanceOverrides, commit_appearance_overrides, inherited_appearance,

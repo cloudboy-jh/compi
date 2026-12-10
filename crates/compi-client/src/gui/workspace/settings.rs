@@ -25,10 +25,15 @@ use compi_protocol::chat::{
     newer_version,
 };
 use compi_protocol::{PaneContent, Project, SettingsContent, SettingsSection, WindowsShell};
-use gpui::Entity;
+use gpui::{ElementId, Entity};
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
+
+/// How far a Settings page rises into place as it first shows.
+const SETTINGS_RISE: f32 = 8.0;
 
 /// A page's widest, at the default size: rows stay short enough that each control sits
 /// near its label.
@@ -131,7 +136,7 @@ pub(super) enum SettingsAction {
     Select(Popup),
     /// The opacity slider; Enter raises it a step, Left and Right move it.
     Opacity,
-    /// The Motion switch (Snappy, Off): Left and Right move it, Enter flips it.
+    /// The Motion switch (Smooth, Subtle, Off): Left and Right move it, Enter steps on.
     Motion,
     ResetWindowAppearance,
     ResetSidebar,
@@ -217,10 +222,11 @@ pub(super) struct SettingsFocus {
     stop: Stop,
 }
 
-/// A scrolled settings area: its handle, where it was last drawn, and whether the
-/// focused control should be scrolled into it.
+/// A scrolled settings area: its handle and wheel glide, where it was last drawn, and
+/// whether the focused control should be scrolled into it.
 pub(super) struct SettingsScroll {
     handle: ScrollHandle,
+    glide: super::motion::WheelGlide,
     bounds: Option<Bounds<Pixels>>,
     to_focus: bool,
 }
@@ -229,48 +235,201 @@ impl Default for SettingsScroll {
     fn default() -> Self {
         Self {
             handle: ScrollHandle::new(),
+            glide: super::motion::WheelGlide::default(),
             bounds: None,
             to_focus: false,
         }
     }
 }
 
-/// A pane remembers which Advanced disclosures it opened, including while searching.
+/// A pane remembers which Advanced disclosures it opened, including while searching,
+/// and which it opened or closed a moment ago, whose rows open or close their room.
 #[derive(Default)]
 struct AdvancedGroups {
     open: Vec<&'static str>,
+    /// Disclosures toggled lately, with when: their rows fold over a layout's time.
+    toggled: Vec<(&'static str, Instant)>,
+    /// Each folding row's height when last drawn whole, by row id.
+    heights: Rc<RefCell<HashMap<&'static str, Pixels>>>,
 }
+
+/// How a drawn Settings row comes and goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fold {
+    /// It is simply there.
+    Still,
+    /// It sits under an open disclosure, at rest: its room closes if that closes.
+    Open,
+    /// Its disclosure opened (`true`) or closed (`false`) a moment ago: its room opens
+    /// or closes.
+    Folding(bool),
+}
+
+/// A Settings group: its section and its name.
+type GroupKey = (SettingsSection, Option<&'static str>);
 
 impl AdvancedGroups {
     fn toggle(&mut self, id: &'static str) {
+        self.toggle_at(id, Instant::now(), motion::reduced());
+    }
+
+    /// Opens or closes the disclosure `id` at `now`; its rows fold unless `snap`.
+    fn toggle_at(&mut self, id: &'static str, now: Instant, snap: bool) {
         if let Some(index) = self.open.iter().position(|open| *open == id) {
             self.open.swap_remove(index);
         } else {
             self.open.push(id);
         }
+        self.toggled
+            .retain(|(toggled, at)| *toggled != id && !folded_by(*at, now));
+        if !snap {
+            self.toggled.push((id, now));
+        }
     }
 
     fn rows(&self, section: SettingsSection, query: &str) -> impl Iterator<Item = &'static Row> {
-        let mut folded = None;
-        rows_for(section, query).filter(move |row| {
-            let group = (row.section, row.group);
+        self.drawn_rows(section, query, None)
+            .filter_map(|(row, fold)| (fold != Fold::Folding(false)).then_some(row))
+    }
+
+    /// The rows to draw at `now`: [`AdvancedGroups::rows`], with the rows of a
+    /// disclosure closed a moment ago still there as they fold away. Without `now`
+    /// nothing folds.
+    fn drawn_rows(
+        &self,
+        section: SettingsSection,
+        query: &str,
+        now: Option<Instant>,
+    ) -> impl Iterator<Item = (&'static Row, Fold)> {
+        // The current disclosure's group and how its rows fold; `None` hides them.
+        let mut group: Option<(GroupKey, Option<Fold>)> = None;
+        rows_for(section, query).filter_map(move |row| {
+            let key = (row.section, row.group);
             if row.disclosure {
-                folded = (!self.open.contains(&row.id)).then_some(group);
-                true
-            } else if folded == Some(group) {
-                false
-            } else {
-                folded = None;
-                true
+                let open = self.open.contains(&row.id);
+                let folding = now.is_some_and(|now| {
+                    self.toggled
+                        .iter()
+                        .any(|(id, at)| *id == row.id && !folded_by(*at, now))
+                });
+                let fold = match (open, folding) {
+                    (open, true) => Some(Fold::Folding(open)),
+                    (true, false) => Some(Fold::Open),
+                    (false, false) => None,
+                };
+                group = Some((key, fold));
+                return Some((row, Fold::Still));
+            }
+            match group {
+                Some((current, fold)) if current == key => fold.map(|fold| (row, fold)),
+                _ => {
+                    group = None;
+                    Some((row, Fold::Still))
+                }
             }
         })
     }
+}
+
+/// A disclosure toggled `at` has finished folding by `now`: a layout's time, with as
+/// long again for the entrance's wait for its first frame.
+fn folded_by(at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(at) >= motion::layout() * 2
+}
+
+/// What a Settings page's row lines need to open and close their rooms.
+struct RowRooms {
+    /// The rows under disclosures and how each folds.
+    folds: Vec<(&'static str, Fold)>,
+    /// See [`AdvancedGroups::heights`].
+    heights: Rc<RefCell<HashMap<&'static str, Pixels>>>,
+}
+
+/// One row line's room; see [`row_room`].
+struct RowRoom {
+    id: ElementId,
+    row: &'static str,
+    shown: bool,
+    /// Already on screen: a new room starts open instead of opening.
+    settled: bool,
+    heights: Rc<RefCell<HashMap<&'static str, Pixels>>>,
+}
+
+impl RowRooms {
+    /// The room for `row`'s line, when it has one: a row under a disclosure has one
+    /// (opening, closing or at rest), and while searching (`search`) every result has
+    /// one that opens as the row comes to match.
+    fn room(&self, row: &'static str, search: bool) -> Option<RowRoom> {
+        let fold = self
+            .folds
+            .iter()
+            .find(|(id, _)| *id == row)
+            .map(|(_, fold)| *fold);
+        let (kind, shown, settled) = match fold {
+            // A result that stopped matching closes the room it opened.
+            Some(Fold::Folding(false)) if search => ("found", false, false),
+            Some(Fold::Folding(shown)) => ("fold", shown, false),
+            Some(Fold::Open) => ("fold", true, true),
+            Some(Fold::Still) | None if search => ("found", true, false),
+            Some(Fold::Still) | None => return None,
+        };
+        Some(RowRoom {
+            id: ElementId::Name(format!("settings-{kind}-{row}").into()),
+            row,
+            shown,
+            settled,
+            heights: self.heights.clone(),
+        })
+    }
+}
+
+/// `line`, a Settings row's line, in `room`: it opens (fading in) while shown and
+/// closes (fading out) once not, over a layout's time, keeping the line's whole
+/// height, measured as it is drawn, to open to.
+fn row_room(room: RowRoom, line: AnyElement) -> AnyElement {
+    let RowRoom {
+        id,
+        row,
+        shown,
+        settled,
+        heights,
+    } = room;
+    motion::reveal(id, shown, motion::ROOM, line, move |line, frame| {
+        let measured = heights.clone();
+        let whole = div().relative().flex_none().child(line).child(
+            canvas(
+                move |bounds, _, _| {
+                    measured.borrow_mut().insert(row, bounds.size.height);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        );
+        if frame.progress >= 1.0 {
+            return whole.into_any_element();
+        }
+        let height = heights.borrow().get(row).copied().unwrap_or_default();
+        div()
+            .overflow_hidden()
+            .h(height * frame.progress)
+            .opacity(frame.progress)
+            .child(whole)
+            .into_any_element()
+    })
+    .settled(settled)
+    .into_any_element()
 }
 
 /// One Settings pane's client state.
 struct SettingsPane {
     /// A window-local visit over this chat, rather than a daemon Settings pane.
     over_chat: Option<String>,
+    /// Where the page was drawn in the last frame, when it was: a page that stops
+    /// showing there fades out where it stood.
+    drawn: Cell<Option<layout::Rect>>,
     /// Keyboard focus of the pane itself; its search field sits inside it.
     focus: FocusHandle,
     search: Entity<InputState>,
@@ -291,6 +450,42 @@ struct SettingsPane {
     _theme_events: gpui::Subscription,
     /// The Projects page's search and name fields.
     projects: ProjectFields,
+    /// Its entrance has played: a page coming back into view (a tab switch) shows at
+    /// once.
+    entered: Rc<Cell<bool>>,
+    /// How many times the pane switched sections: each switch's page fades and rises
+    /// in under its own id.
+    switches: usize,
+    /// The page the last section switch left, fading out under the new one.
+    leaving: Option<LeavingPage>,
+    /// Search results that stopped matching a moment ago, each with when: their rooms
+    /// close where they stood.
+    unmatched: Vec<(&'static str, Instant)>,
+}
+
+/// The page a section switch left: what it showed, scrolled how far, and when.
+struct LeavingPage {
+    section: SettingsSection,
+    query: String,
+    offset: Point<Pixels>,
+    at: Instant,
+}
+
+/// A Settings page that stopped showing in its pane (Back to the chat or shell, its
+/// pane or tab closed): its state, where it was drawn and when it went.
+struct SettingsExit {
+    pane: SettingsPane,
+    rect: layout::Rect,
+    at: Instant,
+}
+
+/// What a Settings page shows: `section`'s page or the results for `query`; a page
+/// leaving (`leaving`, scrolled that far) or the live one.
+#[derive(Clone, Copy)]
+struct PageView<'a> {
+    section: SettingsSection,
+    query: &'a str,
+    leaving: Option<Point<Pixels>>,
 }
 
 impl SettingsPane {
@@ -319,16 +514,42 @@ impl SettingsPane {
             scroll: SettingsScroll::default(),
             grid: SettingsScroll::default(),
             projects: ProjectFields::new(pane_id, window, cx),
+            entered: Rc::default(),
+            switches: 0,
+            leaving: None,
+            unmatched: Vec::new(),
+            drawn: Cell::new(None),
         }
     }
 
+    /// Shows `section`; the page it leaves fades out under the new one.
     fn show_section(&mut self, section: SettingsSection, window: &mut Window, cx: &mut App) {
         if self.section != section {
+            self.leaving = (!motion::reduced()).then(|| LeavingPage {
+                section: self.section,
+                query: self.query.clone(),
+                offset: self.scroll.handle.offset(),
+                at: Instant::now(),
+            });
+            self.unmatched.clear();
             self.section = section;
+            self.switches += 1;
             self.search.update(cx, |search, cx| {
                 search.set_placeholder(search_placeholder(section), window, cx);
             });
         }
+    }
+
+    /// The search turns to `query`: results it no longer lists close their rooms.
+    fn search_for(&mut self, query: String) {
+        note_unmatched(
+            &mut self.unmatched,
+            self.section,
+            (&self.query, &query),
+            Instant::now(),
+            motion::reduced(),
+        );
+        self.query = query;
     }
 }
 
@@ -355,6 +576,9 @@ pub(in crate::gui) struct SettingsUi {
     /// clicked, only the current section's icon is lit.
     section_ring: bool,
     panes: HashMap<PaneId, SettingsPane>,
+    /// Pages that stopped showing in their pane a moment ago, fading out where they
+    /// stood over a panel's exit.
+    exits: HashMap<PaneId, SettingsExit>,
     quick: SettingsScroll,
     /// The stop the next Settings pane drawn starts on: set when a command opens one.
     pending: Option<Stop>,
@@ -870,9 +1094,9 @@ static ROWS: &[Row] = &[
         row(
             "chat-agents-bar",
             SettingsSection::Agents,
-            "Agents bar",
-            "While OMP's sub-agents run, list them above the message box.",
-            "sub-agents subagents task tasks running agent omp",
+            "Sub-agents in the status line",
+            "While sub-agents run, count them in the status line above the message box; click it to list them.",
+            "sub-agents subagents task tasks running agent omp agents bar status line",
             |_| vec![SettingsAction::ToggleChatAgentsBar],
             |app, row, cx| {
                 app.render_toggle_row(
@@ -1358,8 +1582,8 @@ static ROWS: &[Row] = &[
             "motion",
             SettingsSection::Appearance,
             "Motion",
-            "Off also follows the system's reduce-motion setting.",
-            "animation transition reduce reduced motion snappy off",
+            "Smooth, Subtle or Off. Off stops transitions and smooth wheel scrolling; the system's reduce-motion setting does too.",
+            "animation transition reduce reduced motion smooth subtle snappy off scroll scrolling wheel fade",
             |_| vec![SettingsAction::Motion],
             |app, row, cx| app.render_motion_row(row, cx),
         ),
@@ -1864,19 +2088,56 @@ fn search_placeholder(section: SettingsSection) -> &'static str {
     }
 }
 
-/// Keyboard keeps search local; other sections search all of Settings.
+/// A query searches all of Settings, except from Keyboard, which keeps search local.
+fn searches_all(section: SettingsSection, query: &str) -> bool {
+    section != SettingsSection::Keyboard && !query.trim().is_empty()
+}
+
+/// Whether `section`'s page, or the results for `query`, list `row`.
+fn row_listed(row: &Row, section: SettingsSection, query: &str) -> bool {
+    if searches_all(section, query) {
+        !row.disclosure
+            && (row.matches(query)
+                || (row.id == COMMANDS_ROW
+                    && commands::search(query).any(commands::CommandSpec::shortcut_editable)))
+    } else {
+        row.section == section
+    }
+}
+
+/// The rows `section`'s page, or the results for `query`, list; see [`row_listed`].
 fn rows_for(section: SettingsSection, query: &str) -> impl Iterator<Item = &'static Row> {
-    let across_sections = section != SettingsSection::Keyboard && !query.trim().is_empty();
-    ROWS.iter().filter(move |row| {
-        if across_sections {
-            !row.disclosure
-                && (row.matches(query)
-                    || (row.id == COMMANDS_ROW
-                        && commands::search(query).any(commands::CommandSpec::shortcut_editable)))
-        } else {
-            row.section == section
+    ROWS.iter()
+        .filter(move |row| row_listed(row, section, query))
+}
+
+/// The search in `section` turned from `before` to `after` at `now`: results `after`
+/// no longer lists join `unmatched` (rows closing their rooms, each with when it began),
+/// which keeps only rows still closing and not listed again. With `snap` none closes.
+fn note_unmatched(
+    unmatched: &mut Vec<(&'static str, Instant)>,
+    section: SettingsSection,
+    (before, after): (&str, &str),
+    now: Instant,
+    snap: bool,
+) {
+    unmatched.retain(|(id, at)| {
+        !folded_by(*at, now)
+            && !ROWS
+                .iter()
+                .any(|row| row.id == *id && row_listed(row, section, after))
+    });
+    if snap || !searches_all(section, before) || !searches_all(section, after) {
+        return;
+    }
+    for row in ROWS
+        .iter()
+        .filter(|row| row_listed(row, section, before) && !row_listed(row, section, after))
+    {
+        if !unmatched.iter().any(|(id, _)| *id == row.id) {
+            unmatched.push((row.id, now));
         }
-    })
+    }
 }
 
 /// Whether Quick Appearance shows `row`: Appearance's scope, Window and Theme rows.
@@ -2063,7 +2324,7 @@ fn settings_search_events(
             InputEvent::Change => {
                 let query = search.read(cx).value().to_lowercase();
                 if let Some(pane) = this.settings.panes.get_mut(&changed) {
-                    pane.query = query;
+                    pane.search_for(query);
                     pane.scroll.handle.set_offset(point(px(0.0), px(0.0)));
                 }
             }
@@ -2139,6 +2400,41 @@ impl CompiApp {
         pane.advanced
             .rows(pane.section, &pane.query)
             .filter(|row| (row.shown)(self))
+            .collect()
+    }
+
+    /// What `pane` draws for `section` and `query`: [`CompiApp::pane_rows`] with the
+    /// rows of a disclosure closed a moment ago, still folding away, or, while
+    /// searching, the results that stopped matching a moment ago, still closing where
+    /// they stood; and how each comes and goes.
+    fn drawn_pane_rows(
+        &self,
+        pane: &SettingsPane,
+        section: SettingsSection,
+        query: &str,
+    ) -> Vec<(&'static Row, Fold)> {
+        let now = Instant::now();
+        if searches_all(section, query) {
+            let closing = |row: &Row| {
+                pane.unmatched
+                    .iter()
+                    .any(|(id, at)| *id == row.id && !folded_by(*at, now))
+            };
+            return ROWS
+                .iter()
+                .filter_map(|row| {
+                    if row_listed(row, section, query) {
+                        Some((row, Fold::Still))
+                    } else {
+                        closing(row).then_some((row, Fold::Folding(false)))
+                    }
+                })
+                .filter(|(row, _)| (row.shown)(self))
+                .collect();
+        }
+        pane.advanced
+            .drawn_rows(section, query, Some(now))
+            .filter(|(row, _)| (row.shown)(self))
             .collect()
     }
 
@@ -2381,6 +2677,7 @@ impl CompiApp {
                     window,
                     cx,
                 );
+                self.settings.exits.remove(&pane_id);
                 self.settings.panes.insert(pane_id.clone(), page);
                 self.settings_scope = SettingsScope::Global;
             }
@@ -2565,6 +2862,34 @@ impl CompiApp {
             return;
         };
         let moving = self.views.moving_from();
+        // A page drawn in the last frame that this one no longer shows where it stood
+        // (Back to the shell, its pane or tab closed) fades out there. One only hidden,
+        // its tab in the background or another pane zoomed, keeps its state.
+        let now = Instant::now();
+        self.settings
+            .exits
+            .retain(|_, exit| now.saturating_duration_since(exit.at) < motion::panel_out());
+        let reduced = motion::reduced();
+        let leaving: Vec<(PaneId, layout::Rect)> = self
+            .settings
+            .panes
+            .iter()
+            .filter_map(|(pane, ui)| {
+                let rect = ui.drawn.take()?;
+                (!reduced && moving != Some(pane) && !self.settings_page_stays(pane, ui, workspace))
+                    .then(|| (pane.clone(), rect))
+            })
+            .collect();
+        for (pane_id, rect) in leaving {
+            if let Some(pane) = self.settings.panes.remove(&pane_id) {
+                let exit = SettingsExit {
+                    pane,
+                    rect,
+                    at: now,
+                };
+                self.settings.exits.insert(pane_id, exit);
+            }
+        }
         self.settings.panes.retain(|pane, ui| {
             moving == Some(pane)
                 || settings_owner_matches(
@@ -2582,6 +2907,7 @@ impl CompiApp {
         for (pane_id, daemon) in shown {
             match self.settings.panes.get_mut(&pane_id) {
                 None => {
+                    self.settings.exits.remove(&pane_id);
                     let pane = SettingsPane::new(&pane_id, daemon, None, window, cx);
                     self.settings.panes.insert(pane_id.clone(), pane);
                     if let Some(stop) = self.settings.pending.take() {
@@ -2716,6 +3042,120 @@ impl CompiApp {
         }
         self.settings.agents_shown = agents;
         self.prepare_projects_page(window, cx);
+    }
+
+    /// The page drawn in `pane` last frame shows there this frame too, or is only
+    /// hidden: its tab is in the background or another pane is zoomed.
+    fn settings_page_stays(
+        &self,
+        pane: &PaneId,
+        ui: &SettingsPane,
+        workspace: &compi_protocol::WorkspaceSnapshot,
+    ) -> bool {
+        let owned = settings_owner_matches(
+            ui.over_chat.as_deref(),
+            content::find_pane_content(workspace, pane),
+        );
+        if owned && self.shown_content_panes().any(|shown| shown == pane) {
+            return true;
+        }
+        let in_tab = |tab: &WorkspaceTab| leaf_node(&tab.layout, pane).is_some();
+        let exists = workspace
+            .sessions
+            .iter()
+            .flat_map(|session| &session.tabs)
+            .any(in_tab);
+        exists && (!self.selected_tab().is_some_and(in_tab) || self.zoom_layout.is_some())
+    }
+
+    /// The tiled pane `pane_id`, drawn at `rect`, shows its Settings page this frame.
+    pub(super) fn note_settings_drawn(&self, pane_id: &PaneId, rect: layout::Rect) {
+        let Some(ui) = self.settings.panes.get(pane_id) else {
+            return;
+        };
+        let content = self
+            .workspace
+            .as_ref()
+            .and_then(|workspace| content::find_pane_content(workspace, pane_id));
+        if settings_owner_matches(ui.over_chat.as_deref(), content) {
+            ui.drawn.set(Some(rect));
+        }
+    }
+
+    /// A pane's Settings state, live or fading out.
+    fn settings_pane(&self, pane_id: &PaneId) -> Option<&SettingsPane> {
+        self.settings
+            .panes
+            .get(pane_id)
+            .or_else(|| self.settings.exits.get(pane_id).map(|exit| &exit.pane))
+    }
+
+    /// The Settings pages fading out, with where each stood.
+    pub(super) fn settings_exits(&self) -> Vec<(PaneId, layout::Rect)> {
+        self.settings
+            .exits
+            .iter()
+            .filter(|(_, exit)| exit.at.elapsed() < motion::panel_out())
+            .map(|(pane, exit)| (pane.clone(), exit.rect))
+            .collect()
+    }
+
+    /// How far what now shows in `pane_id` has come in over a Settings page fading out
+    /// there: 0 to 1, or `None` when no page is leaving it.
+    pub(super) fn settings_fade_in(&self, pane_id: &PaneId) -> Option<f32> {
+        let exit = self.settings.exits.get(pane_id)?;
+        let t = exit.at.elapsed().as_secs_f32() / motion::panel_out().as_secs_f32();
+        (t < 1.0).then(|| motion::ease_out_cubic(t))
+    }
+
+    /// A Settings page fading out where it stood, as it was scrolled. A cover takes its
+    /// pointer; the pane drawn over it takes clicks and hover.
+    pub(super) fn render_settings_exit(
+        &self,
+        pane_id: &PaneId,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let exit = self.settings.exits.get(pane_id)?;
+        let (pane, width) = (&exit.pane, exit.rect.width);
+        let colors = *self.colors();
+        let view = PageView {
+            section: pane.section,
+            query: &pane.query,
+            leaving: Some(pane.scroll.handle.offset()),
+        };
+        let root = div()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .text_size(ui_rems(UI_BODY_TEXT_SIZE))
+            .text_color(color(modal_text_color(colors.foreground, &colors)))
+            .child(self.render_settings_header(pane_id, pane, width, cx))
+            .child(self.render_settings_page(pane_id, pane, view, width, cx));
+        let page = self.scaled(crate::config::UiTextArea::Interface, root);
+        let id = ElementId::Name(format!("settings-exit-{}", pane_id.as_str()).into());
+        let exit = motion::reveal(id, false, motion::PANEL, page, |page, frame| {
+            div()
+                .size_full()
+                .relative()
+                .flex()
+                .flex_col()
+                .opacity(frame.progress)
+                .when(frame.progress > 0.0, |gone| {
+                    gone.child(page).child(
+                        div()
+                            .id("settings-exit-cover")
+                            .absolute()
+                            .inset_0()
+                            .occlude(),
+                    )
+                })
+                .into_any_element()
+        })
+        .leaving();
+        Some(exit.into_any_element())
     }
 
     /// Where the keyboard highlight is: a Settings pane, or Quick Appearance.
@@ -3017,7 +3457,18 @@ impl CompiApp {
             .get(pane_id)
             .is_some_and(|page| page.over_chat.is_some())
         {
-            self.settings.panes.remove(pane_id);
+            // The page fades out under the chat coming back in where it was drawn.
+            if let Some(pane) = self.settings.panes.remove(pane_id)
+                && let Some(rect) = pane.drawn.get()
+                && !motion::reduced()
+            {
+                let exit = SettingsExit {
+                    pane,
+                    rect,
+                    at: Instant::now(),
+                };
+                self.settings.exits.insert(pane_id.clone(), exit);
+            }
             if let Some(handle) = self.chat_keyboard(pane_id, window, cx) {
                 window.defer(cx, move |window, cx| window.focus(&handle, cx));
             }
@@ -3131,7 +3582,7 @@ impl CompiApp {
                         catalog.query = lowered;
                     }
                 } else if let Some(pane) = self.settings.panes.get_mut(pane_id) {
-                    pane.query = lowered;
+                    pane.search_for(lowered);
                 }
             }
             self.set_settings_focus(
@@ -3297,14 +3748,18 @@ impl CompiApp {
                     ..
                 }),
             ) => {
-                self.set_motion(
-                    if key.key == "left" {
-                        crate::theme::MotionPreference::Snappy
-                    } else {
-                        crate::theme::MotionPreference::Off
-                    },
-                    cx,
-                );
+                let current_motion = self.config.motion;
+                let all = crate::theme::MotionPreference::ALL;
+                let index = all
+                    .iter()
+                    .position(|motion| *motion == current_motion)
+                    .unwrap_or_default();
+                let index = if key.key == "left" {
+                    index.saturating_sub(1)
+                } else {
+                    (index + 1).min(all.len() - 1)
+                };
+                self.set_motion(all[index], cx);
                 current
             }
             ("left", Some(Stop::Control { .. })) if pane.is_some() => pane
@@ -3345,8 +3800,10 @@ impl CompiApp {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if self.theme_list_shown(pane_id) {
-            // The current section again: back from the theme list.
+        // The current section again: back from the theme list, which goes at once
+        // rather than fading out under the page.
+        let from_list = self.theme_list_shown(pane_id);
+        if from_list {
             self.close_theme_list();
         }
         self.reset_projects_page();
@@ -3354,6 +3811,9 @@ impl CompiApp {
             return;
         };
         pane.show_section(section, window, cx);
+        if from_list {
+            pane.leaving = None;
+        }
         self.settings.recording = None;
         self.settings.shortcut_notice = None;
         pane.scroll.handle.set_offset(point(px(0.0), px(0.0)));
@@ -3547,13 +4007,7 @@ impl CompiApp {
             SettingsAction::FollowTheme => self.follow_theme_terminal_colors(window, cx),
             SettingsAction::Select(popup) => self.popup = Some(popup),
             SettingsAction::Opacity => self.adjust_opacity(0.05, window, cx),
-            SettingsAction::Motion => self.set_motion(
-                match self.config.motion {
-                    crate::theme::MotionPreference::Snappy => crate::theme::MotionPreference::Off,
-                    crate::theme::MotionPreference::Off => crate::theme::MotionPreference::Snappy,
-                },
-                cx,
-            ),
+            SettingsAction::Motion => self.set_motion(self.config.motion.next(), cx),
             SettingsAction::ResetWindowAppearance => self.reset_window_appearance(window),
             SettingsAction::ResetSidebar => self.execute(Command::ResetSidebarWidth, window, cx),
             SettingsAction::ResetLayout => self.execute(Command::ResetClientLayout, window, cx),
@@ -4492,25 +4946,27 @@ impl CompiApp {
         let theme_row = self.theme_row_of(&self.scoped_appearance().theme);
         let theme = &theme_row.theme;
         let own = theme.colors();
-        let muted = color(own.muted);
         let foreground = color(own.foreground);
         let action = SettingsAction::AllThemes(CatalogTarget::Both);
         let focused = self.settings_focused(row, action);
-        let change = div()
-            .id((row.row, 1_usize))
-            .flex_none()
-            .h(ui_rems(HEIGHT_CONTROL))
-            .px_1p5()
-            .flex()
-            .items_center()
-            .gap_0p5()
-            .rounded(ui_rems(RADIUS_CONTROL))
-            .cursor_pointer()
-            .text_color(muted)
-            .hover(move |style| style.text_color(foreground))
-            .on_click(self.settings_click(row, action, cx))
-            .child("Change")
-            .child(controls::glyph(IconName::ChevronRight, muted));
+        let click = self.settings_click(row, action, cx);
+        let (rest, lit) = (own.muted, own.foreground);
+        let change = controls::hover_fade((row.row, 1_usize), move |tint, _, _| {
+            div()
+                .id("change")
+                .flex_none()
+                .h(ui_rems(HEIGHT_CONTROL))
+                .px_1p5()
+                .flex()
+                .items_center()
+                .gap_0p5()
+                .rounded(ui_rems(RADIUS_CONTROL))
+                .cursor_pointer()
+                .text_color(color(motion::fade_rgb(rest, lit, tint.hover)))
+                .on_click(click)
+                .child("Change")
+                .child(controls::glyph(IconName::ChevronRight, color(rest)))
+        });
         div()
             .min_w_0()
             .h(ui_rems(HEIGHT_ROW))
@@ -5524,7 +5980,8 @@ impl CompiApp {
         share_config_change(cx, move |config| config.dev_server = action);
     }
 
-    /// Saves whether chats show the agents bar and gives it to every window.
+    /// Saves whether chats' status lines count running sub-agents and gives it to every
+    /// window.
     fn set_chat_agents_bar(&mut self, shown: bool, cx: &mut Context<Self>) {
         if let Err(error) = self.config.save_chat_agents_bar(shown) {
             self.global_error = Some(error);
@@ -5719,7 +6176,8 @@ impl CompiApp {
         share_config_change(cx, move |config| config.spinner = style);
     }
 
-    /// Snappy or Off: a segmented switch, as the scope switch is.
+    /// Smooth, Subtle or Off: a segmented switch, as the scope switch is, described by
+    /// the choice in effect.
     fn render_motion_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
         use crate::theme::MotionPreference;
         let focused = self.settings_focused(row, SettingsAction::Motion);
@@ -5745,7 +6203,7 @@ impl CompiApp {
         .into_any_element();
         self.settings_row(
             row.title,
-            row_description(row.row).into(),
+            self.config.motion.description().into(),
             switch,
             row.compact,
         )
@@ -5757,7 +6215,7 @@ impl CompiApp {
             self.global_error = Some(error);
             return;
         }
-        super::motion::set_motion(motion);
+        super::motion::set_motion(motion, cx);
         share_config_change(cx, move |config| config.motion = motion);
         cx.notify();
     }
@@ -6207,7 +6665,7 @@ impl CompiApp {
 
     fn render_advanced_disclosure(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
         let open = matches!(&row.host, SettingsHost::Pane(id) if
-            self.settings.panes.get(id).is_some_and(|pane| pane.advanced.open.contains(&row.row)));
+            self.settings_pane(id).is_some_and(|pane| pane.advanced.open.contains(&row.row)));
         let chevron = if open {
             IconName::ChevronDown
         } else {
@@ -6506,7 +6964,7 @@ impl CompiApp {
         let SettingsHost::Pane(pane_id) = &row.host else {
             return div().into_any_element();
         };
-        let Some(pane) = self.settings.panes.get(pane_id) else {
+        let Some(pane) = self.settings_pane(pane_id) else {
             return div().into_any_element();
         };
         let recording = self.recording_shortcut(pane_id);
@@ -6702,7 +7160,10 @@ impl CompiApp {
 
     /// `rows` in cards: consecutive rows of one section and group share a card, with
     /// hairlines between its rows; a page row draws in place of a card, `width` wide.
-    /// Search labels each group with its section so results keep their context.
+    /// Search labels each group with its section so results keep their context. With
+    /// `rooms`, a folding row's line opens or closes its room and, while searching, a
+    /// row that comes to match opens its own.
+    #[allow(clippy::too_many_arguments)]
     fn render_settings_cards(
         &self,
         host: &SettingsHost,
@@ -6710,6 +7171,7 @@ impl CompiApp {
         search: bool,
         compact: bool,
         width: f32,
+        rooms: Option<&RowRooms>,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let colors = *self.colors();
@@ -6733,13 +7195,17 @@ impl CompiApp {
             let card = if in_card(first) {
                 settings_card(&colors)
                     .children(run.iter().enumerate().map(|(index, row)| {
-                        div()
+                        let line = div()
                             .min_w_0()
                             .px_4()
                             .when(index > 0, |line| {
                                 line.border_t_1().border_color(color(colors.border))
                             })
-                            .child(draw(row))
+                            .child(draw(row));
+                        match rooms.and_then(|rooms| rooms.room(row.id, search)) {
+                            Some(room) => row_room(room, line.into_any_element()),
+                            None => line.into_any_element(),
+                        }
                     }))
                     .into_any_element()
             } else {
@@ -6760,10 +7226,8 @@ impl CompiApp {
         elements
     }
     /// A Settings pane: the header line, then the section's page, the search results
-    /// or the terminal colors page, and the theme preview's bar at the foot. The terminal
-    /// colors page fills the pane, the grid taking the height left in its own scroll;
-    /// Appearance leads with the grid, its own scroll a fixed height, and the others are
-    /// a column of cards. Each page scrolls as a whole.
+    /// or the terminal colors page, and the theme preview's bar at the foot. The page a
+    /// section switch left fades out under the new one.
     pub(super) fn render_settings_pane(
         &self,
         pane_id: &PaneId,
@@ -6774,6 +7238,93 @@ impl CompiApp {
             return div().into_any_element();
         };
         let colors = *self.colors();
+        let live = PageView {
+            section: pane.section,
+            query: &pane.query,
+            leaving: None,
+        };
+        let page = self.render_settings_page(pane_id, pane, live, width, cx);
+        let leaving = pane
+            .leaving
+            .as_ref()
+            .filter(|leaving| leaving.at.elapsed() < motion::panel_out())
+            .map(|leaving| {
+                let view = PageView {
+                    section: leaving.section,
+                    query: &leaving.query,
+                    leaving: Some(leaving.offset),
+                };
+                self.render_settings_page(pane_id, pane, view, width, cx)
+            });
+        let key_pane = pane_id.clone();
+        let click_pane = pane_id.clone();
+        let root = div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .track_focus(&pane.focus)
+            .text_size(ui_rems(UI_BODY_TEXT_SIZE))
+            .text_color(color(modal_text_color(colors.foreground, &colors)))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                this.settings_pane_key_down(&key_pane, event, window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    // The search field takes focus itself; elsewhere the pane does.
+                    if !window.default_prevented()
+                        && let Some(pane) = this.settings.panes.get(&click_pane)
+                    {
+                        window.focus(&pane.focus, cx);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(self.render_settings_header(pane_id, pane, width, cx))
+            .child(Self::render_section_switch(pane.switches, page, leaving))
+            .children(self.render_theme_bar(pane_id, cx));
+        // A page opening fades in and rises over a panel's time; once it has, it shows at
+        // once. Either way its contents sit under the same id.
+        let id = gpui::ElementId::Name(format!("settings-page-{}", pane_id.as_str()).into());
+        if pane.entered.get() {
+            return root.id(id).into_any_element();
+        }
+        let entered = pane.entered.clone();
+        motion::reveal(id, true, motion::PANEL, root, move |root, frame| {
+            if frame.progress >= 1.0 {
+                entered.set(true);
+            }
+            root.relative()
+                .top(ui_rems(SETTINGS_RISE * (1.0 - frame.progress)))
+                .opacity(frame.progress)
+                .into_any_element()
+        })
+        .into_any_element()
+    }
+
+    /// The page of `view`: the section's page, the search results or the terminal
+    /// colors page. The terminal colors page fills the pane, the grid taking the height
+    /// left in its own scroll; Appearance leads with the grid, its own scroll a fixed
+    /// height, and the others are a column of cards. Each page scrolls as a whole; a
+    /// leaving page stays where it was scrolled, and neither scrolls nor opens rooms.
+    fn render_settings_page(
+        &self,
+        pane_id: &PaneId,
+        pane: &SettingsPane,
+        view: PageView,
+        width: f32,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let PageView {
+            section,
+            query,
+            leaving,
+        } = view;
+        let live = leaving.is_none();
         let host = SettingsHost::Pane(pane_id.clone());
         // The breakpoints and widths are the default size's: the pane's width is compared
         // as it would be at that size.
@@ -6782,17 +7333,39 @@ impl CompiApp {
         let stacked = logical_width < STACKED_PANE_WIDTH;
         let margin = if stacked { 16.0 } else { 24.0 };
         let page_width = (logical_width - 2.0 * margin).clamp(1.0, PAGE_MAX_WIDTH) * scale;
-        let searching = pane.section != SettingsSection::Keyboard && !pane.query.trim().is_empty();
-        let rows = self.pane_rows(pane);
-        let terminal_page = self.theme_list_shown(pane_id);
+        let searching = section != SettingsSection::Keyboard && !query.trim().is_empty();
+        let drawn = self.drawn_pane_rows(pane, section, query);
+        let matched = drawn.iter().any(|(_, fold)| *fold != Fold::Folding(false));
+        let rooms = RowRooms {
+            folds: drawn
+                .iter()
+                .filter(|(_, fold)| *fold != Fold::Still)
+                .map(|(row, fold)| (row.id, *fold))
+                .collect(),
+            heights: pane.advanced.heights.clone(),
+        };
+        let rooms = live.then_some(&rooms);
+        // A leaving page has no rooms: rows that were closing are simply gone.
+        let rows: Vec<&'static Row> = drawn
+            .into_iter()
+            .filter(|(_, fold)| live || *fold != Fold::Folding(false))
+            .map(|(row, _)| row)
+            .collect();
+        let terminal_page = live && self.theme_list_shown(pane_id);
         let appearance_page = !searching
             && !terminal_page
-            && pane.section == SettingsSection::Appearance
+            && section == SettingsSection::Appearance
             && self.theme_catalog.as_ref().is_some_and(|catalog| {
                 &catalog.pane == pane_id && catalog.target == CatalogTarget::Both
             });
-        let page = if !searching && pane.section == SettingsSection::Monitor {
-            self.render_monitor_pane(pane_id, width, cx)
+        if !searching && section == SettingsSection::Monitor {
+            // The live Monitor draws once, in the page showing; a leaving page fades out
+            // empty rather than drawing it a second time.
+            if live {
+                self.render_monitor_pane(pane_id, width, cx)
+            } else {
+                div().flex_1().into_any_element()
+            }
         } else if terminal_page || appearance_page {
             let grid_row = RowCx {
                 host: host.clone(),
@@ -6826,14 +7399,15 @@ impl CompiApp {
                     .into_iter()
                     .filter(|row| row.id != THEME_ROW)
                     .partition(|row| row.header);
-                page.child(div().flex_none().child(self.render_settings_heading(
-                    &host,
-                    pane.section,
-                    &header,
-                    cx,
-                )))
+                page.child(
+                    div()
+                        .flex_none()
+                        .child(self.render_settings_heading(&host, section, &header, cx)),
+                )
                 .child(grid)
-                .children(self.render_settings_cards(&host, &rows, false, stacked, page_width, cx))
+                .children(
+                    self.render_settings_cards(&host, &rows, false, stacked, page_width, rooms, cx),
+                )
             };
             // Appearance's page scrolls on the pane's scroll, so the keyboard brings its
             // cards into view; the terminal colors page keeps the page it came from's.
@@ -6853,7 +7427,7 @@ impl CompiApp {
                         .flex()
                         .flex_col()
                         .overflow_y_scroll()
-                        .when(!terminal_page, |scroll| {
+                        .when(!terminal_page && live, |scroll| {
                             scroll.track_scroll(&pane.scroll.handle)
                         })
                         .px(ui_rems(margin))
@@ -6862,37 +7436,41 @@ impl CompiApp {
                             page.w_full()
                                 .max_w(px(page_width))
                                 .mx_auto()
-                                .text_size(ui_rems(UI_BODY_TEXT_SIZE)),
+                                .text_size(ui_rems(UI_BODY_TEXT_SIZE))
+                                .when_some(leaving, |page, offset| page.relative().top(offset.y)),
                         ),
                 )
-                .when(!terminal_page, |page| {
+                .when(!terminal_page && live, |page| {
                     page.child(self.settings_scroll_viewport(host.clone(), false, cx))
+                        .child(pane.scroll.glide.element(&pane.scroll.handle))
                 })
                 .into_any_element()
         } else {
-            let body = if searching && rows.is_empty() {
-                vec![
-                    controls::empty_state(
-                        format!(
-                            "No settings match “{}”.",
-                            pane.search.read(cx).value().trim()
-                        ),
-                        None,
-                        cx,
-                    )
-                    .into_any_element(),
-                ]
-            } else if searching {
-                self.render_settings_cards(&host, &rows, true, stacked, page_width, cx)
+            let body = if searching {
+                // Results that stopped matching close their rooms above the note.
+                let mut body =
+                    self.render_settings_cards(&host, &rows, true, stacked, page_width, rooms, cx);
+                if !matched {
+                    let typed = if live {
+                        pane.search.read(cx).value().trim().to_owned()
+                    } else {
+                        query.trim().to_owned()
+                    };
+                    body.push(
+                        controls::empty_state(format!("No settings match “{typed}”."), None, cx)
+                            .into_any_element(),
+                    );
+                }
+                body
             } else {
                 let (header, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row.header);
                 let mut body =
-                    self.render_settings_cards(&host, &rows, false, stacked, page_width, cx);
-                if pane.section != SettingsSection::Projects {
-                    let heading = self.render_settings_heading(&host, pane.section, &header, cx);
+                    self.render_settings_cards(&host, &rows, false, stacked, page_width, rooms, cx);
+                if section != SettingsSection::Projects {
+                    let heading = self.render_settings_heading(&host, section, &header, cx);
                     body.insert(0, heading);
-                    if let Some(preview) = self.render_settings_preview(pane.section, stacked) {
-                        let index = if pane.section == SettingsSection::Notifications {
+                    if let Some(preview) = self.render_settings_preview(section, stacked) {
+                        let index = if section == SettingsSection::Notifications {
                             body.len()
                         } else {
                             1
@@ -6916,7 +7494,7 @@ impl CompiApp {
                         .min_w_0()
                         .min_h_0()
                         .overflow_y_scroll()
-                        .track_scroll(&pane.scroll.handle)
+                        .when(live, |scroll| scroll.track_scroll(&pane.scroll.handle))
                         .px(ui_rems(margin))
                         .py_6()
                         .child(
@@ -6929,43 +7507,69 @@ impl CompiApp {
                                 .flex_col()
                                 .gap_8()
                                 .text_size(ui_rems(UI_BODY_TEXT_SIZE))
+                                .when_some(leaving, |page, offset| page.relative().top(offset.y))
                                 .children(body),
                         ),
                 )
-                .child(self.settings_scroll_viewport(host.clone(), false, cx))
+                .when(live, |page| {
+                    page.child(self.settings_scroll_viewport(host.clone(), false, cx))
+                        .child(pane.scroll.glide.element(&pane.scroll.handle))
+                })
                 .into_any_element()
+        }
+    }
+
+    /// A section's `page` after the pane's `switches`th switch: from the first switch
+    /// on, it fades in and rises a little over a panel's time under an id of its own,
+    /// over the page it replaced (`leaving`), which fades out meanwhile and takes no
+    /// pointer. The page first shown is the pane's entrance's to play.
+    fn render_section_switch(
+        switches: usize,
+        page: AnyElement,
+        leaving: Option<AnyElement>,
+    ) -> AnyElement {
+        if switches == 0 {
+            return page;
+        }
+        let id = gpui::ElementId::NamedInteger("settings-section".into(), switches as u64);
+        let entering = motion::reveal(id, true, motion::PANEL, page, |page, frame| {
+            div()
+                .relative()
+                .top(ui_rems(SETTINGS_RISE / 2.0 * (1.0 - frame.progress)))
+                .opacity(frame.progress)
+                .min_w_0()
+                .min_h_0()
+                .flex_1()
+                .flex()
+                .child(page)
+                .into_any_element()
+        });
+        let Some(leaving) = leaving else {
+            return entering.into_any_element();
         };
-        let key_pane = pane_id.clone();
-        let click_pane = pane_id.clone();
+        let id = gpui::ElementId::NamedInteger("settings-section-leaving".into(), switches as u64);
+        let leaving = motion::reveal(id, false, motion::PANEL, leaving, |page, frame| {
+            div()
+                .relative()
+                .size_full()
+                .flex()
+                .opacity(frame.progress)
+                .when(frame.progress > 0.0, |gone| {
+                    // Clicks and hover go to the new page, never to this one under it.
+                    gone.child(page)
+                        .child(div().id("cover").absolute().inset_0().occlude())
+                })
+                .into_any_element()
+        })
+        .leaving();
         div()
-            .flex_1()
-            .min_h_0()
+            .relative()
             .min_w_0()
-            .overflow_hidden()
+            .min_h_0()
+            .flex_1()
             .flex()
-            .flex_col()
-            .track_focus(&pane.focus)
-            .text_size(ui_rems(UI_BODY_TEXT_SIZE))
-            .text_color(color(modal_text_color(colors.foreground, &colors)))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                this.settings_pane_key_down(&key_pane, event, window, cx);
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    // The search field takes focus itself; elsewhere the pane does.
-                    if !window.default_prevented()
-                        && let Some(pane) = this.settings.panes.get(&click_pane)
-                    {
-                        window.focus(&pane.focus, cx);
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .child(self.render_settings_header(pane_id, pane, width, cx))
-            .child(page)
-            .children(self.render_theme_bar(pane_id, cx))
+            .child(div().absolute().inset_0().flex().child(leaving))
+            .child(entering)
             .into_any_element()
     }
 
@@ -7116,11 +7720,18 @@ impl CompiApp {
                                         false,
                                         compact,
                                         QUICK_APPEARANCE_WIDTH,
+                                        None,
                                         cx,
                                     )),
                             ),
                     )
-                    .child(self.settings_scroll_viewport(host, false, cx)),
+                    .child(self.settings_scroll_viewport(host, false, cx))
+                    .child(
+                        self.settings
+                            .quick
+                            .glide
+                            .element(&self.settings.quick.handle),
+                    ),
             )
             .child(
                 div()
@@ -7538,7 +8149,7 @@ mod tests {
                 assert!(settings(word).contains(&AGENTS_ROW), "{word}");
             }
         }
-        // Approvals and OMP's Agents bar are found on the Agents page.
+        // Approvals and the status line's sub-agents are found on the Agents page.
         let section = |id: &str| ROWS.iter().find(|row| row.id == id).map(|row| row.section);
         assert!(settings("approval").contains(&"chat-approval"));
         assert_eq!(settings("sub-agents"), ["chat-agents-bar"]);
@@ -7836,5 +8447,46 @@ mod tests {
         );
         assert!(agent_places(Some("Ubuntu"), Some(&install(None, None))).is_empty());
         assert!(agent_places(Some("Ubuntu"), None).is_empty());
+    }
+
+    #[test]
+    fn search_results_that_stop_matching_close_until_they_match_again() {
+        let section = SettingsSection::Appearance;
+        let (wide, narrow) = ("theme", "theme zzqqxxzz");
+        let dropped: Vec<_> = rows_for(section, wide)
+            .filter(|row| !row_listed(row, section, narrow))
+            .map(|row| row.id)
+            .collect();
+        assert!(!dropped.is_empty());
+        let ids = |unmatched: &Vec<(&'static str, Instant)>| {
+            unmatched.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+        };
+        let start = Instant::now();
+        let mut unmatched = Vec::new();
+        note_unmatched(&mut unmatched, section, (wide, narrow), start, false);
+        assert_eq!(ids(&unmatched), dropped);
+        // Narrowed further, a row already closing keeps its start.
+        let later = start + Duration::from_millis(10);
+        note_unmatched(
+            &mut unmatched,
+            section,
+            (narrow, "theme zzqqxxzzz"),
+            later,
+            false,
+        );
+        assert_eq!(ids(&unmatched), dropped);
+        assert!(unmatched.iter().all(|(_, at)| *at == start));
+        // Matching again, they stop closing.
+        note_unmatched(&mut unmatched, section, (narrow, wide), later, false);
+        assert!(unmatched.is_empty());
+        // Snapped, or leaving search for a page, nothing closes.
+        note_unmatched(&mut unmatched, section, (wide, narrow), start, true);
+        note_unmatched(&mut unmatched, section, (wide, ""), start, false);
+        assert!(unmatched.is_empty());
+        // Once closed they are dropped.
+        note_unmatched(&mut unmatched, section, (wide, narrow), start, false);
+        let closed = start + motion::layout() * 2;
+        note_unmatched(&mut unmatched, section, (narrow, narrow), closed, false);
+        assert!(unmatched.is_empty());
     }
 }
