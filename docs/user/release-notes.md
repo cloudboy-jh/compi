@@ -1,9 +1,10 @@
-# 0.10.0
+# 0.10.1
 
 - Smooth motion throughout: scrolling glides, menus, panels and panes fade and slide, and hover highlights fade
 - Steer Claude Code and Codex while they work, and see when queued messages will send
 - A lighter look: Inter by default, larger text, roomier sidebar cards and live window resizing on Windows
 - Export any chat as Markdown
+- In-app updates no longer stop at "Daemon-owned work changed since review"
 - Updating restarts the local daemon and ends running shells and chats
 
 ## Motion
@@ -34,6 +35,7 @@
 ## Updating
 
 - **Save your work first.** The daemon protocol changed, so updating restarts the local daemon after you consent, ending its shells and chats. Remote daemons are not restarted.
-- **From 0.8.0 or 0.8.1 on Windows, use [Compi 0.10.0 Setup](https://github.com/cloudboy-jh/compi/releases/download/v0.10.0/Compi-0.10.0-Setup.exe).** Those versions' in-app updater can hang and roll back. From 0.3.0 or earlier, use Setup once to replace the old update helper.
+- **From 0.9.9 or earlier on Windows, if Settings → Updates stops at "Daemon-owned work changed since review", run [Compi 0.10.1 Setup](https://github.com/cloudboy-jh/compi/releases/download/v0.10.1/Compi-0.10.1-Setup.exe) once.** Those versions compared the daemon's connections before and after pausing their own windows, which fails when the check takes over a second. From 0.10.1 on, in-app updates don't have this problem.
+- From 0.8.0 or 0.8.1, use Setup too: those versions' in-app updater can hang and roll back. From 0.3.0 or earlier, use Setup once to replace the old update helper.
 - The motion and new look were built and checked on Windows; macOS was not checked on a Mac for this release.
 - Windows packages are not publisher-signed. The macOS app may be ad-hoc signed and not notarized. Signed update metadata does not replace operating-system publisher signing.
