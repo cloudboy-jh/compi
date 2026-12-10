@@ -30,7 +30,8 @@ pub fn build(
     let started = Instant::now();
     let output = Command::new(cargo)
         .current_dir(workspace)
-        .args(["build", "--locked", "-p", package, "--bin", binary])
+        .args(["build", "--locked", "--profile", "preview", "-p", package])
+        .args(["--bin", binary])
         .args([
             "--message-format",
             "json-render-diagnostics",

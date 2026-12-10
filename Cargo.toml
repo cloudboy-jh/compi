@@ -39,10 +39,14 @@ sha2 = "0.10"
 debug = 1
 incremental = false
 
-# Dependencies (GPUI, its platform crate and the rest) build optimized in dev builds too:
-# unoptimized, the UI draws at a fraction of the display's rate, so `cargo dev` previews
-# lag and their motion stutters. Compi's own crates stay unoptimized, so rebuilds stay quick.
-[profile.dev.package."*"]
+# `cargo dev` builds this profile: Compi's own crates unoptimized, so rebuilds stay quick, and
+# their dependencies (GPUI, its platform crate and the rest) optimized, because unoptimized
+# the UI draws at a fraction of the display's rate and motion stutters. CI and tests keep the
+# plain dev profile, which compiles in a fraction of the time.
+[profile.preview]
+inherits = "dev"
+
+[profile.preview.package."*"]
 opt-level = 2
 
 # No cross-crate LTO: with it, every binary relinks the whole GPUI graph (about a minute
