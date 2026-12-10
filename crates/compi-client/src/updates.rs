@@ -232,6 +232,47 @@ fn shell_count(count: usize) -> String {
     format!("{count} {}", if count == 1 { "shell" } else { "shells" })
 }
 
+/// How the daemons found as an update installs compare with the ones the user reviewed.
+// Used by desktop activation only; Linux has no in-app update activation.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+enum ReviewedWork {
+    /// The same daemons, shells and workspace, and no client the review did not show.
+    /// Clients that have left since are fine: stopping ends less than was consented to.
+    Unchanged,
+    /// As `Unchanged`, but a client connected since the review. A window's own watchers
+    /// reconnect after a review and let go again once the update holds the window, so
+    /// this may pass on a later look.
+    Settling,
+    Changed,
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn reviewed_work(current: &[LifecycleStatus], reviewed: &[&LifecycleStatus]) -> ReviewedWork {
+    if current.len() != reviewed.len() {
+        return ReviewedWork::Changed;
+    }
+    let mut work = ReviewedWork::Unchanged;
+    for status in current {
+        let Some(old) = reviewed.iter().find(|old| {
+            old.server_id == status.server_id
+                && old.server_generation == status.server_generation
+                && old.workspace_revision == status.workspace_revision
+                && old.live_surfaces == status.live_surfaces
+        }) else {
+            return ReviewedWork::Changed;
+        };
+        if status
+            .connected_clients
+            .iter()
+            .any(|client| !old.connected_clients.contains(client))
+        {
+            work = ReviewedWork::Settling;
+        }
+    }
+    work
+}
+
 impl UpdateSnapshot {
     pub fn requires_daemon_restart(&self, status: &LifecycleStatus) -> bool {
         self.release
@@ -1779,25 +1820,34 @@ fn activate(
         {
             return Err("GUI host inventory changed while saving windows. Review again.".into());
         }
-        let current = DaemonClient::local_lifecycle_statuses_for_install(&prepared.target.root)
-            .map_err(|error| error.to_string())?;
+        // The review looked while this window's watchers were reconnecting after it, and
+        // preparing the hosts above made them let go again, so the clients are compared
+        // as a set that may only shrink, once they have settled.
         let reviewed = snapshot
             .daemons
             .iter()
             .filter(|daemon| daemon.managed)
             .filter_map(|daemon| daemon.status.as_ref().ok())
             .collect::<Vec<_>>();
-        if current.len() != reviewed.len()
-            || current.iter().any(|status| {
-                !reviewed.iter().any(|old| {
-                    old.server_id == status.server_id && old.consent() == status.consent()
-                })
-            })
-        {
-            return Err(
-                "Daemon-owned work changed since review. Review affected work again.".into(),
-            );
-        }
+        let settled = std::time::Instant::now() + Duration::from_secs(5);
+        let current = loop {
+            let current = DaemonClient::local_lifecycle_statuses_for_install(&prepared.target.root)
+                .map_err(|error| error.to_string())?;
+            match reviewed_work(&current, &reviewed) {
+                ReviewedWork::Unchanged => break current,
+                ReviewedWork::Settling
+                    if std::time::Instant::now() < settled && !cancellation.is_cancelled() =>
+                {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                _ => {
+                    return Err(
+                        "Daemon-owned work changed since review. Review affected work again."
+                            .into(),
+                    );
+                }
+            }
+        };
         if cancellation.is_cancelled() {
             return Err("Update cancelled before daemon shutdown or activation".into());
         }
@@ -1819,12 +1869,19 @@ fn activate(
             let status = daemon.status.as_ref().map_err(Clone::clone)?;
             if daemon.managed && snapshot.requires_daemon_restart(status) {
                 match &daemon.target {
-                    ConnectionTarget::Local { instance } => DaemonClient::conditional_stop(
-                        instance.as_deref(),
-                        &status.consent(),
-                        Duration::from_secs(15),
-                    )
-                    .map_err(|error| error.to_string())?,
+                    ConnectionTarget::Local { instance } => {
+                        // The daemon stops only for the clients it has now.
+                        let now = current
+                            .iter()
+                            .find(|now| now.server_id == status.server_id)
+                            .ok_or("A reviewed daemon is gone. Review affected work again.")?;
+                        DaemonClient::conditional_stop(
+                            instance.as_deref(),
+                            &now.consent(),
+                            Duration::from_secs(15),
+                        )
+                        .map_err(|error| error.to_string())?
+                    }
                     ConnectionTarget::Ssh { .. } => {
                         return Err("Local updates never restart remote daemons".into());
                     }
@@ -2248,6 +2305,49 @@ mod tests {
             connected_clients: vec![1],
             live_surfaces: Vec::new(),
         }
+    }
+
+    #[test]
+    fn install_accepts_reviewed_work_whose_clients_only_left() {
+        let reviewed = LifecycleStatus {
+            connected_clients: vec![4, 7, 9],
+            ..daemon()
+        };
+        let now = |change: fn(&mut LifecycleStatus)| {
+            let mut status = reviewed.clone();
+            change(&mut status);
+            reviewed_work(&[status], &[&reviewed])
+        };
+        assert_eq!(now(|_| {}), ReviewedWork::Unchanged);
+        // The window's watchers, counted by the review, let go as the update held it.
+        assert_eq!(
+            now(|status| status.connected_clients = vec![4]),
+            ReviewedWork::Unchanged
+        );
+        // One reconnected after the review and has yet to let go; a stranger looks the same.
+        assert_eq!(
+            now(|status| status.connected_clients = vec![4, 12]),
+            ReviewedWork::Settling
+        );
+        assert_eq!(
+            now(|status| status.workspace_revision += 1),
+            ReviewedWork::Changed
+        );
+        assert_eq!(
+            now(|status| status.server_generation = compi_protocol::ServerGeneration::new("next")),
+            ReviewedWork::Changed
+        );
+        assert_eq!(
+            now(|status| {
+                status.live_surfaces.push(compi_protocol::LiveSurface {
+                    surface_id: SurfaceId::new("started"),
+                    process_lifetime_id: compi_protocol::ProcessLifetimeId::new("lifetime"),
+                    status: compi_protocol::SurfaceStatus::Running,
+                })
+            }),
+            ReviewedWork::Changed
+        );
+        assert_eq!(reviewed_work(&[], &[&reviewed]), ReviewedWork::Changed);
     }
 
     /// A local daemon the staged release must restart, running `shells` live shells.
