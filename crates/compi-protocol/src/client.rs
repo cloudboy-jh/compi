@@ -1023,7 +1023,7 @@ impl DaemonClient {
         }
     }
 
-    /// Sends a chat request answered by `ChatAccepted`: `SendChat`, `RemoveQueuedChat`,
+    /// Sends a chat request answered by `ChatAccepted`: `SendChat`, `RetryChat`, `RemoveQueuedChat`,
     /// `EditQueuedChat`, `SendQueuedChat`, `ClearQueuedChat`, `CancelChat`,
     /// `AnswerChatPermission`, `AnswerChatQuestion`, `SetChatOption`, `ResumeChat` or
     /// `RestartChat`.

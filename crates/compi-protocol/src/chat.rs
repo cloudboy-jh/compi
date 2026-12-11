@@ -593,6 +593,19 @@ pub struct ChatState {
 }
 
 impl ChatState {
+    /// The last user entry before the error that currently offers Retry.
+    pub fn retry_target(&self) -> Option<(usize, Option<u64>)> {
+        let mut failed = false;
+        for (index, entry) in self.entries.iter().enumerate().rev() {
+            match entry {
+                ChatEntry::Error { .. } => failed = true,
+                ChatEntry::User { sent_ms, .. } => return failed.then_some((index, *sent_ms)),
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Applies one event, as the daemon did before sending it.
     pub fn apply(&mut self, event: ChatEvent) {
         match event {

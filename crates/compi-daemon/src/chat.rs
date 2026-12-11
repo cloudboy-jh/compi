@@ -184,6 +184,13 @@ impl ChatHub {
         self.get(id)?.send(prompt, delivery)
     }
 
+    pub fn retry(&self, id: &str, entry: usize, sent_ms: Option<u64>) -> Result<(), String> {
+        let chat = self.get(id)?;
+        let mut inner = chat.lock();
+        let prompt = inner.retry_prompt(entry, sent_ms)?;
+        chat.send_locked(&mut inner, prompt, ChatDelivery::Prompt)
+    }
+
     pub fn remove_queued(&self, id: &str, queued: u64) -> Result<(), String> {
         self.get(id)?.remove_queued(queued)
     }
@@ -972,6 +979,8 @@ struct Inner {
     /// The names of the model and thinking level in effect at the session's previous
     /// prompt; `None` before its first.
     prompted_with: Option<PromptSettings>,
+    /// Image bytes from the last live user entry. Saved transcripts only have names.
+    retry_images: Vec<ChatImage>,
     /// How the last turn or the harness ended, until the user has seen it.
     unseen: Option<Unseen>,
     /// The program status record last published.
@@ -1379,9 +1388,17 @@ impl Chat {
 
     /// Hands `prompt` to the harness as `delivery` says.
     fn send(self: &Arc<Self>, prompt: Prompt, delivery: ChatDelivery) -> Result<(), String> {
+        self.send_locked(&mut self.lock(), prompt, delivery)
+    }
+
+    fn send_locked(
+        &self,
+        inner: &mut Inner,
+        prompt: Prompt,
+        delivery: ChatDelivery,
+    ) -> Result<(), String> {
         prompt.check()?;
         let harness = self.content.harness.name();
-        let mut inner = self.lock();
         if inner.closed {
             return Err("The chat was closed before the message was sent.".into());
         }
@@ -1400,14 +1417,14 @@ impl Chat {
             .driver
             .wire()
             .steer
-            .filter(|(can, _)| can(&inner))
+            .filter(|(can, _)| can(inner))
             .map(|(_, send)| send);
         if let Some(send) = steer_now.filter(|_| steer && inner.state.working()) {
-            send(&mut inner, harness, prompt)?;
+            send(inner, harness, prompt)?;
         } else if delivery == ChatDelivery::Prompt
             || (steer && matches!(inner.state.status, ChatStatus::Ready))
         {
-            self.ready(&inner)?;
+            self.ready(inner)?;
             inner.start_prompt(prompt);
         } else {
             if let ChatStatus::Failed { .. } = inner.state.status {
@@ -1927,6 +1944,7 @@ impl Inner {
                 _ => None,
             })
             .collect();
+        self.retry_images.clear();
         self.state.entries = entries;
         self.state.title = thread.title;
         self.named = thread.named;
@@ -2024,6 +2042,7 @@ impl Inner {
         }
         match &event {
             ChatEvent::Reset { .. } => {
+                self.retry_images.clear();
                 self.tools.clear();
                 self.agent_wave.clear();
                 self.agents_summarized.clear();
@@ -2039,6 +2058,9 @@ impl Inner {
             ChatEvent::Status {
                 status: ChatStatus::Failed { message },
             } => self.unseen = Some(Unseen::Error(message.clone())),
+            ChatEvent::Entry {
+                entry: ChatEntry::User { .. },
+            } => self.retry_images.clear(),
             // A failed turn can be a sign-in the agent lost.
             ChatEvent::Entry {
                 entry: ChatEntry::Error { .. },
@@ -2132,6 +2154,35 @@ impl Inner {
         self.published = record;
     }
 
+    fn retry_prompt(&self, entry: usize, sent_ms: Option<u64>) -> Result<Prompt, String> {
+        if self.state.retry_target() != Some((entry, sent_ms)) {
+            return Err("The failed turn has changed. Check the latest message.".into());
+        }
+        let ChatEntry::User {
+            text,
+            files,
+            images,
+            ..
+        } = &self.state.entries[entry]
+        else {
+            unreachable!("retry_target selects a user entry");
+        };
+        if !images
+            .iter()
+            .eq(self.retry_images.iter().map(|image| &image.name))
+        {
+            return Err(
+                "The original images are unavailable. Reattach them and send the prompt again."
+                    .into(),
+            );
+        }
+        Ok(Prompt {
+            text: text.clone(),
+            files: files.clone(),
+            images: self.retry_images.clone(),
+        })
+    }
+
     /// Shows a prompt the harness has, after a `Switch` when the model or thinking level
     /// changed since the session's previous prompt.
     fn push_prompt(&mut self, prompt: &Prompt) {
@@ -2163,6 +2214,7 @@ impl Inner {
         self.emit(ChatEvent::Entry {
             entry: prompt.entry(now_ms()),
         });
+        self.retry_images.clone_from(&prompt.images);
         self.start_thread();
     }
 
@@ -4222,6 +4274,92 @@ mod tests {
             Ok(json!({ "sessionId": "s1", "configOptions": provider_options("google") })),
         );
         chat
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retry_sends_the_original_image_blocks_to_the_agent_once() {
+        // Capture the actual ACP requests written to the agent's stdin.
+        let mut child = std::process::Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let id = "retry-images";
+        let chat = provider_chat(id);
+        chat.lock().agent = Some(Agent {
+            input: child.stdin.take().unwrap(),
+            child,
+            stderr: Arc::default(),
+        });
+        let hub = ChatHub::default();
+        lock(&hub.chats).insert(id.into(), chat.clone());
+        let images = ["AQ==", "Ag=="].map(|data| ChatImage {
+            name: "screenshot.png".into(),
+            mime: "image/png".into(),
+            data: data.into(),
+        });
+        let prompt = Prompt {
+            text: "compare these".into(),
+            files: vec!["/project/notes.txt".into()],
+            images: images.to_vec(),
+        };
+        let expected = prompt.blocks();
+        chat.send(prompt, ChatDelivery::Prompt).unwrap();
+        chat.lock().prompt_ended(Err("turn failed".into()));
+        let (entry, sent_ms) = chat.lock().state.retry_target().unwrap();
+        hub.retry(id, entry, sent_ms).unwrap();
+        assert!(hub.retry(id, entry, sent_ms).is_err());
+
+        let agent = chat.lock().agent.take().unwrap();
+        drop(agent.input);
+        let output = agent.child.wait_with_output().unwrap();
+        let requests: Vec<_> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|message| message["method"] == "session/prompt")
+            .collect();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            assert_eq!(request["params"]["prompt"], json!(expected));
+        }
+    }
+
+    #[test]
+    fn retry_from_saved_history_needs_image_bytes_but_text_can_be_resent() {
+        let mut inner = Inner::default();
+        let mut prompt = text_prompt("look");
+        prompt.images.push(ChatImage {
+            name: "screen.png".into(),
+            mime: "image/png".into(),
+            data: "AQ==".into(),
+        });
+        inner.push_prompt(&prompt);
+        let saved = |prompt: &Prompt| {
+            ThreadRecord::new(
+                thread_chat("saved"),
+                None,
+                1,
+                2,
+                vec![
+                    prompt.entry(1),
+                    ChatEntry::Error {
+                        message: "failed".into(),
+                    },
+                ],
+            )
+        };
+        inner.seed(saved(&prompt));
+        assert!(
+            matches!(inner.retry_prompt(0, Some(1)), Err(message) if message.contains("Reattach"))
+        );
+        let plain = text_prompt("again");
+        inner.seed(saved(&plain));
+        assert_eq!(
+            inner.retry_prompt(0, Some(1)).unwrap().blocks(),
+            plain.blocks()
+        );
     }
 
     fn finish_model_switch(chat: &Chat, result: Result<Value, String>) {

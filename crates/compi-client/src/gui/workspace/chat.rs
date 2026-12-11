@@ -737,19 +737,6 @@ impl ChatModel {
         }
     }
 
-    /// The last prompt sent and its files, for Retry.
-    fn last_prompt(&self) -> Option<(&str, &[String])> {
-        self.state
-            .as_ref()?
-            .entries
-            .iter()
-            .rev()
-            .find_map(|entry| match entry {
-                ChatEntry::User { text, files, .. } => Some((text.as_str(), files.as_slice())),
-                _ => None,
-            })
-    }
-
     /// Takes the chat's whole state. Entries that only went on keep their rows (their
     /// views grow, what the reader unfolded stays), so a reconnect keeps the transcript
     /// where the reader is; anything else starts the transcript over. Pending prompts the
@@ -2309,15 +2296,13 @@ impl CompiApp {
         if model.send_refusal(ChatDelivery::Prompt).is_some() {
             return;
         }
-        let Some((text, files)) = model.last_prompt() else {
+        let Some((entry, sent_ms)) = model.state.as_ref().and_then(ChatState::retry_target) else {
             return;
         };
-        let message = ClientMessage::SendChat {
+        let message = ClientMessage::RetryChat {
             chat: chat.to_owned(),
-            text: text.to_owned(),
-            files: files.to_vec(),
-            images: Vec::new(),
-            delivery: ChatDelivery::Prompt,
+            entry,
+            sent_ms,
         };
         self.chat_action(chat, message, window, cx);
     }

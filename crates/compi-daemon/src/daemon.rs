@@ -1002,6 +1002,15 @@ fn handle_connection(
                     request_id,
                     crate::chat::hub().send(&chat, text, files, images, delivery),
                 )?,
+                ClientMessage::RetryChat {
+                    chat,
+                    entry,
+                    sent_ms,
+                } => answer_chat(
+                    &sink,
+                    request_id,
+                    crate::chat::hub().retry(&chat, entry, sent_ms),
+                )?,
                 ClientMessage::RemoveQueuedChat { chat, queued } => answer_chat(
                     &sink,
                     request_id,

@@ -125,7 +125,8 @@ use std::fmt;
 // Version 49 shows a queue a stopped turn holds (`ChatState::queue_held`,
 // `ChatEvent::QueueHeld`) and lets a client send it now (`SendQueuedChat`) or drop every
 // queued prompt (`ClearQueuedChat`).
-pub const PROTOCOL_VERSION: u32 = 49;
+// Version 50 lets Retry resubmit the original image payload from the live chat.
+pub const PROTOCOL_VERSION: u32 = 50;
 pub const CONTROL_FRAME: u8 = 1;
 pub const SCREEN_FRAME: u8 = 2;
 /// A content file of `MAX_CONTENT_FILE_BYTES` stays within this even if JSON escapes every
@@ -586,6 +587,12 @@ pub enum ClientMessage {
         images: Vec<chat::ChatImage>,
         #[serde(default)]
         delivery: chat::ChatDelivery,
+    },
+    /// Retries the failed turn shown by the client, including its original attachments.
+    RetryChat {
+        chat: String,
+        entry: usize,
+        sent_ms: Option<u64>,
     },
     /// Drops the queued prompt `queued` (`ChatQueued::id`) before it is sent.
     RemoveQueuedChat {
