@@ -73,6 +73,9 @@ pub(super) struct ProcessList {
     pub(super) selected: Option<RowKey>,
     /// Apps whose processes show beneath them, by group id.
     expanded: HashSet<String>,
+    /// The app group last unfolded, when it unfolded, and a counter for fresh reveals.
+    unfolding: Option<(String, Instant, u64)>,
+    unfold_count: u64,
     /// The pointer is over the table, so its rows keep their order.
     pointer: bool,
     scroll: UniformListScrollHandle,
@@ -321,6 +324,8 @@ impl CompiApp {
             table: Arranged::default(),
             selected: None,
             expanded: HashSet::new(),
+            unfolding: None,
+            unfold_count: 0,
             pointer: false,
             scroll: UniformListScrollHandle::new(),
             page_rows: 1,
@@ -596,6 +601,16 @@ impl CompiApp {
             list.expanded.remove(id)
         };
         if changed {
+            if open {
+                list.unfold_count = list.unfold_count.wrapping_add(1);
+                list.unfolding = Some((id.to_owned(), Instant::now(), list.unfold_count));
+            } else if list
+                .unfolding
+                .as_ref()
+                .is_some_and(|(group, _, _)| group == id)
+            {
+                list.unfolding = None;
+            }
             arrange(list, feed, flat, true);
             if let Some(row) = list
                 .selected
@@ -1144,6 +1159,14 @@ impl CompiApp {
             colors.surface_hover
         };
         let width = columns.len();
+        let unfolding = list.unfolding.as_ref().and_then(|(group, since, count)| {
+            (!motion::reduced() && since.elapsed() < motion::layout()).then(|| {
+                (
+                    group.as_str(),
+                    SharedString::from(format!("monitor-unfold-{pane_id}-{count}")),
+                )
+            })
+        });
         range
             .filter_map(|index| {
                 let row = *table.rows.get(index)?;
@@ -1203,50 +1226,73 @@ impl CompiApp {
                         .into_any_element()
                     });
                 let (pane, menu_pane, menu_key) = (pane_id.clone(), pane_id.clone(), key.clone());
-                Some(
-                    div()
-                        .id(("monitor-row", index))
-                        .relative()
-                        .h(px(ROW_HEIGHT))
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .rounded(px(RADIUS_CONTROL))
-                        .child({
-                            let (rest, hover) = if selected {
-                                (selected_fill, selected_fill)
-                            } else {
-                                (controls::CLEAR, colors.surface_hover)
-                            };
-                            controls::hover_fill("hover", rest, hover, colors.pressed)
-                                .rounded(px(RADIUS_CONTROL))
-                        })
-                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                            if let Some(ui) = this.monitor.panes.get_mut(&pane) {
-                                ui.list.selected = Some(key.clone());
-                                window.focus(&ui.focus, cx);
-                            }
-                            if event.click_count() == 2 {
-                                this.open_process_detail(&pane);
-                            }
-                            cx.notify();
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                this.open_process_row_menu(
-                                    &menu_pane,
-                                    menu_key.clone(),
-                                    event.position,
-                                    window,
-                                    cx,
-                                );
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .children(cells)
-                        .into_any_element(),
-                )
+                let mut element = div()
+                    .id(("monitor-row", index))
+                    .relative()
+                    .h(px(ROW_HEIGHT))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .rounded(px(RADIUS_CONTROL))
+                    .child({
+                        let (rest, hover) = if selected {
+                            (selected_fill, selected_fill)
+                        } else {
+                            (controls::CLEAR, colors.surface_hover)
+                        };
+                        controls::hover_fill("hover", rest, hover, colors.pressed)
+                            .rounded(px(RADIUS_CONTROL))
+                    })
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if let Some(ui) = this.monitor.panes.get_mut(&pane) {
+                            ui.list.selected = Some(key.clone());
+                            window.focus(&ui.focus, cx);
+                        }
+                        if event.click_count() == 2 {
+                            this.open_process_detail(&pane);
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.open_process_row_menu(
+                                &menu_pane,
+                                menu_key.clone(),
+                                event.position,
+                                window,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .children(cells)
+                    .into_any_element();
+                if let Some((group_id, ref reveal_id)) = unfolding
+                    && row.member
+                    && let RowKind::Process(process) = row.kind
+                    && feed.processes[process]
+                        .details
+                        .app_group
+                        .as_ref()
+                        .is_some_and(|app| app.id == group_id)
+                {
+                    element = motion::reveal(
+                        gpui::ElementId::NamedInteger(reveal_id.clone(), index as u64),
+                        true,
+                        motion::ROOM,
+                        element,
+                        |row, frame| {
+                            div()
+                                .w_full()
+                                .opacity(frame.progress)
+                                .child(row)
+                                .into_any_element()
+                        },
+                    )
+                    .into_any_element();
+                }
+                Some(element)
             })
             .collect()
     }

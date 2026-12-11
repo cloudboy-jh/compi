@@ -995,6 +995,10 @@ pub(in crate::gui) struct PaneMotion {
     /// visible pane's drawn rect at that moment.
     armed: Option<(Instant, HashMap<PaneId, layout::Rect>)>,
     landing: Option<Landing>,
+    /// The shown tab, its effective tree and its zoomed pane as last laid out.
+    shown: Option<(TabId, LayoutNode, Option<PaneId>)>,
+    /// The sidebar's drawn extent while it opens, closes or resets width.
+    sidebar: Option<Tween>,
 }
 
 struct Landing {
@@ -1037,7 +1041,10 @@ fn add_entrances(
         .iter()
         .filter(|(pane, _)| !from.contains_key(*pane))
         .filter_map(|(pane, target)| {
-            let source = from.values().find(|rect| contains(**rect, *target))?;
+            let source = from
+                .values()
+                .filter(|rect| contains(**rect, *target))
+                .min_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height)))?;
             Some((pane.clone(), entrance(*source, *target)))
         })
         .collect();
@@ -1083,7 +1090,10 @@ fn exits(
     from.iter()
         .filter(|(pane, _)| !targets.contains_key(*pane))
         .filter_map(|(_, gone)| {
-            let heir = targets.values().find(|rect| contains(**rect, *gone))?;
+            let heir = targets
+                .values()
+                .filter(|rect| contains(**rect, *gone))
+                .min_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height)))?;
             Some((*gone, entrance(*heir, *gone)))
         })
         .collect()
@@ -1167,6 +1177,58 @@ impl PaneMotion {
     pub(super) fn landing(&self) -> bool {
         self.landing.is_some()
     }
+
+    /// Starts easing the sidebar's drawn extent from `from` to `to`; `snap` jumps.
+    pub(super) fn set_sidebar(&mut self, from: f32, to: f32, now: Instant, snap: bool) {
+        if snap || (from - to).abs() < 0.5 {
+            self.sidebar = None;
+            return;
+        }
+        let mut tween = Tween::new(from, layout(), ease_out_quint);
+        tween.start_at(from, to, now, false);
+        self.sidebar = Some(tween);
+    }
+
+    /// Stops any sidebar slide (the user is dragging its edge).
+    pub(super) fn snap_sidebar(&mut self) {
+        self.sidebar = None;
+    }
+
+    /// The sidebar's drawn extent at `now`, or `target` at rest.
+    pub(super) fn sidebar_extent_at(&self, target: f32, now: Instant) -> f32 {
+        if reduced() {
+            return target;
+        }
+        self.sidebar
+            .as_ref()
+            .map_or(target, |tween| tween.value_at(now))
+    }
+
+    /// Advances the sidebar slide at `now`, clearing it once it arrives; returns
+    /// whether it is still moving.
+    pub(super) fn advance_sidebar(&mut self, now: Instant) -> bool {
+        if reduced() {
+            self.sidebar = None;
+            return false;
+        }
+        if self
+            .sidebar
+            .as_ref()
+            .is_some_and(|tween| tween.finished(now))
+        {
+            self.sidebar = None;
+        }
+        self.sidebar.is_some()
+    }
+
+    /// The sidebar is still opening, closing or resetting width at `now`.
+    pub(super) fn sidebar_moving(&self, now: Instant) -> bool {
+        !reduced()
+            && self
+                .sidebar
+                .as_ref()
+                .is_some_and(|tween| !tween.finished(now))
+    }
 }
 
 /// A row of chips whose widths come and go over [`layout()`] (a new chip widens in, a
@@ -1195,6 +1257,10 @@ struct StripChip<K> {
     width: f32,
     /// How much of its width it takes: 0 to 1.
     share: Tween,
+    /// Horizontal slide offset from its laid-out x after a reorder, decaying to 0.
+    offset: Tween,
+    /// Where this chip was last drawn, so a reorder slides it from there.
+    drawn_x: f32,
     leaving: bool,
 }
 
@@ -1212,6 +1278,10 @@ struct Highlight<K> {
 pub(super) struct StripChipFrame<K> {
     pub(super) key: K,
     pub(super) width: f32,
+    /// Horizontal slide offset after a reorder; 0 at rest.
+    pub(super) offset_x: f32,
+    /// Fade-in progress (0 to 1) while a new chip widens in; 1 at rest.
+    pub(super) opacity: f32,
     /// Closed: drawn as empty room collapsing.
     pub(super) leaving: bool,
 }
@@ -1240,11 +1310,29 @@ impl<K: Clone + Eq + std::hash::Hash> StripMotion<K> {
         let snap = snap || self.scope != Some(scope);
         self.scope = Some(scope);
         let at_rest = |value: f32| Tween::new(value, layout(), ease_out_cubic);
+        let prev_order: Vec<K> = self
+            .chips
+            .iter()
+            .filter(|chip| !chip.leaving)
+            .map(|chip| chip.key.clone())
+            .collect();
+        let prev_x: HashMap<K, f32> = self
+            .chips
+            .iter()
+            .filter(|chip| !chip.leaving)
+            .map(|chip| (chip.key.clone(), chip.drawn_x))
+            .collect();
         let mut old: HashMap<K, StripChip<K>> = HashMap::new();
         // Closed chips stay after the last chip before them that is still there.
         let mut leavers: HashMap<Option<K>, Vec<StripChip<K>>> = HashMap::new();
         let chips: Vec<(K, f32)> = chips.into_iter().collect();
         let kept: HashSet<&K> = chips.iter().map(|(key, _)| key).collect();
+        let reordered = !snap
+            && !chips
+                .iter()
+                .map(|(key, _)| key)
+                .filter(|key| prev_x.contains_key(*key))
+                .eq(prev_order.iter().filter(|key| kept.contains(key)));
         let mut before = None;
         for mut chip in std::mem::take(&mut self.chips) {
             if kept.contains(&chip.key) {
@@ -1265,6 +1353,9 @@ impl<K: Clone + Eq + std::hash::Hash> StripMotion<K> {
             let chip = match old.remove(&key) {
                 Some(mut chip) => {
                     chip.width = width;
+                    if snap {
+                        chip.offset = at_rest(0.0);
+                    }
                     if chip.leaving || snap {
                         chip.leaving = false;
                         chip.share.retarget_at(1.0, now, snap);
@@ -1278,6 +1369,8 @@ impl<K: Clone + Eq + std::hash::Hash> StripMotion<K> {
                         key: key.clone(),
                         width,
                         share,
+                        offset: at_rest(0.0),
+                        drawn_x: 0.0,
                         leaving: false,
                     }
                 }
@@ -1288,41 +1381,77 @@ impl<K: Clone + Eq + std::hash::Hash> StripMotion<K> {
         self.chips = next;
         let mut moving = false;
         let mut x = 0.0;
-        let mut target = None;
+        let mut target: Option<(f32, f32, f32)> = None;
         let frames = self
             .chips
-            .iter()
+            .iter_mut()
             .map(|chip| {
                 let share = chip.share.value_at(now);
                 moving |= share != chip.share.target();
                 let width = chip.width * share;
+                if reordered
+                    && !chip.leaving
+                    && let Some(&old_x) = prev_x.get(&chip.key)
+                    && (old_x - x).abs() > 0.5
+                {
+                    chip.offset.start_at(old_x - x, 0.0, now, false);
+                }
+                let offset_x = chip.offset.value_at(now);
+                moving |= offset_x != chip.offset.target();
+                chip.drawn_x = x + offset_x;
                 if !chip.leaving && Some(&chip.key) == selected {
-                    target = Some((x, width));
+                    target = Some((x, width, chip.width));
                 }
                 x += width;
                 StripChipFrame {
                     key: chip.key.clone(),
                     width,
+                    offset_x,
+                    opacity: if chip.leaving { 1.0 } else { share },
                     leaving: chip.leaving,
                 }
             })
             .collect();
         let highlight = match (target, selected) {
-            (Some(to), Some(key)) => {
-                let highlight = match self.highlight.take() {
-                    Some(highlight) if highlight.key == *key => highlight,
-                    Some(highlight) if !snap => Highlight {
-                        key: key.clone(),
-                        from: highlight.drawn,
-                        started: now,
-                        drawn: highlight.drawn,
-                    },
-                    _ => Highlight {
-                        key: key.clone(),
-                        from: to,
-                        started: now,
-                        drawn: to,
-                    },
+            (Some((tx, drawn_w, full_w)), Some(key)) => {
+                let (to, highlight) = match self.highlight.take() {
+                    Some(highlight) if highlight.key == *key => {
+                        if reordered && !snap && (highlight.drawn.0 - tx).abs() > 0.5 {
+                            (
+                                (tx, full_w),
+                                Highlight {
+                                    key: key.clone(),
+                                    from: highlight.drawn,
+                                    started: now,
+                                    drawn: highlight.drawn,
+                                },
+                            )
+                        } else {
+                            let sliding = now.saturating_duration_since(highlight.started)
+                                < layout()
+                                && highlight.from != (tx, full_w);
+                            let to = if sliding { (tx, full_w) } else { (tx, drawn_w) };
+                            (to, highlight)
+                        }
+                    }
+                    Some(highlight) if !snap => (
+                        (tx, full_w),
+                        Highlight {
+                            key: key.clone(),
+                            from: highlight.drawn,
+                            started: now,
+                            drawn: highlight.drawn,
+                        },
+                    ),
+                    _ => (
+                        (tx, drawn_w),
+                        Highlight {
+                            key: key.clone(),
+                            from: (tx, drawn_w),
+                            started: now,
+                            drawn: (tx, drawn_w),
+                        },
+                    ),
                 };
                 let elapsed = now.saturating_duration_since(highlight.started);
                 let drawn = if elapsed >= layout() || highlight.from == to {
@@ -1375,6 +1504,66 @@ impl CompiApp {
             self.drawn_rects()
         };
         self.motion.arm(drawn, Instant::now(), reduced);
+    }
+
+    /// Lands any change of the shown tab's split tree (including chat splits, opening
+    /// content beside, arrangements, merges, zoom, keyboard resizes, and CLI or
+    /// other-window changes). A divider drag follows the pointer, and switching tabs
+    /// shows the other tab at once.
+    pub(super) fn follow_shown_layout(&mut self) {
+        let (same_tab, shown) = {
+            let Some(tab) = self.selected_tab() else {
+                self.motion.shown = None;
+                self.motion.armed = None;
+                return;
+            };
+            let tree = self.preview_layout.as_ref().unwrap_or(&tab.layout);
+            let zoom = self.pane_zoom.pane(&tab.id);
+            let same_tab = match &self.motion.shown {
+                Some((id, shown, zoomed)) if *id == tab.id => {
+                    if shown == tree && zoomed.as_ref() == zoom {
+                        return;
+                    }
+                    true
+                }
+                _ => false,
+            };
+            (same_tab, (tab.id.clone(), tree.clone(), zoom.cloned()))
+        };
+        self.motion.shown = Some(shown);
+        if !same_tab {
+            self.motion.armed = None;
+        } else if self.divider_drag.is_none() && self.motion.armed.is_none() {
+            self.arm_landing();
+        }
+    }
+
+    /// Opens or closes the sidebar, sliding its width alongside the panes.
+    pub(super) fn toggle_sidebar_open(&mut self) {
+        let now = Instant::now();
+        let from = self.drawn_sidebar_extent();
+        self.arm_landing();
+        self.sidebar_open = !self.sidebar_open;
+        let to = self.sidebar_extent();
+        self.motion.set_sidebar(from, to, now, reduced());
+    }
+
+    /// Resets the sidebar to its configured width, sliding it alongside the panes.
+    pub(super) fn reset_sidebar_width(&mut self) {
+        let now = Instant::now();
+        let from = self.drawn_sidebar_extent();
+        self.arm_landing();
+        self.sidebar_width = self.config.configured_sidebar_width;
+        self.state.sidebar_width = self.sidebar_width;
+        let to = self.sidebar_extent();
+        self.motion.set_sidebar(from, to, now, reduced());
+        self.save_state();
+    }
+
+    /// The sidebar's drawn extent this frame (0 when closed and settled).
+    pub(super) fn drawn_sidebar_extent(&self) -> f32 {
+        self.motion
+            .sidebar_extent_at(self.sidebar_extent(), Instant::now())
     }
 
     /// Where `pane`, laid out at `target`, is drawn this frame.
@@ -2069,5 +2258,107 @@ mod tests {
         };
         assert_eq!(tint.mix(CLEAR, hover, 0x0000_0000), 0x001a_334d);
         assert_eq!(Tint::default().mix(0x0011_2233, hover, 0), 0x0011_2233);
+    }
+
+    #[test]
+    fn a_new_selected_tab_slides_the_highlight_at_full_width_while_it_widens_in() {
+        let start = Instant::now();
+        let mut strip = StripMotion::default();
+        let initial = strip.frame_at(1, [("a", 180.0)], Some(&"a"), start, false);
+        assert_eq!(initial.highlight, Some((0.0, 180.0)));
+        // Opening "b" and selecting it: "b" starts at 0 width and opacity, while the
+        // highlight slides smoothly at full width (180) instead of dipping toward 0.
+        let opened = strip.frame_at(1, [("a", 180.0), ("b", 180.0)], Some(&"b"), start, false);
+        assert_eq!(opened.chips[1].width, 0.0);
+        assert_eq!(opened.chips[1].opacity, 0.0);
+        assert_eq!(opened.highlight, Some((0.0, 180.0)));
+        assert!(opened.moving);
+        let mid = strip.frame_at(
+            1,
+            [("a", 180.0), ("b", 180.0)],
+            Some(&"b"),
+            start + layout() / 3,
+            false,
+        );
+        let (hx, hw) = mid.highlight.unwrap();
+        assert!(hx > 0.0 && hx < 180.0, "highlight slides right: {hx}");
+        assert!(
+            (hw - 180.0).abs() < 0.01,
+            "highlight keeps full width: {hw}"
+        );
+        assert!(mid.chips[1].opacity > 0.0 && mid.chips[1].opacity < 1.0);
+        let end = strip.frame_at(
+            1,
+            [("a", 180.0), ("b", 180.0)],
+            Some(&"b"),
+            start + layout(),
+            false,
+        );
+        assert_eq!(end.highlight, Some((180.0, 180.0)));
+        assert_eq!(end.chips[1].opacity, 1.0);
+        assert!(!end.moving);
+    }
+
+    #[test]
+    fn reordering_tabs_slides_chips_and_highlight_from_their_previous_positions() {
+        let start = Instant::now();
+        let mut strip = StripMotion::default();
+        strip.frame_at(
+            1,
+            [("a", 100.0), ("b", 100.0), ("c", 100.0)],
+            Some(&"c"),
+            start,
+            false,
+        );
+        // Move "c" to the front: [c, a, b].
+        let moved = strip.frame_at(
+            1,
+            [("c", 100.0), ("a", 100.0), ("b", 100.0)],
+            Some(&"c"),
+            start,
+            false,
+        );
+        assert!(moved.moving);
+        assert_eq!(moved.chips[0].offset_x, 200.0);
+        assert_eq!(moved.chips[1].offset_x, -100.0);
+        assert_eq!(moved.chips[2].offset_x, -100.0);
+        assert_eq!(moved.highlight, Some((200.0, 100.0)));
+        let mid = strip.frame_at(
+            1,
+            [("c", 100.0), ("a", 100.0), ("b", 100.0)],
+            Some(&"c"),
+            start + layout() / 2,
+            false,
+        );
+        assert!(mid.chips[0].offset_x > 0.0 && mid.chips[0].offset_x < 200.0);
+        let hx = mid.highlight.unwrap().0;
+        assert!(hx > 0.0 && hx < 200.0, "highlight glides with c: {hx}");
+        let end = strip.frame_at(
+            1,
+            [("c", 100.0), ("a", 100.0), ("b", 100.0)],
+            Some(&"c"),
+            start + layout(),
+            false,
+        );
+        assert!(end.chips.iter().all(|chip| chip.offset_x == 0.0));
+        assert_eq!(end.highlight, Some((0.0, 100.0)));
+        assert!(!end.moving);
+    }
+
+    #[test]
+    fn sidebar_extent_eases_and_clears_when_settled() {
+        let start = Instant::now();
+        let mut motion = PaneMotion::default();
+        motion.set_sidebar(0.0, 260.0, start, false);
+        assert!(motion.sidebar_moving(start));
+        assert_eq!(motion.sidebar_extent_at(260.0, start), 0.0);
+        let mid = motion.sidebar_extent_at(260.0, start + layout() / 3);
+        assert!(mid > 0.0 && mid < 260.0, "eases open: {mid}");
+        assert!(!motion.advance_sidebar(start + layout()));
+        assert_eq!(motion.sidebar_extent_at(260.0, start + layout()), 260.0);
+        // Reduced / snapped jumps straight to the target.
+        motion.set_sidebar(260.0, 0.0, start, true);
+        assert!(!motion.sidebar_moving(start));
+        assert_eq!(motion.sidebar_extent_at(0.0, start), 0.0);
     }
 }

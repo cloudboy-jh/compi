@@ -33,6 +33,9 @@ struct ReviewPane {
     reviews: Option<Vec<ProjectReview>>,
     /// Projects whose rows are folded away.
     folded: HashSet<Project>,
+    /// The project last unfolded, when it unfolded, and a counter for fresh reveals.
+    unfolding: Option<(Project, Instant, u64)>,
+    unfold_count: u64,
     /// A read is out.
     reading: bool,
     /// The last read finished then.
@@ -226,6 +229,8 @@ impl CompiApp {
                     projects: Vec::new(),
                     reviews: None,
                     folded: HashSet::new(),
+                    unfolding: None,
+                    unfold_count: 0,
                     reading: false,
                     read_at: None,
                     error: None,
@@ -906,10 +911,21 @@ impl CompiApp {
             )
             .cursor_pointer()
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if let Some(pane) = this.review.panes.get_mut(&fold_pane)
-                    && !pane.folded.remove(&fold_project)
-                {
-                    pane.folded.insert(fold_project.clone());
+                if let Some(pane) = this.review.panes.get_mut(&fold_pane) {
+                    if pane.folded.remove(&fold_project) {
+                        pane.unfold_count = pane.unfold_count.wrapping_add(1);
+                        pane.unfolding =
+                            Some((fold_project.clone(), Instant::now(), pane.unfold_count));
+                    } else {
+                        pane.folded.insert(fold_project.clone());
+                        if pane
+                            .unfolding
+                            .as_ref()
+                            .is_some_and(|(project, _, _)| project == &fold_project)
+                        {
+                            pane.unfolding = None;
+                        }
+                    }
                 }
                 cx.notify();
             }))
@@ -945,10 +961,34 @@ impl CompiApp {
                     .children(marks),
             )
             .child(mark);
+        let unfolding = pane.unfolding.as_ref().and_then(|(p, since, count)| {
+            (p == project && !motion::reduced() && since.elapsed() < motion::layout())
+                .then_some(*count)
+        });
         let rows = if folded {
             Vec::new()
         } else {
-            self.render_review_rows(pane_id, index, review, history, cx)
+            let rows = self.render_review_rows(pane_id, index, review, history, cx);
+            if let Some(count) = unfolding {
+                let id = SharedString::from(format!("review-unfold-{pane_id}-{count}"));
+                rows.into_iter()
+                    .enumerate()
+                    .map(|(row_index, row)| {
+                        motion::reveal(
+                            ElementId::NamedInteger(id.clone(), row_index as u64),
+                            true,
+                            motion::ROOM,
+                            row,
+                            |row, frame| {
+                                div().opacity(frame.progress).child(row).into_any_element()
+                            },
+                        )
+                        .into_any_element()
+                    })
+                    .collect()
+            } else {
+                rows
+            }
         };
         div()
             .flex_none()

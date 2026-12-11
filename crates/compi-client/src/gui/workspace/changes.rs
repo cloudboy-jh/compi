@@ -135,6 +135,10 @@ pub(super) struct RepoStatus {
     commits: HashMap<String, CommitState>,
     /// The commit whose changes the list shows above the working tree's, by full id.
     shown_commit: Option<String>,
+    /// Most recently unfolded section, folder or Line endings group: `(key, when, count)`.
+    opening: Option<(RowKey, Instant, u64)>,
+    /// Monotonic counter for unfold animations.
+    open_count: u64,
 }
 
 /// A commit read for the list or a diff tab.
@@ -396,7 +400,15 @@ impl RepoStatus {
             selected: None,
             commits: HashMap::new(),
             shown_commit: None,
+            opening: None,
+            open_count: 0,
         }
+    }
+
+    /// Records an unfolded group so its newly revealed rows fade in over `motion::layout()`.
+    fn note_opening(&mut self, key: RowKey) {
+        self.open_count = self.open_count.wrapping_add(1);
+        self.opening = Some((key, Instant::now(), self.open_count));
     }
 
     /// A commit, stage, unstage or discard is on its way.
@@ -1731,7 +1743,7 @@ impl CompiApp {
             .is_some_and(|content| content.active.is_some());
         if let Some(ui) = self.content.panes.get_mut(pane_id) {
             ui.mode = SidebarMode::Changes;
-            ui.sidebar |= tab_open;
+            ui.set_sidebar(ui.sidebar || tab_open);
         }
         self.release_editor(pane_id, window, cx);
         cx.notify();
@@ -3157,12 +3169,15 @@ impl CompiApp {
             RowKey::Section(scope) => self.toggle_changes_section(pane_id, scope),
             RowKey::Folder(scope, path) => self.toggle_changes_folder(pane_id, scope, path),
             RowKey::File(scope, path) => {
-                ui.sidebar = true;
+                ui.set_sidebar(true);
                 self.open_diff(pane_id, path, Some(scope), None, window, cx);
             }
             RowKey::LineEndings => {
                 let tree = self.content.changes.tree;
                 ui.repo.folds.line_endings = !ui.repo.folds.line_endings;
+                if !ui.repo.folds.line_endings {
+                    ui.repo.note_opening(RowKey::LineEndings);
+                }
                 ui.repo.rebuild(tree);
             }
         }
@@ -3192,9 +3207,11 @@ impl CompiApp {
     fn toggle_changes_section(&mut self, pane_id: &PaneId, scope: GitScope) {
         let tree = self.content.changes.tree;
         if let Some(ui) = self.content.panes.get_mut(pane_id) {
-            let folds = &mut ui.repo.folds;
-            if !folds.sections.remove(&scope) {
-                folds.sections.insert(scope);
+            let unfolded = ui.repo.folds.sections.remove(&scope);
+            if unfolded {
+                ui.repo.note_opening(RowKey::Section(scope));
+            } else {
+                ui.repo.folds.sections.insert(scope);
             }
             ui.repo.rebuild(tree);
         }
@@ -3204,9 +3221,11 @@ impl CompiApp {
         let tree = self.content.changes.tree;
         if let Some(ui) = self.content.panes.get_mut(pane_id) {
             let key = (scope, path);
-            let folds = &mut ui.repo.folds;
-            if !folds.folders.remove(&key) {
-                folds.folders.insert(key);
+            let unfolded = ui.repo.folds.folders.remove(&key);
+            if unfolded {
+                ui.repo.note_opening(RowKey::Folder(key.0, key.1));
+            } else {
+                ui.repo.folds.folders.insert(key);
             }
             ui.repo.rebuild(tree);
         }
@@ -3801,8 +3820,40 @@ impl CompiApp {
         let scale = f32::from(self.file_ui_size(1.0));
         let (small_glyph, micro_glyph) = (SMALL_GLYPH_WIDTH * scale, MICRO_GLYPH_WIDTH * scale);
         let chosen_row = repo.selected_row().filter(|_| keyboard);
+        let opening = (!motion::reduced())
+            .then_some(repo.opening.as_ref())
+            .flatten()
+            .filter(|(_, since, _)| since.elapsed() < motion::layout())
+            .and_then(|(key, _, count)| {
+                let start = repo
+                    .rows
+                    .iter()
+                    .position(|row| row_key(row, listed) == *key)?;
+                let end = match &repo.rows[start] {
+                    ListRow::Section { .. } | ListRow::LineEndings { .. } => repo.rows[start + 1..]
+                        .iter()
+                        .position(|row| {
+                            matches!(row, ListRow::Section { .. } | ListRow::LineEndings { .. })
+                        })
+                        .map_or(repo.rows.len(), |offset| start + 1 + offset),
+                    ListRow::Folder { depth, .. } => {
+                        let folder_depth = *depth;
+                        repo.rows[start + 1..]
+                            .iter()
+                            .position(|row| match row {
+                                ListRow::Folder { depth, .. } | ListRow::File { depth, .. } => {
+                                    *depth <= folder_depth
+                                }
+                                ListRow::Section { .. } | ListRow::LineEndings { .. } => true,
+                            })
+                            .map_or(repo.rows.len(), |offset| start + 1 + offset)
+                    }
+                    ListRow::File { .. } => start + 1,
+                };
+                Some((start + 1..end, *count))
+            });
         rows.iter()
-            .zip(range)
+            .zip(range.clone())
             .map(|(row, index)| {
                 let chosen = chosen_row == Some(index);
                 // The keyboard selection is an outline, apart from the open diff's fill.
@@ -4253,6 +4304,26 @@ impl CompiApp {
                         })
                         .into_any_element()
                     }
+                }
+            })
+            .zip(range)
+            .map(|(element, index)| {
+                if let Some((reveal_range, count)) = &opening
+                    && reveal_range.contains(&index)
+                {
+                    motion::reveal(
+                        gpui::ElementId::NamedInteger(
+                            format!("changes-open-{pane_id}-{count}").into(),
+                            index as u64,
+                        ),
+                        true,
+                        motion::ROOM,
+                        element,
+                        |row, frame| div().opacity(frame.progress).child(row).into_any_element(),
+                    )
+                    .into_any_element()
+                } else {
+                    element
                 }
             })
             .collect()

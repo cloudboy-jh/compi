@@ -76,13 +76,13 @@ impl TranscriptView {
 }
 
 impl Render for TranscriptView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let chat = self.chat.clone();
         // Drawn by the window's own methods, so their listeners stay the window's.
         let drawn = self.app.update(cx, |app, cx| {
             let model = app.chat.chats.get(&*chat)?;
             Some((
-                app.render_chat_transcript(&chat, model, cx),
+                app.render_chat_transcript(&chat, model, window, cx),
                 app.transcript_shows(model, cx),
             ))
         });

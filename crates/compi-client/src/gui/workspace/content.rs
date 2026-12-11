@@ -140,6 +140,8 @@ struct PendingReveal {
     line: u32,
 }
 
+type MeasuredPixels = std::rc::Rc<std::cell::Cell<Option<Pixels>>>;
+
 pub(super) struct PaneUi {
     /// Keyboard focus of the pane itself; its editor and search field sit inside it.
     pub(super) focus: FocusHandle,
@@ -151,6 +153,18 @@ pub(super) struct PaneUi {
     filter: String,
     /// The sidebar shows beside an open tab.
     pub(super) sidebar: bool,
+    /// Counts how many times the sidebar opened, so reopening replays its reveal.
+    sidebar_opens: u64,
+    /// Tabs already drawn in this pane; new ones animate open, initial ones start settled.
+    seen_tabs: std::cell::RefCell<Option<HashSet<ContentTab>>>,
+    /// Generation and last measured natural width of each open tab.
+    tab_widths: std::cell::RefCell<HashMap<ContentTab, (u64, MeasuredPixels)>>,
+    /// Monotonic counter for newly opened tabs.
+    tab_open_gen: std::cell::Cell<u64>,
+    /// Folder whose first listing just arrived: `(path, when, open_count)`.
+    tree_opening: Option<(String, Instant, u64)>,
+    /// Monotonic counter for folder expands.
+    tree_open_count: u64,
     /// What the sidebar, or the folder view, lists.
     pub(super) mode: SidebarMode,
     /// The latest save failure or close warning, and the file it is about.
@@ -547,6 +561,12 @@ impl PaneUi {
             tree_scroll: ScrollHandle::new(),
             filter: String::new(),
             sidebar: false,
+            sidebar_opens: 0,
+            seen_tabs: std::cell::RefCell::new(None),
+            tab_widths: std::cell::RefCell::new(HashMap::new()),
+            tab_open_gen: std::cell::Cell::new(0),
+            tree_opening: None,
+            tree_open_count: 0,
             mode: SidebarMode::Files,
             notice: None,
             files: HashMap::new(),
@@ -556,6 +576,13 @@ impl PaneUi {
             notes: notes::NotesUi::default(),
             svg_views: HashMap::new(),
         }
+    }
+
+    pub(super) fn set_sidebar(&mut self, open: bool) {
+        if open && !self.sidebar {
+            self.sidebar_opens = self.sidebar_opens.wrapping_add(1);
+        }
+        self.sidebar = open;
     }
 
     fn root(&self) -> &str {
@@ -1610,7 +1637,7 @@ impl CompiApp {
     /// sidebar opens on Files; without one the folder view lists it anyway.
     pub(super) fn show_folder_tree(&mut self, pane_id: &PaneId) {
         if let Some(ui) = self.content.panes.get_mut(pane_id) {
-            ui.sidebar = true;
+            ui.set_sidebar(true);
             ui.mode = SidebarMode::Files;
         }
         self.content.released = Some(pane_id.clone());
@@ -2811,6 +2838,13 @@ impl CompiApp {
                         .cmp(&left.is_directory)
                         .then_with(|| folded(&left.name).cmp(folded(&right.name)))
                 });
+                let expanding = !entries.is_empty()
+                    && ui
+                        .tree
+                        .rows
+                        .iter()
+                        .find(|row| row.path == parent)
+                        .is_some_and(|row| row.depth > 0 && row.loading);
                 ui.tree.error = None;
                 ui.tree.replace_children(
                     parent,
@@ -2823,6 +2857,10 @@ impl CompiApp {
                         })
                         .collect(),
                 );
+                if expanding {
+                    ui.tree_open_count = ui.tree_open_count.wrapping_add(1);
+                    ui.tree_opening = Some((parent.to_owned(), Instant::now(), ui.tree_open_count));
+                }
             }
             Err(error) => {
                 if let Some(row) = ui.tree.rows.iter_mut().find(|row| row.path == parent) {
@@ -3064,7 +3102,7 @@ impl CompiApp {
 
     fn toggle_content_sidebar(&mut self, pane_id: &PaneId) {
         if let Some(ui) = self.content.panes.get_mut(pane_id) {
-            ui.sidebar = !ui.sidebar;
+            ui.set_sidebar(!ui.sidebar);
         }
     }
 
@@ -3085,7 +3123,7 @@ impl CompiApp {
         };
         let tab_open = content.active.is_some();
         if let Some(ui) = self.content.panes.get_mut(pane_id) {
-            ui.sidebar |= tab_open;
+            ui.set_sidebar(ui.sidebar || tab_open);
             ui.mode = SidebarMode::Files;
         }
         self.release_editor(pane_id, window, cx);
@@ -3735,8 +3773,32 @@ impl CompiApp {
                                             .relative()
                                             .flex()
                                             .when(ui.sidebar, |row| {
-                                                row.child(self.render_content_sidebar(
-                                                    &pane_id, content, ui, width, cx,
+                                                let sidebar = self
+                                                    .render_content_sidebar(
+                                                        &pane_id, content, ui, width, cx,
+                                                    )
+                                                    .into_any_element();
+                                                row.child(motion::reveal(
+                                                    gpui::ElementId::NamedInteger(
+                                                        format!("content-sidebar-{pane_id}").into(),
+                                                        ui.sidebar_opens,
+                                                    ),
+                                                    true,
+                                                    motion::ROOM,
+                                                    sidebar,
+                                                    move |sidebar, frame| {
+                                                        if frame.progress >= 1.0 {
+                                                            return sidebar.into_any_element();
+                                                        }
+                                                        div()
+                                                            .flex_none()
+                                                            .h_full()
+                                                            .w(px(width * frame.progress))
+                                                            .overflow_hidden()
+                                                            .opacity(frame.progress)
+                                                            .child(sidebar)
+                                                            .into_any_element()
+                                                    },
                                                 ))
                                             })
                                             .child(match tab.diff_scope() {
@@ -3967,6 +4029,19 @@ impl CompiApp {
         } else {
             None
         };
+        let opening = (!motion::reduced())
+            .then_some(ui.tree_opening.as_ref())
+            .flatten()
+            .filter(|(_, since, _)| since.elapsed() < motion::layout())
+            .and_then(|(path, _, count)| {
+                let folder = ui.tree.rows.iter().position(|row| row.path == *path)?;
+                let depth = ui.tree.rows[folder].depth;
+                let end = ui.tree.rows[folder + 1..]
+                    .iter()
+                    .position(|row| row.depth <= depth)
+                    .map_or(ui.tree.rows.len(), |offset| folder + 1 + offset);
+                Some((folder + 1..end, *count))
+            });
         let rows = visible.into_iter().map(|index| {
             let row = &ui.tree.rows[index];
             let selected = index == ui.tree.selected;
@@ -4088,7 +4163,7 @@ impl CompiApp {
                 .map(|mark| self.render_tree_mark(pane_id, index, mark, row_height, selected, cx));
             let lit = selected || open;
             // The fill and the Diff button fade in with the pointer.
-            controls::hover_fade(("content-tree-fade", index), move |fade, _, _| {
+            let row_el = controls::hover_fade(("content-tree-fade", index), move |fade, _, _| {
                 let fill = if lit {
                     colors.selected
                 } else {
@@ -4098,7 +4173,24 @@ impl CompiApp {
                     item.bg(color(fill))
                         .children(mark.map(|mark| mark(fade.hover))),
                 )
-            })
+            });
+            if let Some((range, count)) = &opening
+                && range.contains(&index)
+            {
+                motion::reveal(
+                    gpui::ElementId::NamedInteger(
+                        format!("content-tree-open-{pane_id}-{count}").into(),
+                        index as u64,
+                    ),
+                    true,
+                    motion::ROOM,
+                    row_el,
+                    |row, frame| div().opacity(frame.progress).child(row).into_any_element(),
+                )
+                .into_any_element()
+            } else {
+                row_el.into_any_element()
+            }
         });
         let focus_pane = pane_id.clone();
         let clear_pane = pane_id.clone();
@@ -4243,91 +4335,168 @@ impl CompiApp {
         let dark = self.theme.is_dark();
         let toggle_pane = pane_id.clone();
         let environment = self.environment_label(&ui.environment);
-        let tabs = content.tabs.iter().enumerate().map(|(index, tab)| {
-            let active = content.active.as_ref() == Some(tab);
-            let name = file_name(tab.path()).to_owned();
-            // In Diff mode the tooltip names what the diff compares.
-            let glyph = tab.diff_scope().is_some();
-            let title = Self::diff_tab_baseline(ui, tab).unwrap_or_else(|| tab.path().to_owned());
-            let editor = ui.editor(tab.path());
-            let dirty = editor.is_some_and(|editor| editor.dirty);
-            let read_only = editor.is_some_and(|editor| !editor.writable);
-            let (open_pane, open_tab) = (pane_id.clone(), tab.clone());
-            let (close_pane, close_tab) = (pane_id.clone(), tab.clone());
-            let reason: SharedString = if dirty {
-                format!("{environment} · unsaved changes").into()
-            } else {
-                environment.clone().into()
-            };
-            div()
-                .id(("content-file-tab", index))
-                .relative()
-                .flex_none()
-                .h_full()
-                .max_w(ui_rems(220.0))
-                .pl_3()
-                .pr_1()
-                .flex()
-                .items_center()
-                .gap_1()
-                .border_r_1()
-                .border_color(color(colors.border))
-                .cursor_pointer()
-                .text_color(color(if active {
-                    colors.foreground
+        let tab_states: Vec<(bool, u64, MeasuredPixels)> = {
+            let mut seen_slot = ui.seen_tabs.borrow_mut();
+            let mut widths = ui.tab_widths.borrow_mut();
+            let first_draw = seen_slot.is_none();
+            let seen = seen_slot.get_or_insert_with(HashSet::new);
+            if !first_draw {
+                let current: HashSet<&ContentTab> = content.tabs.iter().collect();
+                seen.retain(|tab| current.contains(tab));
+                widths.retain(|tab, _| current.contains(tab));
+            }
+            content
+                .tabs
+                .iter()
+                .map(|tab| {
+                    let is_new = seen.insert(tab.clone());
+                    let settled = first_draw || !is_new;
+                    let (tab_gen, width) = widths
+                        .entry(tab.clone())
+                        .or_insert_with(|| {
+                            let next = ui.tab_open_gen.get().wrapping_add(1);
+                            ui.tab_open_gen.set(next);
+                            (next, std::rc::Rc::new(std::cell::Cell::new(None)))
+                        })
+                        .clone();
+                    (settled, tab_gen, width)
+                })
+                .collect()
+        };
+        let tabs = content.tabs.iter().zip(tab_states).enumerate().map(
+            |(index, (tab, (settled, tab_gen, width_cell)))| {
+                let active = content.active.as_ref() == Some(tab);
+                let name = file_name(tab.path()).to_owned();
+                // In Diff mode the tooltip names what the diff compares.
+                let glyph = tab.diff_scope().is_some();
+                let title =
+                    Self::diff_tab_baseline(ui, tab).unwrap_or_else(|| tab.path().to_owned());
+                let editor = ui.editor(tab.path());
+                let dirty = editor.is_some_and(|editor| editor.dirty);
+                let read_only = editor.is_some_and(|editor| !editor.writable);
+                let (open_pane, open_tab) = (pane_id.clone(), tab.clone());
+                let (close_pane, close_tab) = (pane_id.clone(), tab.clone());
+                let reason: SharedString = if dirty {
+                    format!("{environment} · unsaved changes").into()
                 } else {
-                    colors.muted
-                }))
-                .child({
-                    let (rest, hover) = if active {
-                        (colors.selected, colors.selected)
+                    environment.clone().into()
+                };
+                let measured = width_cell.clone();
+                let tab_el = div()
+                    .id(("content-file-tab", index))
+                    .relative()
+                    .flex_none()
+                    .h_full()
+                    .max_w(ui_rems(220.0))
+                    .pl_3()
+                    .pr_1()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .border_r_1()
+                    .border_color(color(colors.border))
+                    .cursor_pointer()
+                    .text_color(color(if active {
+                        colors.foreground
                     } else {
-                        (controls::CLEAR, colors.surface_hover)
-                    };
-                    controls::hover_fill("hover", rest, hover, colors.pressed)
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.activate_content_tab(&open_pane, &open_tab);
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
-                .tooltip_show_delay(controls::tooltip_delay())
-                .tooltip(controls::tooltip(title, Some(reason), None))
-                .when(glyph, |tab| {
-                    tab.child(controls::glyph(IconName::FileDiff, color(colors.muted)))
-                })
-                .when_some(
-                    language_icon(LanguageHint::Path(tab.path())),
-                    |tab, icon| tab.child(icon.image(dark)),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .child(name),
-                )
-                .when(read_only, |tab| {
-                    tab.child(controls::chip("Read-only", ChipTone::Neutral))
-                })
-                .when(dirty, |tab| {
-                    tab.child(
+                        colors.muted
+                    }))
+                    .child({
+                        let (rest, hover) = if active {
+                            (colors.selected, colors.selected)
+                        } else {
+                            (controls::CLEAR, colors.surface_hover)
+                        };
+                        controls::hover_fill("hover", rest, hover, colors.pressed)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.activate_content_tab(&open_pane, &open_tab);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .tooltip_show_delay(controls::tooltip_delay())
+                    .tooltip(controls::tooltip(title, Some(reason), None))
+                    .when(glyph, |tab| {
+                        tab.child(controls::glyph(IconName::FileDiff, color(colors.muted)))
+                    })
+                    .when_some(
+                        language_icon(LanguageHint::Path(tab.path())),
+                        |tab, icon| tab.child(icon.image(dark)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(name),
+                    )
+                    .when(read_only, |tab| {
+                        tab.child(controls::chip("Read-only", ChipTone::Neutral))
+                    })
+                    .when(dirty, |tab| {
+                        tab.child(
+                            div()
+                                .flex_none()
+                                .text_color(color(colors.accent))
+                                .child("●"),
+                        )
+                    })
+                    .child(
+                        icon_button(("content-file-close", index), IconName::X, "Close").on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.close_content_file(&close_pane, close_tab.path(), window, cx);
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        gpui::canvas(
+                            move |bounds, _, _| measured.set(Some(bounds.size.width)),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    );
+                let measured_width = width_cell.get();
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(tab, &mut hasher);
+                let tab_hash = std::hash::Hasher::finish(&hasher);
+                motion::reveal(
+                    gpui::ElementId::NamedInteger(
+                        format!("content-tab-{pane_id}-{tab_gen}").into(),
+                        tab_hash,
+                    ),
+                    true,
+                    motion::ROOM,
+                    tab_el,
+                    move |tab_el, frame| {
+                        if frame.progress >= 1.0 {
+                            return tab_el.into_any_element();
+                        }
+                        let inner = tab_el.opacity(frame.progress);
+                        let Some(full) = measured_width else {
+                            return div()
+                                .flex_none()
+                                .h_full()
+                                .overflow_hidden()
+                                .child(inner)
+                                .into_any_element();
+                        };
                         div()
                             .flex_none()
-                            .text_color(color(colors.accent))
-                            .child("●"),
-                    )
-                })
-                .child(
-                    icon_button(("content-file-close", index), IconName::X, "Close").on_click(
-                        cx.listener(move |this, _, window, cx| {
-                            this.close_content_file(&close_pane, close_tab.path(), window, cx);
-                            cx.notify();
-                        }),
-                    ),
+                            .h_full()
+                            .w(full * frame.progress)
+                            .overflow_hidden()
+                            .child(inner)
+                            .into_any_element()
+                    },
                 )
-        });
+                .settled(settled)
+            },
+        );
         let strip = div()
             .flex_none()
             .h(ui_rems(HEIGHT_ROW))

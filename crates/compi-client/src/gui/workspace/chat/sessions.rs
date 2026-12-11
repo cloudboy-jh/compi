@@ -12,6 +12,8 @@ use compi_protocol::chat::ThreadInfo;
 /// The sheet's size at the default text size; it shrinks to the pane.
 const SHEET_WIDTH: f32 = 880.0;
 const SHEET_HEIGHT: f32 = 560.0;
+/// How far the session picker sheet slides down as it opens.
+const SHEET_SLIDE: f32 = 8.0;
 /// A narrower sheet leaves the preview out.
 const PREVIEW_MIN_WIDTH: f32 = 640.0;
 const PREVIEW_WIDTH: f32 = 340.0;
@@ -951,7 +953,8 @@ impl CompiApp {
         let id = chat.id.clone();
         // A click in the sheet keeps the keyboard on its search, not the pane behind.
         let search = sheet.search_focus(cx);
-        div()
+        let bg = color(colors.background);
+        let scrim = div()
             .id("chat-sessions-backdrop")
             .absolute()
             .inset_0()
@@ -959,7 +962,6 @@ impl CompiApp {
             .flex()
             .justify_center()
             .items_start()
-            .bg(color(colors.background).opacity(MODAL_SCRIM_OPACITY))
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
@@ -967,27 +969,41 @@ impl CompiApp {
                     this.close_chat_sessions(&id, window, cx);
                     cx.notify();
                 }),
-            )
-            .child(
-                controls::menu_surface(cx)
-                    .id("chat-sessions")
-                    .relative()
-                    .w(ui_rems(SHEET_WIDTH))
-                    .max_w_full()
-                    .h(ui_rems(SHEET_HEIGHT))
-                    .max_h_full()
-                    .p_2()
-                    .gap_0()
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        window.focus(&search, cx);
-                        cx.stop_propagation();
-                    })
-                    .child(measure)
-                    .child(head)
-                    .child(body)
-                    .child(foot),
-            )
-            .into_any_element()
+            );
+        let sheet_card = controls::menu_surface(cx)
+            .id("chat-sessions")
+            .relative()
+            .w(ui_rems(SHEET_WIDTH))
+            .max_w_full()
+            .h(ui_rems(SHEET_HEIGHT))
+            .max_h_full()
+            .p_2()
+            .gap_0()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                window.focus(&search, cx);
+                cx.stop_propagation();
+            })
+            .child(measure)
+            .child(head)
+            .child(body)
+            .child(foot);
+        super::super::motion::reveal(
+            chat_element_id("chat-sessions-in", &chat.id),
+            true,
+            super::super::motion::PANEL,
+            scrim,
+            move |scrim, frame| {
+                scrim
+                    .bg(bg.opacity(MODAL_SCRIM_OPACITY * frame.progress))
+                    .child(
+                        sheet_card
+                            .top(ui_rems(SHEET_SLIDE * (frame.progress - 1.0)))
+                            .opacity(frame.progress),
+                    )
+                    .into_any_element()
+            },
+        )
+        .into_any_element()
     }
 
     /// The picker's list, or what stands in for it: reading, a failure with Retry, no

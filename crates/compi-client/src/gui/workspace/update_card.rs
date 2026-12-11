@@ -36,43 +36,59 @@ impl CompiApp {
         // Hover and press move the fill toward the background, as the primary button's do.
         let away = colors.background & 0x00ff_ffff;
         let (hover, pressed) = (blend_rgb(tint, away, 0.12), blend_rgb(tint, away, 0.22));
+        let button = div()
+            .id("update-button")
+            .relative()
+            .flex_none()
+            .size(ui_rems(HEIGHT_CONTROL))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                controls::hover_fill("hover", tint, hover, pressed)
+                    .rounded(ui_rems(HEIGHT_CONTROL / 2.0)),
+            )
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.press_card_action(action, window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.open_update_menu(event.position, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .tooltip_show_delay(controls::tooltip_delay())
+            .tooltip(controls::tooltip(
+                card.title.clone(),
+                Some(detail.into()),
+                None,
+            ))
+            .child(controls::glyph(
+                IconName::CircleArrowDown,
+                color(colors.background),
+            ));
         Some(
-            div()
-                .id("update-button")
-                .relative()
-                .flex_none()
-                .size(ui_rems(HEIGHT_CONTROL))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    controls::hover_fill("hover", tint, hover, pressed)
-                        .rounded(ui_rems(HEIGHT_CONTROL / 2.0)),
-                )
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.press_card_action(action, window, cx);
-                }))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                        this.open_update_menu(event.position, window, cx);
-                        cx.stop_propagation();
-                    }),
-                )
-                .tooltip_show_delay(controls::tooltip_delay())
-                .tooltip(controls::tooltip(
-                    card.title.clone(),
-                    Some(detail.into()),
-                    None,
-                ))
-                .child(controls::glyph(
-                    IconName::CircleArrowDown,
-                    color(colors.background),
-                ))
-                .into_any_element(),
+            motion::reveal(
+                "update-button-reveal",
+                true,
+                motion::OVERLAY,
+                button,
+                |button, frame| {
+                    let rise = px((1.0 - frame.progress) * 4.0);
+                    div()
+                        .flex_none()
+                        .relative()
+                        .top(rise)
+                        .opacity(frame.progress)
+                        .child(button)
+                        .into_any_element()
+                },
+            )
+            .into_any_element(),
         )
     }
 

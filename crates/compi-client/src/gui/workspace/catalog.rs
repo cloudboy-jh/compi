@@ -1855,50 +1855,66 @@ impl CompiApp {
         .header()
         .key("enter")
         .loading(catalog.pending);
-        Some(
-            div()
-                .flex_none()
-                .px_4()
-                .py_2()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_size(ui_rems(UI_BODY_TEXT_SIZE))
-                .border_t_1()
-                .border_color(color(colors.border))
-                .bg(color(colors.surface))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                        .text_color(color(modal_text_color(colors.muted, &colors)))
-                        .child(status),
-                )
-                .child(
-                    self.settings_control(
-                        &row,
-                        SettingsAction::ThemeCancel,
-                        controls::text_button("theme-cancel", "Cancel")
-                            .header()
-                            .key("escape"),
-                        cx,
-                    ),
-                )
-                .child(self.settings_control(
+        let bar = div()
+            .flex_none()
+            .px_4()
+            .py_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(ui_rems(UI_BODY_TEXT_SIZE))
+            .border_t_1()
+            .border_color(color(colors.border))
+            .bg(color(colors.surface))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                    .text_color(color(modal_text_color(colors.muted, &colors)))
+                    .child(status),
+            )
+            .child(
+                self.settings_control(
                     &row,
-                    SettingsAction::ThemeApply,
-                    if catalog.remove_mode {
-                        decide.danger()
-                    } else {
-                        decide.primary()
-                    },
+                    SettingsAction::ThemeCancel,
+                    controls::text_button("theme-cancel", "Cancel")
+                        .header()
+                        .key("escape"),
                     cx,
-                ))
-                .into_any_element(),
+                ),
+            )
+            .child(self.settings_control(
+                &row,
+                SettingsAction::ThemeApply,
+                if catalog.remove_mode {
+                    decide.danger()
+                } else {
+                    decide.primary()
+                },
+                cx,
+            ));
+        Some(
+            motion::reveal(
+                SharedString::from(format!("theme-bar-{pane_id}")),
+                true,
+                motion::OVERLAY,
+                bar,
+                |bar, frame| {
+                    let rise = px((1.0 - frame.progress) * 6.0);
+                    div()
+                        .flex_none()
+                        .relative()
+                        .top(rise)
+                        .opacity(frame.progress)
+                        .child(bar)
+                        .into_any_element()
+                },
+            )
+            .into_any_element(),
         )
     }
 }

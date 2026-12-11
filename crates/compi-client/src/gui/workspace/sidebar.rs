@@ -83,6 +83,19 @@ pub(in crate::gui) struct SidebarUi {
     /// Each project's and group's room under its heading: how far open it is and its
     /// height as last drawn open, so a fold closes and opens it over `LAYOUT`.
     folds: RefCell<HashMap<u64, FoldRoom>>,
+    /// Newly opened and recently closed tab cards expanding and collapsing in place.
+    cards: RefCell<CardRooms>,
+}
+
+/// Open and close room motion for individual sidebar cards; see `SidebarUi::cards`.
+#[derive(Default)]
+struct CardRooms {
+    initialized: bool,
+    seen: HashMap<Project, Vec<TabId>>,
+    heights: HashMap<TabId, Rc<std::cell::Cell<Option<Pixels>>>>,
+    entering: HashMap<TabId, motion::Tween>,
+    /// Closed cards collapsing in their section: `(after_tab, full_height, tween)`.
+    leaving: HashMap<Project, Vec<(Option<TabId>, Pixels, motion::Tween)>>,
 }
 
 /// The room under a project or group heading; see `SidebarUi::folds`.
@@ -146,6 +159,7 @@ impl SidebarUi {
             creating: None,
             sections: RefCell::new(None),
             folds: RefCell::default(),
+            cards: RefCell::default(),
         }
     }
 
@@ -695,7 +709,7 @@ impl CompiApp {
             .add(Arc::as_ptr(&self.terminal_theme))
             .add_f32(self.effective_background_opacity())
             .add((self.glass, self.comfy(), self.sidebar_drag))
-            .add_f32(self.sidebar_extent())
+            .add_f32(self.sidebar_full_extent())
             .add_f32(self.seam_width())
             .add_f32(self.ui_scale(crate::config::UiTextArea::Sidebar))
             .add_f32(f32::from(self.sidebar.scroll.offset().y))
@@ -1423,13 +1437,175 @@ impl CompiApp {
         (value != open.target()).then_some(value)
     }
 
-    /// Some heading's room is still folding or unfolding at `now`.
+    /// Some heading's or card's room is still opening or closing at `now`.
     fn folds_moving(&self, now: Instant) -> bool {
-        self.sidebar
+        let fold = self
+            .sidebar
             .folds
             .borrow()
             .values()
-            .any(|room| room.open.value_at(now) != room.open.target())
+            .any(|room| room.open.value_at(now) != room.open.target());
+        if fold {
+            return true;
+        }
+        let cards = self.sidebar.cards.borrow();
+        cards
+            .entering
+            .values()
+            .any(|tween| tween.value_at(now) != tween.target())
+            || cards
+                .leaving
+                .values()
+                .flat_map(|list| list.iter())
+                .any(|(_, _, tween)| tween.value_at(now) != tween.target())
+    }
+
+    /// Starts open/close room motion for tab cards added to or removed from `sections`.
+    fn sync_card_rooms(&self, sections: &[ProjectSection], now: Instant) {
+        let mut rooms = self.sidebar.cards.borrow_mut();
+        let snap = motion::reduced();
+        if searching(&self.sidebar.query) || snap {
+            rooms.entering.clear();
+            rooms.leaving.clear();
+            if snap {
+                rooms.seen = sections
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.project.clone(),
+                            s.cards.iter().map(|c| c.tab.clone()).collect(),
+                        )
+                    })
+                    .collect();
+                rooms.initialized = true;
+            }
+            return;
+        }
+        rooms.entering.retain(|_, tween| !tween.finished(now));
+        rooms.leaving.retain(|_, list| {
+            list.retain(|(_, _, tween)| !tween.finished(now));
+            !list.is_empty()
+        });
+        if !rooms.initialized {
+            rooms.seen = sections
+                .iter()
+                .map(|s| {
+                    (
+                        s.project.clone(),
+                        s.cards.iter().map(|c| c.tab.clone()).collect(),
+                    )
+                })
+                .collect();
+            rooms.initialized = true;
+            return;
+        }
+        let all_now: HashSet<&TabId> = sections
+            .iter()
+            .flat_map(|s| s.cards.iter().map(|c| &c.tab))
+            .collect();
+        let prev_seen = std::mem::take(&mut rooms.seen);
+        let all_prev: HashSet<&TabId> = prev_seen.values().flat_map(|ids| ids.iter()).collect();
+        let mut next_seen = HashMap::with_capacity(sections.len());
+        for section in sections {
+            let ids: Vec<TabId> = section.cards.iter().map(|c| c.tab.clone()).collect();
+            let visible = !section.folded && !section.group_folded;
+            if visible {
+                for id in &ids {
+                    if !all_prev.contains(id) {
+                        let mut tween =
+                            motion::Tween::new(0.0, motion::layout(), motion::ease_out_cubic);
+                        tween.start_at(0.0, 1.0, now, false);
+                        rooms.entering.insert(id.clone(), tween);
+                    }
+                }
+            }
+            if let Some(prev) = prev_seen.get(&section.project) {
+                let mut after: Option<TabId> = None;
+                for old_id in prev {
+                    if all_now.contains(old_id) {
+                        if ids.contains(old_id) {
+                            after = Some(old_id.clone());
+                        }
+                    } else {
+                        let height = rooms.heights.remove(old_id).and_then(|cell| cell.get());
+                        rooms.entering.remove(old_id);
+                        if visible && let Some(height) = height {
+                            let mut tween =
+                                motion::Tween::new(1.0, motion::layout(), motion::ease_out_cubic);
+                            tween.start_at(1.0, 0.0, now, false);
+                            rooms
+                                .leaving
+                                .entry(section.project.clone())
+                                .or_default()
+                                .push((after.clone(), height, tween));
+                        }
+                    }
+                }
+            }
+            next_seen.insert(section.project.clone(), ids);
+        }
+        rooms.seen = next_seen;
+    }
+
+    fn has_leaving_cards(&self, project: &Project) -> bool {
+        self.sidebar
+            .cards
+            .borrow()
+            .leaving
+            .get(project)
+            .is_some_and(|list| !list.is_empty())
+    }
+
+    fn leaving_card_spacers(
+        &self,
+        project: &Project,
+        after: Option<&TabId>,
+        now: Instant,
+    ) -> Vec<AnyElement> {
+        let rooms = self.sidebar.cards.borrow();
+        let Some(list) = rooms.leaving.get(project) else {
+            return Vec::new();
+        };
+        list.iter()
+            .filter(|(slot, _, _)| slot.as_ref() == after)
+            .filter_map(|(_, height, tween)| {
+                let open = tween.value_at(now);
+                (open > 0.0).then(|| div().flex_none().h(*height * open).into_any_element())
+            })
+            .collect()
+    }
+
+    fn card_slot(&self, tab: &TabId, card: AnyElement, now: Instant) -> AnyElement {
+        let (height, progress) = {
+            let mut rooms = self.sidebar.cards.borrow_mut();
+            let height = rooms.heights.entry(tab.clone()).or_default().clone();
+            let progress = rooms
+                .entering
+                .get(tab)
+                .map(|tween| tween.value_at(now))
+                .filter(|open| *open < 1.0);
+            (height, progress)
+        };
+        let measured = height.clone();
+        let slot = div().relative().flex_none().child(card).child(
+            gpui::canvas(
+                move |bounds, _, _| measured.set(Some(bounds.size.height)),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        );
+        match progress {
+            None => slot.into_any_element(),
+            Some(open) => div()
+                .overflow_hidden()
+                .h(room_height(height.get(), open))
+                .opacity(open)
+                .child(slot)
+                .into_any_element(),
+        }
     }
 
     /// `rows` in `room`, drawn `progress` of the way open while it moves; measured at
@@ -1758,12 +1934,13 @@ impl CompiApp {
         let colors = *self.colors();
         let comfy = self.comfy();
         let context = self.command_context(cx);
-        // A folding heading's room moves each frame; this draw is the sidebar view's.
+        let rows = self.render_sidebar_rows(cx);
+        // A folding heading's or card's room moves each frame; this draw is the sidebar view's.
         if self.folds_moving(Instant::now()) {
             window.request_animation_frame();
         }
         div()
-            .w(px(self.sidebar_extent()))
+            .w(px(self.sidebar_full_extent()))
             .text_size(ui_rems(UI_BODY_TEXT_SIZE))
             .h_full()
             .flex_none()
@@ -1787,7 +1964,7 @@ impl CompiApp {
             })
             .child(
                 div()
-                    .w(px(self.sidebar_extent()
+                    .w(px(self.sidebar_full_extent()
                         - if comfy {
                             PANE_GUTTER
                         } else {
@@ -1837,7 +2014,7 @@ impl CompiApp {
                                         this.drop_project(drag, cx);
                                         cx.stop_propagation();
                                     }))
-                                    .children(self.render_sidebar_rows(cx)),
+                                    .children(rows),
                             )
                             .child(self.sidebar.glide.element(&self.sidebar.scroll)),
                     )
@@ -2229,6 +2406,7 @@ impl CompiApp {
             }
         }
         let instant = Instant::now();
+        self.sync_card_rooms(&sections, instant);
         // Ids for the rows, which rooms hold apart from `rows`.
         let mut ids = rows.len();
         // Ids for cards drawn only while a fold plays, apart from the shown cards'.
@@ -2295,13 +2473,15 @@ impl CompiApp {
             };
             let key = project_room(Some(&section.project));
             let progress = self.fold_progress(key, instant);
-            if section.cards.is_empty() || (folded && progress.is_none()) {
+            let has_leaving = self.has_leaving_cards(&section.project);
+            if (section.cards.is_empty() && !has_leaving) || (folded && progress.is_none()) {
                 continue;
             }
             // Only cards shown at rest count for the list's keys and numbers.
             let counted = !section.folded;
             let order: Vec<TabId> = section.cards.iter().map(|card| card.tab.clone()).collect();
             let mut cards = Vec::with_capacity(section.cards.len());
+            cards.extend(self.leaving_card_spacers(&section.project, None, instant));
             for (index, card) in section.cards.iter().enumerate() {
                 let highlighted = counted && self.sidebar.highlight == Some(shown);
                 let next = order.get(index + 1).cloned();
@@ -2325,7 +2505,9 @@ impl CompiApp {
                     folding += 1;
                     folding
                 };
-                cards.push(self.render_card(id, card, highlighted, place, now, cx));
+                let rendered = self.render_card(id, card, highlighted, place, now, cx);
+                cards.push(self.card_slot(&card.tab, rendered, instant));
+                cards.extend(self.leaving_card_spacers(&section.project, Some(&card.tab), instant));
             }
             out.push(self.fold_room(key, progress, cards));
         }

@@ -1470,41 +1470,54 @@ impl CompiApp {
 
     /// "Draft discarded · Undo", in the window's bottom-right corner while it shows.
     pub(in crate::gui) fn render_discard_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        self.chat.discarded.as_ref()?;
+        let notice = self.chat.discarded.as_ref()?;
         let colors = *self.colors();
+        let card = div()
+            .id("draft-discarded")
+            .relative()
+            .px_3()
+            .py_2()
+            .flex()
+            .items_center()
+            .gap_3()
+            .rounded(ui_rems(RADIUS_CARD))
+            .border_1()
+            .border_color(color(colors.border))
+            .bg(color(colors.surface))
+            .shadow_lg()
+            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_color(color(modal_text_color(colors.muted, &colors)))
+                    .child("Draft discarded"),
+            )
+            .child(
+                div()
+                    .id("draft-undo")
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color(colors.accent))
+                    .cursor_pointer()
+                    .child("Undo")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.undo_discarded_draft(window, cx);
+                        cx.notify();
+                    })),
+            );
         Some(
-            div()
-                .id("draft-discarded")
-                .px_3()
-                .py_2()
-                .flex()
-                .items_center()
-                .gap_3()
-                .rounded(ui_rems(RADIUS_CARD))
-                .border_1()
-                .border_color(color(colors.border))
-                .bg(color(colors.surface))
-                .shadow_lg()
-                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .text_color(color(modal_text_color(colors.muted, &colors)))
-                        .child("Draft discarded"),
-                )
-                .child(
-                    div()
-                        .id("draft-undo")
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(color(colors.accent))
-                        .cursor_pointer()
-                        .child("Undo")
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.undo_discarded_draft(window, cx);
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
+            super::super::motion::reveal(
+                ElementId::NamedInteger("draft-discarded-in".into(), notice.id),
+                true,
+                super::super::motion::TOAST,
+                card,
+                |card, frame| {
+                    let slide = frame
+                        .size
+                        .map_or(px(0.0), |size| size.width * (1.0 - frame.progress));
+                    card.left(slide).opacity(frame.progress).into_any_element()
+                },
+            )
+            .into_any_element(),
         )
     }
 }

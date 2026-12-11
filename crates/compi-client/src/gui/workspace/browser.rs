@@ -1444,15 +1444,23 @@ impl CompiApp {
                 ),
             )
             .when(loading, |toolbar| {
-                toolbar.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .h(px(LOADING_BAR_HEIGHT))
-                        .bg(color(colors.accent)),
-                )
+                toolbar.child(motion::reveal(
+                    id("loading-bar"),
+                    true,
+                    motion::OVERLAY,
+                    div().size_full().bg(color(colors.accent)),
+                    |bar, frame| {
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(LOADING_BAR_HEIGHT))
+                            .opacity(frame.progress)
+                            .child(bar)
+                            .into_any_element()
+                    },
+                ))
             })
     }
 

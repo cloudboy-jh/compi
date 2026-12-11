@@ -20,6 +20,10 @@ pub(super) struct Shown {
     /// call that started any.
     pub(super) card: Option<AgentCard>,
     pub(super) body: Body,
+    /// The open folded turn whose work this entry belongs to (its fold line's index).
+    pub(super) turn: Option<usize>,
+    /// The open run of calls whose unfolding revealed this entry (its group line's index).
+    pub(super) run: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -162,6 +166,10 @@ fn plan_turn(
                 }
                 return;
             }
+            let turn_start = work.start;
+            for index in work {
+                shown[index].turn = Some(turn_start);
+            }
         }
     }
     let cards: Vec<usize> = turn
@@ -220,10 +228,13 @@ fn plan_turn(
             .rev()
             .find(|&at| matches!(&entries[at], ChatEntry::Tool(tool) if !tool.waits_on_agents));
         for at in run {
-            let keep = open
-                || live(&entries[at], permission)
+            let always = live(&entries[at], permission)
                 || (active && Some(at) == latest && index == turn.end);
+            let keep = open || always;
             shown[at].body = if keep { Body::Member } else { Body::Hidden };
+            if open && !always {
+                shown[at].run = Some(run_start);
+            }
         }
     }
 }

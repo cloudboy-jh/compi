@@ -1014,6 +1014,7 @@ impl CompiApp {
                 .h_full()
                 .w(px(width))
                 .flex_none()
+                .overflow_hidden()
                 .px(px(LABEL_PADDING))
                 .flex()
                 .items_center()

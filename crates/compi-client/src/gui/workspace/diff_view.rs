@@ -253,6 +253,10 @@ pub(super) struct DiffView {
     /// The hunk (index in the diff) `n`/`p` moved to: it shows its button, and Shift+S or
     /// Shift+U (the button's direction) clicks it.
     current_hunk: Option<usize>,
+    /// Row ranges just revealed by expanding a fold or Show all: `(ranges, when, count)`.
+    opening: Option<(Vec<std::ops::Range<usize>>, Instant, u64)>,
+    /// Monotonic counter for fold/context expand animations.
+    open_count: u64,
 }
 
 impl EventEmitter<HunkClicked> for DiffView {}
@@ -295,6 +299,8 @@ impl DiffView {
             pending_hunk: None,
             hovered_row: None,
             current_hunk: None,
+            opening: None,
+            open_count: 0,
         };
         view.start_build(cx);
         view
@@ -436,12 +442,17 @@ impl DiffView {
             return;
         }
         let anchor = self.anchor();
+        let before = all.then(|| self.visible_line_keys());
         if all {
             self.context.expand_all();
         } else {
             self.context.collapse_all();
+            self.opening = None;
         }
         self.rebuild_rows(anchor);
+        if let Some(before) = before {
+            self.note_revealed_rows(&before);
+        }
         cx.notify();
     }
 
@@ -990,10 +1001,49 @@ impl DiffView {
         }
     }
 
+    fn visible_line_keys(&self) -> HashSet<(Option<u32>, Option<u32>)> {
+        let Body::Text(text) = &self.body else {
+            return HashSet::new();
+        };
+        text.rows
+            .iter()
+            .filter_map(|row| {
+                let key = (row_line(row, Side::Old), row_line(row, Side::New));
+                (key != (None, None)).then_some(key)
+            })
+            .collect()
+    }
+
+    fn note_revealed_rows(&mut self, before: &HashSet<(Option<u32>, Option<u32>)>) {
+        let Body::Text(text) = &self.body else {
+            return;
+        };
+        let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        for (ix, row) in text.rows.iter().enumerate() {
+            let key = (row_line(row, Side::Old), row_line(row, Side::New));
+            if key == (None, None) || before.contains(&key) {
+                continue;
+            }
+            if let Some(last) = ranges.last_mut()
+                && last.end == ix
+            {
+                last.end = ix + 1;
+            } else {
+                ranges.push(ix..ix + 1);
+            }
+        }
+        if !ranges.is_empty() {
+            self.open_count = self.open_count.wrapping_add(1);
+            self.opening = Some((ranges, Instant::now(), self.open_count));
+        }
+    }
+
     fn expand_fold(&mut self, gap: usize, direction: Expand, cx: &mut Context<Self>) {
         let anchor = self.anchor();
+        let before = self.visible_line_keys();
         self.context.expand(gap, direction, EXPAND_STEP);
         self.rebuild_rows(anchor);
+        self.note_revealed_rows(&before);
         cx.notify();
     }
 
@@ -1467,6 +1517,10 @@ struct Frame {
     shown_hunks: [Option<usize>; 2],
     /// The current hunk, whose button takes Shift+S or Shift+U.
     current_hunk: Option<usize>,
+    /// Entity id of this view, for unique reveal element ids across panes.
+    entity_id: u64,
+    /// Row ranges currently fading in after a fold/context expand.
+    opening: Option<(Vec<std::ops::Range<usize>>, u64)>,
 }
 
 struct FrameFind {
@@ -2070,6 +2124,12 @@ impl DiffView {
             pending_hunk: self.pending_hunk,
             shown_hunks: [self.hunk_at_row(self.hovered_row), self.current_hunk],
             current_hunk: self.current_hunk,
+            entity_id: self.view.entity_id().as_u64(),
+            opening: (!motion::reduced())
+                .then_some(self.opening.as_ref())
+                .flatten()
+                .filter(|(_, since, _)| since.elapsed() < motion::layout())
+                .map(|(ranges, _, count)| (ranges.clone(), *count)),
         });
         div()
             .relative()
@@ -2079,9 +2139,30 @@ impl DiffView {
             .line_height(px(typography.cell_height))
             .text_color(palette.foreground)
             .child(
-                list(self.list.clone(), move |ix, _, _| render_row(&frame, ix))
-                    .size_full()
-                    .py(px(4.0)),
+                list(self.list.clone(), move |ix, _, _| {
+                    let row = render_row(&frame, ix);
+                    if let Some((ranges, count)) = &frame.opening
+                        && ranges.iter().any(|range| range.contains(&ix))
+                    {
+                        motion::reveal(
+                            gpui::ElementId::NamedInteger(
+                                format!("diff-open-{}-{count}", frame.entity_id).into(),
+                                ix as u64,
+                            ),
+                            true,
+                            motion::ROOM,
+                            row,
+                            |row, frame| {
+                                div().opacity(frame.progress).child(row).into_any_element()
+                            },
+                        )
+                        .into_any_element()
+                    } else {
+                        row
+                    }
+                })
+                .size_full()
+                .py(px(4.0)),
             )
             .child(Scrollbar::vertical(&self.list))
             .into_any_element()

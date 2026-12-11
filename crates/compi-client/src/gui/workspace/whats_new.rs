@@ -102,12 +102,31 @@ impl CompiApp {
             }))
             .child("×")
             .into_any_element();
-        Some(self.sidebar_card(
+        let card = self.sidebar_card(
             "whats-new-body",
             format!("What's new · {}", notes.version),
             Some(close),
             self.render_release_notes_view(notes, expanded, more, link),
-        ))
+        );
+        Some(
+            motion::reveal(
+                "whats-new-card",
+                true,
+                motion::OVERLAY,
+                card,
+                |card, frame| {
+                    let rise = px((1.0 - frame.progress) * 6.0);
+                    div()
+                        .flex_none()
+                        .relative()
+                        .top(rise)
+                        .opacity(frame.progress)
+                        .child(card)
+                        .into_any_element()
+                },
+            )
+            .into_any_element(),
+        )
     }
 
     /// A card at the foot of the sidebar: `title` with an optional `trailing` control,
@@ -256,22 +275,38 @@ impl CompiApp {
                     .child(link),
             )
             .when(expanded, |view| {
-                view.children(notes.details.iter().map(|section| {
-                    div()
-                        .pt_2()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(color(modal_text_color(colors.muted, &colors)))
-                                .child(section.title.clone()),
-                        )
-                        .children(section.bullets.iter().map(|line| bullet(line)))
-                }))
+                let details = div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .children(notes.details.iter().map(|section| {
+                        div()
+                            .pt_2()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(color(modal_text_color(colors.muted, &colors)))
+                                    .child(section.title.clone()),
+                            )
+                            .children(section.bullets.iter().map(|line| bullet(line)))
+                    }));
+                view.child(motion::reveal(
+                    SharedString::from(format!("release-notes-details-{}", notes.version)),
+                    true,
+                    motion::ROOM,
+                    details,
+                    |details, frame| {
+                        div()
+                            .opacity(frame.progress)
+                            .child(details)
+                            .into_any_element()
+                    },
+                ))
             })
             .into_any_element()
     }

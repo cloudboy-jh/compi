@@ -22,6 +22,31 @@ const DRAFT_FIELD_HEIGHT: f32 = 60.0;
 const LARGE_PASTE_BYTES: usize = 32 * 1024;
 /// The side of an attached image's thumbnail.
 const THUMB_SIZE: f32 = 48.0;
+/// How far cards and popups over the composer rise as they open.
+const OVERLAY_RISE: f32 = 4.0;
+
+/// Fades `content` in with a slight rise over an overlay's time.
+fn reveal_overlay(id: ElementId, content: AnyElement) -> AnyElement {
+    super::super::motion::reveal(
+        id,
+        true,
+        super::super::motion::OVERLAY,
+        content,
+        |content, frame| {
+            div()
+                .relative()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .top(ui_rems(OVERLAY_RISE * (1.0 - frame.progress)))
+                .opacity(frame.progress)
+                .child(content)
+                .into_any_element()
+        },
+    )
+    .into_any_element()
+}
 
 /// An image attached to the draft, with its thumbnail.
 pub(super) struct DraftImage {
@@ -985,6 +1010,8 @@ impl CompiApp {
             syntax: gpui_component::theme::Theme::global(cx)
                 .highlight_theme
                 .clone(),
+            disclosures: Rc::default(),
+            now: Instant::now(),
         };
         div()
             .flex_none()
@@ -1011,18 +1038,36 @@ impl CompiApp {
                         .child(self.chat_restart_button(&chat.id, cx)),
                 )
             })
-            .children(state.and_then(|state| self.render_chat_providers(chat, state, cx)))
-            .children(state.and_then(|state| self.render_chat_update(chat, state, cx)))
-            .children(state.and_then(|state| self.render_chat_sign_in(chat, state, cx)))
+            .children(state.and_then(|state| {
+                self.render_chat_providers(chat, state, cx).map(|card| {
+                    reveal_overlay(chat_element_id("chat-providers-in", &chat.id), card)
+                })
+            }))
+            .children(state.and_then(|state| {
+                self.render_chat_update(chat, state, cx)
+                    .map(|card| reveal_overlay(chat_element_id("chat-update-in", &chat.id), card))
+            }))
+            .children(state.and_then(|state| {
+                self.render_chat_sign_in(chat, state, cx)
+                    .map(|card| reveal_overlay(chat_element_id("chat-sign-in", &chat.id), card))
+            }))
             .when_some(orphan, |footer, permission| {
-                footer.child(rows::render_permission_block(None, permission, &frame))
+                let card = rows::render_permission_block(None, permission, &frame);
+                footer.child(reveal_overlay(
+                    chat_keyed_element_id("chat-permission-in", &chat.id, permission.id),
+                    card,
+                ))
             })
             .when_some(
                 state
                     .and_then(|state| state.question.as_ref())
                     .zip(model.question.as_ref()),
                 |footer, (question, form)| {
-                    footer.child(self.render_chat_question(chat, question, form, cx))
+                    let card = self.render_chat_question(chat, question, form, cx);
+                    footer.child(reveal_overlay(
+                        chat_keyed_element_id("chat-question-in", &chat.id, question.id),
+                        card,
+                    ))
                 },
             )
             .when_some(state.filter(|_| transcript), |footer, state| {
@@ -1216,7 +1261,8 @@ impl CompiApp {
             let edited = editing == Some(queued_id);
             let attached = queued.files.len() + queued.images.len();
             let text = queued.text.lines().find(|line| !line.trim().is_empty());
-            div()
+            let row = div()
+                .relative()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -1276,7 +1322,19 @@ impl CompiApp {
                             this.remove_queued_chat(&remove_id, queued_id, window, cx);
                             cx.notify();
                         })),
-                )
+                );
+            super::super::motion::reveal(
+                chat_keyed_element_id("chat-queued-in", &chat.id, queued_id),
+                true,
+                super::super::motion::OVERLAY,
+                row,
+                |row, frame| {
+                    row.top(ui_rems(OVERLAY_RISE * (1.0 - frame.progress)))
+                        .opacity(frame.progress)
+                        .into_any_element()
+                },
+            )
+            .into_any_element()
         });
         div()
             .flex()
@@ -1901,15 +1959,28 @@ impl CompiApp {
                     .collect(),
             },
         };
-        controls::menu_surface(cx)
+        let surface = controls::menu_surface(cx)
             .id("chat-completion")
+            .relative()
             .w_full()
             .max_w(ui_rems(COMPLETION_MAX_WIDTH))
             .max_h(ui_rems(260.0))
             .overflow_y_scroll()
             .track_scroll(&completion.scroll)
-            .children(rows)
-            .into_any_element()
+            .children(rows);
+        super::super::motion::reveal(
+            chat_element_id("chat-completion-in", &chat.id),
+            true,
+            super::super::motion::OVERLAY,
+            surface,
+            |surface, frame| {
+                surface
+                    .top(ui_rems(OVERLAY_RISE * (1.0 - frame.progress)))
+                    .opacity(frame.progress)
+                    .into_any_element()
+            },
+        )
+        .into_any_element()
     }
 
     /// The card's bottom row: attach, the harness's settings (model, thinking, mode,

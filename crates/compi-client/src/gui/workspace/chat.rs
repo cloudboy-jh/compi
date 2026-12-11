@@ -299,6 +299,99 @@ fn stream_motion() -> TextViewMotion {
         })
 }
 
+/// Hashes `text` to a 64-bit key for non-allocating element and disclosure ids.
+fn hash_str(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// An [`ElementId`] unique to `name` in chat `chat`.
+pub(super) fn chat_element_id(name: &'static str, chat: &str) -> ElementId {
+    ElementId::NamedInteger(name.into(), hash_str(chat))
+}
+
+/// An [`ElementId`] unique to `name` and `key` in chat `chat`.
+pub(super) fn chat_keyed_element_id(name: &'static str, chat: &str, key: u64) -> ElementId {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    chat.hash(&mut hasher);
+    key.hash(&mut hasher);
+    ElementId::NamedInteger(name.into(), hasher.finish())
+}
+
+/// A transcript disclosure the reader just opened, fading in over [`super::motion::layout()`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Disclosure {
+    /// A tool card's or thought's body at row `index`.
+    RowBody(usize),
+    /// The work revealed under a folded turn's line at row `index`.
+    Turn(usize),
+    /// The members revealed under a folded run's line at row `index`.
+    Run(usize),
+    /// A sub-agent card's list of agents at row `index`.
+    AgentCard(usize),
+    /// A sub-agent line's body on tool row `index`, keyed by hashed agent id.
+    AgentLine(usize, u64),
+}
+
+/// Active disclosure fades for one chat transcript. Only user-triggered openings enter
+/// here, so scrolled or newly streamed rows never replay and collapses stay instant.
+#[derive(Clone, Debug, Default)]
+pub(super) struct DisclosureFades {
+    active: HashMap<Disclosure, super::motion::Tween>,
+}
+
+impl DisclosureFades {
+    fn open(&mut self, key: Disclosure) {
+        let now = Instant::now();
+        self.active.retain(|_, tween| !tween.finished(now));
+        if super::motion::reduced() {
+            return;
+        }
+        let mut tween =
+            super::motion::Tween::new(0.0, super::motion::layout(), super::motion::ease_out_cubic);
+        tween.start(0.0, 1.0);
+        self.active.insert(key, tween);
+    }
+
+    fn close(&mut self, key: &Disclosure) {
+        self.active.remove(key);
+    }
+
+    /// The opacity for `key` at `now` while it is fading in; `None` once settled or with
+    /// reduced motion.
+    pub(super) fn opacity(&self, key: Disclosure, now: Instant) -> Option<f32> {
+        if self.active.is_empty() || super::motion::reduced() {
+            return None;
+        }
+        let tween = self.active.get(&key)?;
+        let value = tween.value_at(now);
+        (value < tween.target()).then_some(value)
+    }
+
+    /// Like [`Self::opacity`] for a sub-agent line, skipping hashing when nothing fades.
+    pub(super) fn agent_line_opacity(
+        &self,
+        index: usize,
+        agent: &str,
+        now: Instant,
+    ) -> Option<f32> {
+        if self.active.is_empty() || super::motion::reduced() {
+            return None;
+        }
+        self.opacity(Disclosure::AgentLine(index, hash_str(agent)), now)
+    }
+
+    /// Some opened disclosure is still fading in at `now`.
+    fn moving(&self, now: Instant) -> bool {
+        !self.active.is_empty()
+            && !super::motion::reduced()
+            && self.active.values().any(|tween| !tween.finished(now))
+    }
+}
+
 /// One chat's client state.
 struct ChatModel {
     /// What the watcher asks the daemon for: the pane's chat, its session kept current.
@@ -319,6 +412,8 @@ struct ChatModel {
     plan: Rc<Vec<timeline::Shown>>,
     /// The turns and runs of calls the reader unfolded.
     unfolded: timeline::Unfolded,
+    /// Disclosures the reader just opened, fading in over `motion::layout()`.
+    disclosures: Rc<DisclosureFades>,
     scroller: TranscriptScroll,
     /// The transcript as a view of its own, drawn again only when what it shows changed.
     transcript: Entity<TranscriptView>,
@@ -699,6 +794,7 @@ impl ChatModel {
                 .collect();
             self.scroller.reset(rows.len() + pending.len());
             self.unfolded = timeline::Unfolded::default();
+            self.disclosures = Rc::default();
         }
         rows.extend(pending);
         self.state = Some(state);
@@ -731,10 +827,26 @@ impl ChatModel {
     /// Unfolds the turn, run of calls and sub-agent card that fold entry `index` away.
     fn reveal(&mut self, index: usize) {
         let holders = timeline::holders(&self.plan, index);
-        self.unfolded.turns.extend(holders.turn);
-        self.unfolded.runs.extend(holders.run);
+        if let Some(turn) = holders.turn
+            && self.unfolded.turns.insert(turn)
+        {
+            Rc::make_mut(&mut self.disclosures).open(Disclosure::Turn(turn));
+        }
+        if let Some(run) = holders.run
+            && self.unfolded.runs.insert(run)
+        {
+            Rc::make_mut(&mut self.disclosures).open(Disclosure::Run(run));
+        }
         if let Some(card) = holders.card {
+            let was_open = self
+                .plan
+                .get(card)
+                .and_then(|shown| shown.card.as_ref())
+                .is_some_and(|card| card.open);
             self.unfolded.cards.insert(card, true);
+            if !was_open {
+                Rc::make_mut(&mut self.disclosures).open(Disclosure::AgentCard(card));
+            }
         }
         self.replan();
     }
@@ -1541,6 +1653,7 @@ impl CompiApp {
             sends: 0,
             plan: Rc::default(),
             unfolded: timeline::Unfolded::default(),
+            disclosures: Rc::default(),
             scroller: TranscriptScroll::new(),
             transcript: cx.new(|cx| TranscriptView::new(&app, &chat.id, cx)),
             transcript_rev: 0,
@@ -2380,7 +2493,11 @@ impl CompiApp {
             return;
         };
         if let Some(row) = Rc::make_mut(&mut model.rows).get_mut(index) {
-            row.toggle();
+            if row.toggle() {
+                Rc::make_mut(&mut model.disclosures).open(Disclosure::RowBody(index));
+            } else {
+                Rc::make_mut(&mut model.disclosures).close(&Disclosure::RowBody(index));
+            }
             model.scroller.remeasure_row(index);
             model.touch_transcript();
         }
@@ -2393,6 +2510,9 @@ impl CompiApp {
         };
         if !model.unfolded.turns.remove(&index) {
             model.unfolded.turns.insert(index);
+            Rc::make_mut(&mut model.disclosures).open(Disclosure::Turn(index));
+        } else {
+            Rc::make_mut(&mut model.disclosures).close(&Disclosure::Turn(index));
         }
         model.replan();
     }
@@ -2404,6 +2524,9 @@ impl CompiApp {
         };
         if !model.unfolded.runs.remove(&index) {
             model.unfolded.runs.insert(index);
+            Rc::make_mut(&mut model.disclosures).open(Disclosure::Run(index));
+        } else {
+            Rc::make_mut(&mut model.disclosures).close(&Disclosure::Run(index));
         }
         model.replan();
     }
@@ -2418,7 +2541,13 @@ impl CompiApp {
             .get(index)
             .and_then(|shown| shown.card.as_ref())
             .is_some_and(|card| card.open);
-        model.unfolded.cards.insert(index, !open);
+        let next = !open;
+        model.unfolded.cards.insert(index, next);
+        if next {
+            Rc::make_mut(&mut model.disclosures).open(Disclosure::AgentCard(index));
+        } else {
+            Rc::make_mut(&mut model.disclosures).close(&Disclosure::AgentCard(index));
+        }
         model.replan();
     }
 
@@ -2429,7 +2558,15 @@ impl CompiApp {
             return;
         };
         if let Some(row) = Rc::make_mut(&mut model.rows).get_mut(index) {
-            row.toggle_agent(agent, part);
+            let opened = row.toggle_agent(agent, part);
+            if matches!(part, rows::AgentPart::Line) {
+                let key = Disclosure::AgentLine(index, hash_str(agent));
+                if opened {
+                    Rc::make_mut(&mut model.disclosures).open(key);
+                } else {
+                    Rc::make_mut(&mut model.disclosures).close(&key);
+                }
+            }
             model.scroller.remeasure_row(index);
             model.touch_transcript();
         }
@@ -2455,7 +2592,14 @@ impl CompiApp {
         };
         model.reveal(index);
         if let Some(row) = Rc::make_mut(&mut model.rows).get_mut(index) {
-            row.unfold(agent);
+            let (opened_body, opened_agents) = row.unfold(agent);
+            if opened_body {
+                Rc::make_mut(&mut model.disclosures).open(Disclosure::RowBody(index));
+            }
+            for id in opened_agents {
+                Rc::make_mut(&mut model.disclosures)
+                    .open(Disclosure::AgentLine(index, hash_str(&id)));
+            }
             model.scroller.remeasure_row(index);
             model.scroller.scroll_to_row(index);
             model.touch_transcript();
@@ -3065,6 +3209,7 @@ impl CompiApp {
         &self,
         chat: &str,
         model: &ChatModel,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let harness = model.harness();
@@ -3101,6 +3246,10 @@ impl CompiApp {
                 ),
             };
         }
+        let now = Instant::now();
+        if model.disclosures.moving(now) {
+            window.request_animation_frame();
+        }
         let rows = model.rows.clone();
         let frame = Rc::new(RowFrame {
             app: cx.entity().downgrade(),
@@ -3117,6 +3266,8 @@ impl CompiApp {
             syntax: gpui_component::theme::Theme::global(cx)
                 .highlight_theme
                 .clone(),
+            disclosures: model.disclosures.clone(),
+            now,
         });
         div()
             .flex_1()

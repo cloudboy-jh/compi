@@ -104,29 +104,39 @@ impl ChatRow {
             }))
     }
 
-    /// Folds or unfolds a tool card or a thought.
-    pub(super) fn toggle(&mut self) {
+    /// Folds or unfolds a tool card or a thought. Returns whether it is now open.
+    pub(super) fn toggle(&mut self) -> bool {
         match self {
-            Self::Thought { open, .. } => *open = !*open,
-            Self::Tool { tool, open, .. } => *open = Some(!open.unwrap_or_else(|| tool.opens())),
+            Self::Thought { open, .. } => {
+                *open = !*open;
+                *open
+            }
+            Self::Tool { tool, open, .. } => {
+                let next = !open.unwrap_or_else(|| tool.opens());
+                *open = Some(next);
+                next
+            }
             Self::User { .. }
             | Self::Agent(_)
             | Self::AgentsFinished
             | Self::Error(_)
             | Self::Cancelled
-            | Self::Switch(_) => {}
+            | Self::Switch(_) => false,
         }
     }
 
-    /// Unfolds a tool card and its named sub-agent, or all its sub-agents.
-    pub(super) fn unfold(&mut self, agent: Option<&str>) {
+    /// Unfolds a tool card and its named sub-agent, or all its sub-agents. Returns
+    /// whether the tool body newly opened, and any sub-agent lines newly opened.
+    pub(super) fn unfold(&mut self, agent: Option<&str>) -> (bool, Vec<String>) {
         if let Self::Tool {
             tool,
             open,
             open_agents,
         } = self
         {
+            let was_open = open.unwrap_or_else(|| tool.opens());
             *open = Some(true);
+            let mut opened_agents = Vec::new();
             for agent in tool
                 .agents
                 .iter()
@@ -134,30 +144,41 @@ impl ChatRow {
             {
                 if !open_agents.iter().any(|open| open.id == agent.agent.id) {
                     open_agents.push(OpenAgent::new(&agent.agent.id));
+                    opened_agents.push(agent.agent.id.clone());
                 }
             }
+            return (!was_open, opened_agents);
         }
+        (false, Vec::new())
     }
 
     /// Folds or unfolds `part` of a tool card's sub-agent `agent`. A line folded forgets
-    /// how much of its task and steps showed.
-    pub(super) fn toggle_agent(&mut self, agent: &str, part: AgentPart) {
+    /// how much of its task and steps showed. Returns whether `part` is now open.
+    pub(super) fn toggle_agent(&mut self, agent: &str, part: AgentPart) -> bool {
         let Self::Tool { open_agents, .. } = self else {
-            return;
+            return false;
         };
         let position = open_agents.iter().position(|open| open.id == agent);
         match (part, position) {
             (AgentPart::Line, Some(position)) => {
                 open_agents.remove(position);
+                false
             }
-            (AgentPart::Line, None) => open_agents.push(OpenAgent::new(agent)),
+            (AgentPart::Line, None) => {
+                open_agents.push(OpenAgent::new(agent));
+                true
+            }
             (AgentPart::Task, Some(position)) => {
-                open_agents[position].whole_task = !open_agents[position].whole_task;
+                let whole = &mut open_agents[position].whole_task;
+                *whole = !*whole;
+                *whole
             }
             (AgentPart::Steps, Some(position)) => {
-                open_agents[position].all_steps = !open_agents[position].all_steps;
+                let all = &mut open_agents[position].all_steps;
+                *all = !*all;
+                *all
             }
-            (AgentPart::Task | AgentPart::Steps, None) => {}
+            (AgentPart::Task | AgentPart::Steps, None) => false,
         }
     }
 
@@ -1077,11 +1098,23 @@ pub(super) struct RowFrame {
     pub(super) dark: bool,
     /// The theme's syntax colours, for inline diffs.
     pub(super) syntax: Arc<HighlightTheme>,
+    /// Disclosures the reader just opened, fading in over `motion::layout()`.
+    pub(super) disclosures: Rc<DisclosureFades>,
+    /// Timestamp of this draw pass, shared across every row.
+    pub(super) now: Instant,
 }
 
 impl RowFrame {
     fn muted(&self) -> Hsla {
         color(modal_text_color(self.colors.muted, &self.colors))
+    }
+
+    fn disclosure_opacity(&self, key: Disclosure) -> Option<f32> {
+        self.disclosures.opacity(key, self.now)
+    }
+
+    fn agent_line_opacity(&self, index: usize, agent: &str) -> Option<f32> {
+        self.disclosures.agent_line_opacity(index, agent, self.now)
     }
 
     /// A clickable line's background, fading in as the pointer comes over it: the
@@ -1203,6 +1236,24 @@ pub(super) fn render_row(
             .into_any_element(),
         _ => body,
     });
+    let turn_alpha = shown
+        .turn
+        .and_then(|turn| frame.disclosure_opacity(Disclosure::Turn(turn)));
+    let run_alpha = shown
+        .run
+        .and_then(|run| frame.disclosure_opacity(Disclosure::Run(run)));
+    let body_alpha = match (turn_alpha, run_alpha) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let fade = |element: AnyElement, alpha: Option<f32>| match alpha {
+        Some(alpha) => div()
+            .w_full()
+            .opacity(alpha)
+            .child(element)
+            .into_any_element(),
+        None => element,
+    };
     div()
         .w_full()
         .pb(ui_rems(if packed { PACKED_GAP } else { ROW_GAP }))
@@ -1213,9 +1264,9 @@ pub(super) fn render_row(
             row.child(render_fold_line(index, fold, frame))
         })
         .when_some(shown.group.as_ref(), |row, group| {
-            row.child(render_group_line(index, group, frame))
+            row.child(fade(render_group_line(index, group, frame), turn_alpha))
         })
-        .children(body)
+        .children(body.map(|body| fade(body, body_alpha)))
         .into_any_element()
 }
 
@@ -1554,6 +1605,10 @@ fn render_thought(
             thought.child(
                 div()
                     .pl_4()
+                    .when_some(
+                        frame.disclosure_opacity(Disclosure::RowBody(index)),
+                        |body, alpha| body.opacity(alpha),
+                    )
                     .child(chat_text(text, frame.colors.muted, frame)),
             )
         })
@@ -2030,6 +2085,10 @@ fn render_agent_card(
                     .ml_6()
                     .flex()
                     .flex_col()
+                    .when_some(
+                        frame.disclosure_opacity(Disclosure::AgentCard(index)),
+                        |body, alpha| body.opacity(alpha),
+                    )
                     .children(calls.iter().flat_map(|(at, tool, open_agents)| {
                         let agents = tool.agents.iter().enumerate().map(|(position, agent)| {
                             let open = open_agents.iter().find(|open| open.id == agent.agent.id);
@@ -2111,6 +2170,10 @@ fn render_tool_body(index: usize, row: &ToolRow, frame: &RowFrame) -> AnyElement
         .flex()
         .flex_col()
         .gap_1()
+        .when_some(
+            frame.disclosure_opacity(Disclosure::RowBody(index)),
+            |body, alpha| body.opacity(alpha),
+        )
         .children(
             row.diffs
                 .iter()
@@ -2234,6 +2297,9 @@ fn render_agent(
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .when_some(frame.agent_line_opacity(index, &agent.id), |body, alpha| {
+                        body.opacity(alpha)
+                    })
                     .children(task.map(|task| {
                         agent_task(index, position, agent, task, open.whole_task, frame)
                     }))

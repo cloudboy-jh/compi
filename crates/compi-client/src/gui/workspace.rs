@@ -3510,11 +3510,8 @@ impl CompiApp {
         .size_full()
     }
 
-    /// Logical width left of the terminal area: the device-aligned sidebar plus its seam.
-    fn sidebar_extent(&self) -> f32 {
-        if !self.sidebar_open {
-            return 0.0;
-        }
+    /// Logical width the sidebar takes when open: the device-aligned sidebar plus its seam.
+    pub(super) fn sidebar_full_extent(&self) -> f32 {
         let scale = positive_scale(self.typography_scale);
         let width = (self.sidebar_width * scale).round() / scale;
         // Comfy insets the sidebar island by a gutter; the panes' own margin is the gap
@@ -3523,6 +3520,15 @@ impl CompiApp {
             PANE_GUTTER + width
         } else {
             width + self.seam_width()
+        }
+    }
+
+    /// Logical width left of the terminal area: the open sidebar's extent, or 0 when closed.
+    fn sidebar_extent(&self) -> f32 {
+        if self.sidebar_open {
+            self.sidebar_full_extent()
+        } else {
+            0.0
         }
     }
 
@@ -3552,13 +3558,17 @@ impl CompiApp {
     /// is owed (a landing plays, or a resize waits). Nothing is computed while the inputs
     /// of the last settled pass hold.
     fn rebuild_layout(&mut self, window: &Window, force: bool) -> bool {
+        let now = Instant::now();
+        let moving = self.motion.landing() || self.motion.sidebar_moving(now);
         if self
             .regions
             .layout
-            .holds(&self.layout_key(window), force, self.motion.landing())
+            .holds(&self.layout_key(window), force, moving)
         {
             return false;
         }
+        self.follow_shown_layout();
+        let sidebar_moving = self.motion.advance_sidebar(now);
         let (viewport_width, viewport_height) = logical_viewport_dimensions(window);
         let metrics = self.metrics();
         let available = layout::Size {
@@ -3650,7 +3660,7 @@ impl CompiApp {
             && (force
                 || motion == motion::MotionStep::Landed
                 || self.last_resize.elapsed() >= throttle);
-        let mut needs_frame = landing;
+        let mut needs_frame = landing || sidebar_moving;
         let tiled_panes = tiled.as_ref().map_or(&[][..], |(_, layout)| &layout.panes);
         let geometries = tiled_panes
             .iter()
@@ -4799,17 +4809,13 @@ impl CompiApp {
                 }
             }
             Command::ToggleSidebar => {
-                self.arm_landing();
-                self.sidebar_open = !self.sidebar_open;
+                self.toggle_sidebar_open();
                 if self.sidebar_open {
                     self.clear_whats_new_dot(window, cx);
                 }
             }
             Command::ResetSidebarWidth => {
-                self.arm_landing();
-                self.sidebar_width = self.config.configured_sidebar_width;
-                self.state.sidebar_width = self.sidebar_width;
-                self.save_state();
+                self.reset_sidebar_width();
             }
             Command::BrowseFiles => self.toggle_pane_view(window, cx),
             Command::JumpProject => self.open_palette(Some(palette::Scope::Projects), cx),
@@ -5994,24 +6000,46 @@ impl CompiApp {
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .when(self.sidebar_open, |row| {
-                        // Its own view, drawn again only when what it shows changed.
-                        row.child(
-                            self.scaled(
+                    .when_some(
+                        {
+                            let drawn = self.drawn_sidebar_extent();
+                            (drawn > 0.0).then_some(drawn)
+                        },
+                        |row, drawn| {
+                            let full = self.sidebar_full_extent();
+                            let sliding = (drawn - full).abs() > 0.5;
+                            // Its own view, drawn again only when what it shows changed.
+                            let view = self.scaled(
                                 crate::config::UiTextArea::Sidebar,
+                                div().w(px(full)).h_full().flex_none().child(
+                                    self.regions
+                                        .sidebar
+                                        .clone()
+                                        .cached(gpui::StyleRefinement::default().size_full()),
+                                ),
+                            );
+                            row.child(if sliding {
                                 div()
-                                    .w(px(self.sidebar_extent()))
+                                    .relative()
+                                    .w(px(drawn))
                                     .h_full()
                                     .flex_none()
+                                    .overflow_hidden()
                                     .child(
-                                        self.regions
-                                            .sidebar
-                                            .clone()
-                                            .cached(gpui::StyleRefinement::default().size_full()),
-                                    ),
-                            ),
-                        )
-                    })
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .bottom_0()
+                                            .right_0()
+                                            .w(px(full))
+                                            .child(view),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                view
+                            })
+                        },
+                    )
                     .child(self.render_panes(cx)),
             )
             .when_some(notice, |root, (error, can_reconnect, dismissible)| {
@@ -6024,7 +6052,10 @@ impl CompiApp {
                         .px_2()
                         .pb_2()
                         .children(self.record_browser_float(usize::MAX))
-                        .child(
+                        .child(motion::reveal(
+                            "error-banner",
+                            true,
+                            motion::OVERLAY,
                             div()
                                 .px_3()
                                 .py_2()
@@ -6072,7 +6103,14 @@ impl CompiApp {
                                             }),
                                     )
                                 }),
-                        ),
+                            |banner, frame| {
+                                banner
+                                    .relative()
+                                    .top(px(8.0 * (1.0 - frame.progress)))
+                                    .opacity(frame.progress)
+                                    .into_any_element()
+                            },
+                        )),
                 )
             })
             .child(self.render_corner(window, cx))
@@ -6548,7 +6586,19 @@ impl CompiApp {
                             (self.group_color(group.color), last)
                         },
                     );
-                    Some(render_tab(index, tab, width, line))
+                    let chip = render_tab(index, tab, width, line);
+                    Some(if drawn.offset_x == 0.0 && drawn.opacity >= 1.0 {
+                        chip
+                    } else {
+                        div()
+                            .relative()
+                            .flex_none()
+                            .h_full()
+                            .left(px(drawn.offset_x))
+                            .opacity(drawn.opacity)
+                            .child(chip)
+                            .into_any_element()
+                    })
                 }
                 tab_groups::Chip::Label(id) => {
                     let group = session.group(id)?;
@@ -6558,7 +6608,19 @@ impl CompiApp {
                         .filter(|tab| tab.group.as_ref() == Some(id))
                         .count();
                     let lit = matches!(&drop_mark, Some(tab_groups::DropMark::Label(lit)) if lit == id);
-                    Some(self.render_group_label(index, group, count, width, lit, cx))
+                    let chip = self.render_group_label(index, group, count, width, lit, cx);
+                    Some(if drawn.offset_x == 0.0 && drawn.opacity >= 1.0 {
+                        chip
+                    } else {
+                        div()
+                            .relative()
+                            .flex_none()
+                            .h_full()
+                            .left(px(drawn.offset_x))
+                            .opacity(drawn.opacity)
+                            .child(chip)
+                            .into_any_element()
+                    })
                 }
             }
         });
@@ -7236,17 +7298,21 @@ impl CompiApp {
                 this.drop_card_on_panes(drag, cx);
             }))
             .overflow_hidden()
-            .child(
+            .child({
+                let drawn_viewport_width = (layout.viewport.width + self.sidebar_extent()
+                    - self.drawn_sidebar_extent())
+                .max(1.0);
+                let drawn_canvas_width = layout.canvas.width.max(drawn_viewport_width);
                 div()
                     .id("workspace-canvas-scroll")
-                    .w(px(layout.viewport.width))
+                    .w(px(drawn_viewport_width))
                     .h(px(layout.viewport.height))
                     .overflow_scroll()
                     .track_scroll(&self.workspace_scroll)
                     .child(
                         div()
                             .relative()
-                            .w(px(layout.canvas.width))
+                            .w(px(drawn_canvas_width))
                             .h(px(layout.canvas.height))
                             .when(comfy, |canvas| {
                                 let islands: Vec<_> = layout
@@ -7290,8 +7356,8 @@ impl CompiApp {
                             // Seams sit where panes are going; they show once panes land.
                             .when(!self.motion.landing(), |canvas| canvas.children(dividers))
                             .children(self.render_drop_preview(layout)),
-                    ),
-            )
+                    )
+            })
             .child(
                 div()
                     .absolute()
@@ -8190,6 +8256,7 @@ impl CompiApp {
                 crate::config::MIN_SIDEBAR_WIDTH,
                 crate::config::MAX_SIDEBAR_WIDTH,
             );
+            self.motion.snap_sidebar();
             self.rebuild_layout(window, false);
             cx.stop_propagation();
             cx.notify();
