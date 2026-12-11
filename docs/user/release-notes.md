@@ -1,41 +1,22 @@
-# 0.10.1
+# 0.10.2
 
-- Smooth motion throughout: scrolling glides, menus, panels and panes fade and slide, and hover highlights fade
-- Steer Claude Code and Codex while they work, and see when queued messages will send
-- A lighter look: Inter by default, larger text, roomier sidebar cards and live window resizing on Windows
-- Export any chat as Markdown
-- In-app updates no longer stop at "Daemon-owned work changed since review"
+- Every split and layout change now glides into place, including chat splits, opening panels beside a pane, zoom, arrangements and CLI splits
+- Opening, closing and reordering tabs animate smoothly in the tab strip, sidebar and Files pane
+- Toggling or resetting the sidebar slides it smoothly alongside the panes without a frame-1 jump
+- Remaining overlays, composer cards and expandable disclosures (chat rows, file tree, Changes, diffs, Review, Monitor) fade in smoothly
 - Updating restarts the local daemon and ends running shells and chats
 
 ## Motion
 
-- A mouse wheel notch glides the chat, sidebar, Settings and terminal scrollback over about 200 ms instead of jumping, and **Latest** glides back to the newest message. Trackpads scroll as before. Programs that take the wheel themselves (mouse mode, full-screen apps) get it as before.
-- Replies stream in as they arrive, fade in, and the conversation glides along with them; reading further up stays put. A sent message shows at once and glides into view; if the agent can't take it, it returns to the message box with the error.
-- Menus, popovers, the model pickers, dialogs and the palette fade in and out. Tooltips fade in, and moving along a row of buttons shows the next one at once. Notifications slide in from the right and fade out.
-- Splitting, closing and detaching panes and showing or hiding the sidebar glide panes into place. The selected tab's highlight slides between tabs, new tabs widen in and closed ones collapse, and sidebar projects and groups fold open and shut.
-- Rows, cards, tabs and buttons fade their hover and press highlights, switches slide, and Settings sections cross-fade.
-- **Settings → Appearance → Motion** chooses Smooth (the default), Subtle (shorter) or Off. Off, or the system's reduce-motion setting, keeps everything instant.
-
-## Chats
-
-- A message sent while Claude Code or Codex works steers the running turn, as it already did for OMP and Pi, and shows in the conversation once the agent takes it.
-- Queued messages say when they go ("Queued · sends when Codex finishes"). After **Stop** or a failed turn, the queue shows **Queue paused** with **Send now** and **Clear**.
-- One status line above the message box says what the chat is doing, with one timer and the count of running sub-agents, which click open. It keeps its place, so the conversation no longer jumps when a turn starts or ends.
-- **Export as Markdown** in the chat's ⋯ menu, **Export thread as Markdown** in the palette, **Export** in the session picker, or `compi threads export ID` saves the conversation to your Downloads folder.
-- A new thread's **Open here** list keeps Terminal, Files, Changes, Review and Browser; Monitor and Settings moved to the ⋯ beside its heading.
-
-## Look and speed
-
-- The interface uses Inter by default, one size larger. Sizes you saved stay as they are, and **Settings → Appearance → Interface font → System default** brings back Segoe UI.
-- Sidebar cards give the title its own line with the model, branch and time under it, a new window's sidebar starts wider, and Comfy panes sit on the canvas without an outline.
-- On Windows, dragging a window edge redraws the window at every size instead of freezing until you let go.
-- Terminal output and streaming chats no longer redraw the sidebar, the tab strip or other chats.
-- One Esc closes the command palette and other pickers. Closing a pane hands the keyboard to the pane taking its place.
+- **Splits and layouts:** splitting a chat, opening Files, Changes, Diff, Browser, Settings, Monitor or Review beside a pane, moving a view to its own pane, applying arrangements or merges, zooming/unzooming a pane, keyboard split resizes, and splits made from the CLI or another window now glide into place. Terminals still resize once when the motion ends.
+- **Tabs:** newly opened tabs fade in as they widen while the selection highlight slides at full width; reordering tabs slides chips and the highlight from their previous positions; sidebar tab cards expand on open and collapse on close; newly opened file tabs in a Files pane widen and fade in.
+- **Sidebar:** opening, closing or resetting the sidebar's width slides it smoothly alongside the panes instead of mounting in one frame.
+- **Chat, panels and disclosures:** the chat session picker, `/` and `@` completion list, composer footer cards, queued messages and draft-discarded notice fade/slide in; expanding chat tool/thought/turn/run/sub-agent rows, Files folder sidebar and tree folders, Changes folds, diff hunks, Review projects, Monitor app groups, What's New details, the theme Apply bar, update button, browser loading bar and error banner now fade in while collapsing stays instant.
+- All transitions follow **Settings → Appearance → Motion** (`Smooth`, `Subtle`, `Off`) and the system's reduce-motion setting.
 
 ## Updating
 
-- **Save your work first.** The daemon protocol changed, so updating restarts the local daemon after you consent, ending its shells and chats. Remote daemons are not restarted.
-- **From 0.9.9 or earlier on Windows, if Settings → Updates stops at "Daemon-owned work changed since review", run [Compi 0.10.1 Setup](https://github.com/cloudboy-jh/compi/releases/download/v0.10.1/Compi-0.10.1-Setup.exe) once.** Those versions compared the daemon's connections before and after pausing their own windows, which fails when the check takes over a second. From 0.10.1 on, in-app updates don't have this problem.
-- From 0.8.0 or 0.8.1, use Setup too: those versions' in-app updater can hang and roll back. From 0.3.0 or earlier, use Setup once to replace the old update helper.
-- The motion and new look were built and checked on Windows; macOS was not checked on a Mac for this release.
+- **Save your work first.** Updating restarts the local daemon after you consent, ending its shells and chats. Remote daemons are not restarted.
+- From 0.9.9 or earlier on Windows, if Settings → Updates stops at "Daemon-owned work changed since review", run [Compi 0.10.2 Setup](https://github.com/cloudboy-jh/compi/releases/download/v0.10.2/Compi-0.10.2-Setup.exe) once.
+- Checked on Windows; macOS was not checked on a Mac for this release.
 - Windows packages are not publisher-signed. The macOS app may be ad-hoc signed and not notarized. Signed update metadata does not replace operating-system publisher signing.
