@@ -4,6 +4,8 @@ Open work only. Product scope and order live in the vault's `feat and bugs.md`; 
 
 Latest public release: [0.9.9](https://github.com/cloudboy-jh/compi/releases/tag/v0.9.9) (`04e8012`, published 2026-12-06), daemon protocol 47, workspace format 12. [Qualification and updater read-back](COMPLETED.md#v099-release-qualification).
 
+Agent-era build order (Dec 2026): [Work priorities](PRIORITIES.md).
+
 ## Next
 
 - **Pi agent-smoke in WSL** (`--agent pi --env wsl`). Pi in WSL needs a sign-in first (`pi`, then `/login`); until then the chat shows Pi's "No API key found" and the smoke fails. npm's newest Pi is 1.7.0; the driver was recorded against 0.84.1.
