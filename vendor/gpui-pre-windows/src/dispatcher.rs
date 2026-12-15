@@ -93,7 +93,10 @@ impl WindowsDispatcher {
         let location = runnable.metadata().location;
         let spawned = runnable.metadata().spawned;
         gpui::profiler::update_running_task(spawned, location);
+        // Compi patch: a frame requested while a task runs is deferred (`GpuiCodeGuard`).
+        let gpui_code = crate::events::GpuiCodeGuard::enter();
         runnable.run();
+        drop(gpui_code);
         gpui::profiler::save_task_timing();
     }
 }

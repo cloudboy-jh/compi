@@ -78,6 +78,36 @@ impl Drop for DrawWindowGuard<'_> {
     }
 }
 
+// Compi patch: GPUI's frame callback takes the window's next-frame callbacks before it
+// borrows the app, and drops them when the borrow fails. A frame requested while GPUI
+// code is on the UI thread's stack (a message pumped, or sent by a Win32 call, inside a
+// message handler or a task) fails that borrow, and a glide waiting for its next frame
+// would wait for good. Such frames are deferred instead, as re-entrant draws are.
+thread_local! {
+    /// How many message handlers and tasks are running on this thread.
+    static GPUI_CODE_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Marks GPUI code running on this thread until dropped.
+pub(crate) struct GpuiCodeGuard;
+
+impl GpuiCodeGuard {
+    pub(crate) fn enter() -> Self {
+        GPUI_CODE_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+}
+
+impl Drop for GpuiCodeGuard {
+    fn drop(&mut self) {
+        GPUI_CODE_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
+fn gpui_code_running() -> bool {
+    GPUI_CODE_DEPTH.with(|depth| depth.get() > 0)
+}
+
 impl WindowsWindowInner {
     pub(crate) fn handle_msg(
         self: &Rc<Self>,
@@ -86,6 +116,14 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        // Compi patch: handlers that draw themselves stay outside the guard, so a frame
+        // they draw at the top of the stack goes ahead; `DefWindowProc` (and the modal
+        // size/move loop it may run) stays outside it too.
+        let gpui_code = (!matches!(
+            msg,
+            WM_PAINT | WM_TIMER | WM_SIZE | WM_GPUI_FORCE_UPDATE_WINDOW
+        ))
+        .then(GpuiCodeGuard::enter);
         let handled = match msg {
             // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
             // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
@@ -167,6 +205,7 @@ impl WindowsWindowInner {
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
             _ => None,
         };
+        drop(gpui_code);
         if let Some(n) = handled {
             LRESULT(n)
         } else {
@@ -1345,7 +1384,14 @@ impl WindowsWindowInner {
 
     #[inline]
     fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
-        let Some(_guard) = self.state.draw_coordinator.try_begin_draw() else {
+        // Compi patch: a draw requested from inside GPUI code (see `GpuiCodeGuard`) is
+        // deferred like a re-entrant one.
+        let guard = if gpui_code_running() {
+            None
+        } else {
+            self.state.draw_coordinator.try_begin_draw()
+        };
+        let Some(_guard) = guard else {
             log::debug!("deferring re-entrant draw of window {handle:?}");
             if force_render {
                 self.state.force_render_pending.set(true);

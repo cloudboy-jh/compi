@@ -55,11 +55,14 @@ opt-level = 2
 [profile.release]
 strip = "symbols"
 
-# GPUI's Windows platform with two changes, each marked "Compi patch" in the vendored
-# crate; re-apply both when upgrading GPUI:
+# GPUI's Windows platform with three changes, each marked "Compi patch" in the vendored
+# crate; re-apply all three when upgrading GPUI:
 # - its composition target is not topmost, so a browser pane's webview (a child window)
 #   draws above GPUI (`CreateTargetForHwnd`);
 # - inside the modal size/move loop each `WM_SIZE` draws and presents a frame at once, so
-#   a live window resize keeps drawing (`handle_size_msg` in `events.rs`).
+#   a live window resize keeps drawing (`handle_size_msg` in `events.rs`);
+# - a frame requested while a message handler or task runs is deferred, because GPUI
+#   drops the window's next-frame callbacks when it cannot borrow the app
+#   (`GpuiCodeGuard` in `events.rs`, `execute_runnable` in `dispatcher.rs`).
 [patch.crates-io]
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }

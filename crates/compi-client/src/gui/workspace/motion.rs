@@ -803,12 +803,64 @@ struct GlideState {
     glide: Glide,
     /// The view that draws the scroller, redrawn on each frame of a glide.
     view: Option<EntityId>,
-    /// A frame of the glide is on its way.
-    scheduled: bool,
+    /// The frames on their way that move the glide.
+    frames: FrameChain,
     /// Stops the glide at the next keystroke, while it plays.
     keys: Option<Subscription>,
     /// Runs once the glide arrives, unless it is stopped first.
     arrived: Option<Arrived>,
+}
+
+/// How long a glide waits for the frame it asked for before it takes the frame as lost.
+/// GPUI drops a window's next-frame callbacks when a frame request reaches the window
+/// while the app is busy (a message pumped from inside an event handler, as when a
+/// click brings the window back to the front); an inactive window still gets a frame
+/// every 33 ms.
+const LOST_FRAME: Duration = Duration::from_millis(250);
+
+/// The chain of next-frame callbacks driving a glide, one frame asking for the next. A
+/// chain whose frame was lost is replaced, and a frame of a replaced chain does nothing,
+/// so a lost frame cannot leave the glide waiting for good.
+#[derive(Default)]
+struct FrameChain {
+    /// The chain driving the glide and when it last asked for a frame.
+    live: Option<(u64, Instant)>,
+    last: u64,
+}
+
+impl FrameChain {
+    /// A new chain to drive the glide from `now`, unless the live one asked for a frame
+    /// less than [`LOST_FRAME`] ago.
+    fn start(&mut self, now: Instant) -> Option<u64> {
+        if self
+            .live
+            .is_some_and(|(_, asked)| now.saturating_duration_since(asked) < LOST_FRAME)
+        {
+            return None;
+        }
+        self.last += 1;
+        self.live = Some((self.last, now));
+        Some(self.last)
+    }
+
+    /// Chain `chain` still drives the glide.
+    fn drives(&self, chain: u64) -> bool {
+        self.live.is_some_and(|(live, _)| live == chain)
+    }
+
+    /// Chain `chain` asks for another frame at `now`.
+    fn asked(&mut self, chain: u64, now: Instant) {
+        if let Some((live, asked)) = &mut self.live
+            && *live == chain
+        {
+            *asked = now;
+        }
+    }
+
+    /// No chain drives the glide: it arrived or was stopped.
+    fn end(&mut self) {
+        self.live = None;
+    }
 }
 
 impl WheelGlide {
@@ -942,22 +994,24 @@ impl WheelGlide {
                 }
             }));
         }
-        if !state.scheduled {
-            state.scheduled = true;
+        if let Some(chain) = state.frames.start(Instant::now()) {
             drop(state);
-            self.schedule(handle.clone(), window);
+            self.schedule(chain, handle.clone(), window);
         }
         true
     }
 
-    /// Moves the scroller on each frame until the glide arrives or is stopped.
-    fn schedule<H: ScrollbarHandle + Clone>(&self, handle: H, window: &Window) {
+    /// Moves the scroller on each frame until the glide arrives or is stopped. A frame of
+    /// a chain replaced since (its frame was taken as lost) does nothing.
+    fn schedule<H: ScrollbarHandle + Clone>(&self, chain: u64, handle: H, window: &Window) {
         let glide = self.clone();
         window.on_next_frame(move |window, cx| {
+            if !glide.0.borrow().frames.drives(chain) {
+                return;
+            }
             if glide.advance(&handle, window, cx) {
-                glide.schedule(handle, window);
-            } else {
-                glide.0.borrow_mut().scheduled = false;
+                glide.0.borrow_mut().frames.asked(chain, Instant::now());
+                glide.schedule(chain, handle, window);
             }
         });
     }
@@ -978,6 +1032,7 @@ impl WheelGlide {
             return true;
         }
         state.glide.stop();
+        state.frames.end();
         let keys = state.keys.take();
         let arrived = state.arrived.take();
         drop(state);
