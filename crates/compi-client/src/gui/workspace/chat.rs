@@ -904,9 +904,10 @@ impl ChatModel {
                 self.remove_pending_at(moved);
             }
             // A turn that ended owes no entry to the prompts it accepted: one it never
-            // took goes on in a turn of its own, with an entry of its own.
+            // took goes on in a turn of its own, with an entry of its own. A chat that
+            // only finished starting still owes its first prompt's.
             ChatEvent::Status { status } => {
-                let ended = !matches!(status, ChatStatus::Working { .. });
+                let ended = state.working() && !matches!(status, ChatStatus::Working { .. });
                 state.apply(ChatEvent::Status { status });
                 if ended {
                     let accepted = (0..self.pending.len())

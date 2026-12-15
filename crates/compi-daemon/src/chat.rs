@@ -996,6 +996,9 @@ struct Inner {
     /// Prompts for after the running turn, in order, by ID; `state.queued` shows them.
     queue: VecDeque<(u64, Prompt)>,
     next_queued: u64,
+    /// A new thread's first prompt, handed over while its agent cannot take it yet
+    /// (`Chat::hand_off`): it goes before the queue, and never shows as queued.
+    opening: Option<Prompt>,
     /// Tool call IDs to their transcript entries.
     tools: HashMap<String, usize>,
     /// Entries of the tool calls whose sub-agents ran since none did; once none of them
@@ -1583,7 +1586,8 @@ impl Chat {
     /// Ends the harness and starts it again; a chat with a session resumes it, except a
     /// draft, which has nothing to resume and starts on a new session. The transcript
     /// stays as it is, the session's replay left out: what the harness left open ends as
-    /// at a turn's end, and the queue empties.
+    /// at a turn's end, and the queue empties. An opening prompt that never went waits
+    /// for the new start.
     fn restart(self: &Arc<Self>) {
         let mut inner = self.lock();
         if inner.thread.is_none() && inner.state.entries.is_empty() && inner.state.session.is_some()
@@ -2050,6 +2054,7 @@ impl Inner {
                 self.agents_watched = None;
                 self.agents_offset = 0;
                 self.queue.clear();
+                self.opening = None;
                 self.unseen = None;
                 self.prompted_with = None;
                 self.skip_replay = false;
@@ -2465,8 +2470,8 @@ impl Inner {
         }
     }
 
-    /// Sends the first queued prompt when the chat waits for one and the queue is not
-    /// held.
+    /// Sends the opening prompt, else the first queued one, when the chat waits for one
+    /// and the queue is not held.
     fn send_queued(&mut self) {
         if self.state.queue_held || !matches!(self.state.status, ChatStatus::Ready) {
             return;
@@ -2474,10 +2479,16 @@ impl Inner {
         if !self.has_session() || self.model_refusal().is_some() {
             return;
         }
-        let Some((_, prompt)) = self.queue.pop_front() else {
-            return;
+        let prompt = match self.opening.take() {
+            Some(prompt) => prompt,
+            None => {
+                let Some((_, prompt)) = self.queue.pop_front() else {
+                    return;
+                };
+                self.publish_queue();
+                prompt
+            }
         };
-        self.publish_queue();
         self.start_prompt(prompt);
     }
 

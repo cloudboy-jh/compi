@@ -2,8 +2,8 @@
 use super::{Chat, ChatHub, Inner, Prompt, lock};
 use crate::{git, surface::SurfaceManager};
 use compi_protocol::chat::{
-    ChatApproval, ChatContent, ChatDelivery, ChatEvent, ChatImage, ChatPicks, ChatWorktree,
-    draft_worktree_base,
+    ChatApproval, ChatContent, ChatDelivery, ChatEvent, ChatImage, ChatPicks, ChatStatus,
+    ChatWorktree, draft_worktree_base,
 };
 use compi_protocol::{
     GitAction, GitWriteResult, LayoutNode, MutationId, MutationRequest, PaneContent, PaneId,
@@ -33,7 +33,34 @@ fn open_chat<'a>(
 }
 
 fn unused(inner: &Inner) -> bool {
-    inner.thread.is_none() && inner.queue.is_empty() && !inner.state.working() && !inner.closed
+    inner.thread.is_none()
+        && inner.opening.is_none()
+        && inner.queue.is_empty()
+        && !inner.state.working()
+        && !inner.closed
+}
+
+impl Chat {
+    /// Hands over a new thread's first prompt: it starts a turn as soon as the agent can
+    /// take one (it may still be starting, or confirming the picks), shown as sent
+    /// rather than queued. A chat already in use queues it.
+    fn hand_off(&self, prompt: Prompt) -> Result<(), String> {
+        let mut inner = self.lock();
+        if !unused(&inner) {
+            return self.send_locked(&mut inner, prompt, ChatDelivery::Queue);
+        }
+        if let ChatStatus::Failed { .. } = inner.state.status {
+            return Err(format!("{} isn't running", self.content.harness.name()));
+        }
+        if !inner.switching_model()
+            && let Some(message) = inner.model_refusal()
+        {
+            return Err(message.to_owned());
+        }
+        inner.opening = Some(prompt);
+        inner.send_queued();
+        Ok(())
+    }
 }
 
 impl ChatHub {
@@ -60,7 +87,7 @@ impl ChatHub {
         }
         let result = self
             .handoff_target(manager, &id, worktree, approval, picks)
-            .and_then(|chat| chat.send(prompt, ChatDelivery::Queue));
+            .and_then(|chat| chat.hand_off(prompt));
         lock(&self.handoffs).remove(&id);
         result
     }
