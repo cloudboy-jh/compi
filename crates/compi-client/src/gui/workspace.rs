@@ -3559,7 +3559,8 @@ impl CompiApp {
     /// of the last settled pass hold.
     fn rebuild_layout(&mut self, window: &Window, force: bool) -> bool {
         let now = Instant::now();
-        let moving = self.motion.landing() || self.motion.sidebar_moving(now);
+        let reduced = motion::reduced();
+        let moving = self.motion.landing() || self.motion.sidebar_moving(now, reduced);
         if self
             .regions
             .layout
@@ -3568,7 +3569,7 @@ impl CompiApp {
             return false;
         }
         self.follow_shown_layout();
-        let sidebar_moving = self.motion.advance_sidebar(now);
+        let sidebar_moving = self.motion.advance_sidebar(now, reduced);
         let (viewport_width, viewport_height) = logical_viewport_dimensions(window);
         let metrics = self.metrics();
         let available = layout::Size {

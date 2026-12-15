@@ -1,18 +1,62 @@
 name: Core CI
 
+# Tiers (docs/dev/testcmds.md): every push to main and every PR runs the fast Linux
+# gate; PRs, the nightly run, manual runs and releases (workflow_call) run the full
+# three-OS suite. Nightly runs on main also warm the release caches.
 on:
   push:
+    branches: [main]
+    paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
+    paths-ignore: ["docs/**", "**/*.md"]
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Ref to test; the caller's commit when empty"
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: core-ci-${{ github.ref }}
+  # Per event, so a push to main does not cancel the nightly or a release's run.
+  group: core-ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  fast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+      - name: Check workspace formatting
+        run: cargo fmt --all -- --check
+      - name: Check production dependency boundaries
+        run: python tools/check-dependencies.py --target x86_64-unknown-linux-gnu
+      - name: Lint all workspace targets
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Run workspace unit and binary tests
+        run: cargo test --locked --workspace --exclude compi-setup --lib --bins
+
   core:
+    # Pushes come only from main and get the fast gate; a release's tag push calls this
+    # workflow and keeps its push event, so it runs the full suite.
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     strategy:
       fail-fast: false
       matrix:
@@ -32,6 +76,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -101,7 +147,7 @@ jobs:
   # Builds what the release's Windows job builds, with its cache key, so a tag starts warm:
   # caches a tag saves are invisible to later tags, so only main's count.
   windows-release-cache:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.ref))
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -125,7 +171,7 @@ jobs:
 
   # The macOS release job's build, with its cache key; see windows-release-cache.
   macos-release-cache:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.ref))
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -141,10 +187,13 @@ jobs:
         run: cargo build --locked --release --target aarch64-apple-darwin --target-dir target/macos-release/product -p compi-client -p compi-daemon -p compi-update --bins --example compi-probe
 
   mac-client:
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build the native Mac client and sibling daemon

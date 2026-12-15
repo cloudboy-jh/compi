@@ -1194,9 +1194,9 @@ impl PaneMotion {
         self.sidebar = None;
     }
 
-    /// The sidebar's drawn extent at `now`, or `target` at rest.
-    pub(super) fn sidebar_extent_at(&self, target: f32, now: Instant) -> f32 {
-        if reduced() {
+    /// The sidebar's drawn extent at `now`, or `target` at rest or with `reduced` motion.
+    pub(super) fn sidebar_extent_at(&self, target: f32, now: Instant, reduced: bool) -> f32 {
+        if reduced {
             return target;
         }
         self.sidebar
@@ -1204,10 +1204,10 @@ impl PaneMotion {
             .map_or(target, |tween| tween.value_at(now))
     }
 
-    /// Advances the sidebar slide at `now`, clearing it once it arrives; returns
-    /// whether it is still moving.
-    pub(super) fn advance_sidebar(&mut self, now: Instant) -> bool {
-        if reduced() {
+    /// Advances the sidebar slide at `now`, clearing it once it arrives or when motion
+    /// is `reduced`; returns whether it is still moving.
+    pub(super) fn advance_sidebar(&mut self, now: Instant, reduced: bool) -> bool {
+        if reduced {
             self.sidebar = None;
             return false;
         }
@@ -1222,8 +1222,8 @@ impl PaneMotion {
     }
 
     /// The sidebar is still opening, closing or resetting width at `now`.
-    pub(super) fn sidebar_moving(&self, now: Instant) -> bool {
-        !reduced()
+    pub(super) fn sidebar_moving(&self, now: Instant, reduced: bool) -> bool {
+        !reduced
             && self
                 .sidebar
                 .as_ref()
@@ -1563,7 +1563,7 @@ impl CompiApp {
     /// The sidebar's drawn extent this frame (0 when closed and settled).
     pub(super) fn drawn_sidebar_extent(&self) -> f32 {
         self.motion
-            .sidebar_extent_at(self.sidebar_extent(), Instant::now())
+            .sidebar_extent_at(self.sidebar_extent(), Instant::now(), reduced())
     }
 
     /// Where `pane`, laid out at `target`, is drawn this frame.
@@ -2350,15 +2350,19 @@ mod tests {
         let start = Instant::now();
         let mut motion = PaneMotion::default();
         motion.set_sidebar(0.0, 260.0, start, false);
-        assert!(motion.sidebar_moving(start));
-        assert_eq!(motion.sidebar_extent_at(260.0, start), 0.0);
-        let mid = motion.sidebar_extent_at(260.0, start + layout() / 3);
+        assert!(motion.sidebar_moving(start, false));
+        assert_eq!(motion.sidebar_extent_at(260.0, start, false), 0.0);
+        let mid = motion.sidebar_extent_at(260.0, start + layout() / 3, false);
         assert!(mid > 0.0 && mid < 260.0, "eases open: {mid}");
-        assert!(!motion.advance_sidebar(start + layout()));
-        assert_eq!(motion.sidebar_extent_at(260.0, start + layout()), 260.0);
+        assert!(!motion.advance_sidebar(start + layout(), false));
+        assert_eq!(motion.sidebar_extent_at(260.0, start + layout(), false), 260.0);
         // Reduced / snapped jumps straight to the target.
         motion.set_sidebar(260.0, 0.0, start, true);
-        assert!(!motion.sidebar_moving(start));
-        assert_eq!(motion.sidebar_extent_at(0.0, start), 0.0);
+        assert!(!motion.sidebar_moving(start, false));
+        assert_eq!(motion.sidebar_extent_at(0.0, start, false), 0.0);
+        // Motion reduced mid-slide (the system setting changed) shows the target.
+        motion.set_sidebar(0.0, 260.0, start, false);
+        assert!(!motion.sidebar_moving(start, true));
+        assert_eq!(motion.sidebar_extent_at(260.0, start, true), 260.0);
     }
 }

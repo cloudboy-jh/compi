@@ -23,7 +23,14 @@ env:
   RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
 
 jobs:
+  # The full three-OS suite on the release's commit; nothing packages until it passes.
+  tests:
+    uses: ./.github/workflows/core-ci.yml
+    with:
+      ref: ${{ inputs.release_tag || github.ref }}
+
   windows:
+    needs: tests
     runs-on: windows-latest
     timeout-minutes: 120
     env:
@@ -67,7 +74,7 @@ jobs:
       - name: Prepare pinned Microsoft ConPTY runtime
         shell: pwsh
         run: .\tools\prepare-conpty.ps1
-      # fmt, clippy, tests and dependency boundaries run in core-ci on every push.
+      # fmt, clippy, tests and dependency boundaries run in the `tests` job above.
       - name: Require working WSL runtime
         shell: pwsh
         run: |
@@ -155,6 +162,7 @@ jobs:
           if-no-files-found: error
 
   macos:
+    needs: tests
     runs-on: macos-15
     timeout-minutes: 60
     steps:
