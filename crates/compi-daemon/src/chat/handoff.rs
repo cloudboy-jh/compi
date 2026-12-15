@@ -267,3 +267,88 @@ impl ChatHub {
         Ok(chat)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::Driver;
+    use super::*;
+    use compi_protocol::ContentEnvironment;
+    use compi_protocol::chat::{ChatEntry, ChatHarness};
+    use std::sync::Mutex;
+
+    fn prompt(text: &str) -> Prompt {
+        Prompt {
+            text: text.into(),
+            files: Vec::new(),
+            images: Vec::new(),
+        }
+    }
+
+    fn starting_chat() -> Arc<Chat> {
+        Arc::new(Chat {
+            content: ChatContent {
+                id: "handoff-test".into(),
+                harness: ChatHarness::Claude,
+                environment: ContentEnvironment::Host,
+                folder: "/work".into(),
+                prefer: None,
+                session: None,
+                worktree: None,
+                draft_location: None,
+            },
+            instance: None,
+            inner: Mutex::new(Inner {
+                driver: Driver::Claude(Box::default()),
+                ..Inner::default()
+            }),
+        })
+    }
+
+    fn user_texts(inner: &Inner) -> Vec<&str> {
+        inner
+            .state
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_first_prompt_handed_to_a_starting_agent_is_sent_once_ready_never_queued() {
+        let chat = starting_chat();
+        chat.hand_off(prompt("first")).unwrap();
+        // Another prompt while the first waits queues behind it.
+        chat.hand_off(prompt("second")).unwrap();
+        let mut inner = chat.lock();
+        assert!(
+            inner.state.entries.is_empty(),
+            "nothing is sent while starting"
+        );
+        let queued: Vec<_> = inner.state.queued.iter().map(|item| &item.text).collect();
+        assert_eq!(queued, ["second"], "the first prompt never shows as queued");
+
+        inner.emit(ChatEvent::Status {
+            status: ChatStatus::Ready,
+        });
+        inner.send_queued();
+        assert!(inner.state.working());
+        assert_eq!(user_texts(&inner), ["first"]);
+        assert_eq!(inner.state.queued.len(), 1, "the queue waits for the turn");
+    }
+
+    #[test]
+    fn a_first_prompt_handed_to_a_ready_agent_starts_its_turn_at_once() {
+        let chat = starting_chat();
+        chat.lock().emit(ChatEvent::Status {
+            status: ChatStatus::Ready,
+        });
+        chat.hand_off(prompt("first")).unwrap();
+        let inner = chat.lock();
+        assert!(inner.state.working());
+        assert_eq!(user_texts(&inner), ["first"]);
+        assert!(inner.state.queued.is_empty());
+    }
+}

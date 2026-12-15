@@ -2001,6 +2001,38 @@ mod tests {
         assert_eq!(glide.step(start + wheel_glide()), 0.0);
     }
 
+    #[test]
+    fn a_glide_whose_frame_was_lost_starts_a_new_chain_and_the_old_one_stops() {
+        let start = Instant::now();
+        let mut frames = FrameChain::default();
+        let first = frames.start(start).expect("nothing drives the glide yet");
+        // While its frames come, more notches ride the same chain.
+        frames.asked(first, start + Duration::from_millis(16));
+        assert_eq!(frames.start(start + Duration::from_millis(100)), None);
+        // Its next frame never came: the next notch starts a chain of its own.
+        let late = start + Duration::from_millis(16) + LOST_FRAME;
+        let second = frames.start(late).expect("the lost chain is replaced");
+        assert!(
+            !frames.drives(first),
+            "a frame of the lost chain does nothing"
+        );
+        assert!(frames.drives(second));
+        // The old chain's frame arriving after all does not keep the new one alive.
+        frames.asked(first, late + Duration::from_millis(500));
+        assert!(frames.start(late + LOST_FRAME).is_some());
+    }
+
+    #[test]
+    fn a_glide_that_arrived_starts_its_next_chain_at_once() {
+        let start = Instant::now();
+        let mut frames = FrameChain::default();
+        let first = frames.start(start).unwrap();
+        frames.end();
+        let next = frames.start(start + Duration::from_millis(1)).unwrap();
+        assert_ne!(first, next);
+        assert!(frames.drives(next));
+    }
+
     /// A scroller 100 px tall over 300 px of content.
     struct Scroller(std::cell::Cell<Point<Pixels>>);
 
