@@ -2355,7 +2355,10 @@ mod tests {
         let mid = motion.sidebar_extent_at(260.0, start + layout() / 3, false);
         assert!(mid > 0.0 && mid < 260.0, "eases open: {mid}");
         assert!(!motion.advance_sidebar(start + layout(), false));
-        assert_eq!(motion.sidebar_extent_at(260.0, start + layout(), false), 260.0);
+        assert_eq!(
+            motion.sidebar_extent_at(260.0, start + layout(), false),
+            260.0
+        );
         // Reduced / snapped jumps straight to the target.
         motion.set_sidebar(260.0, 0.0, start, true);
         assert!(!motion.sidebar_moving(start, false));
