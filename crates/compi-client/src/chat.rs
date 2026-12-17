@@ -9,6 +9,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static NEXT_CHAT: AtomicU64 = AtomicU64::new(0);
 
+/// Use the same Git environment when a draft starts from PowerShell, a WSL
+/// project, or a CLI handoff to a Windows share.
+pub(crate) fn chat_folder(
+    environment: ContentEnvironment,
+    folder: String,
+) -> (ContentEnvironment, String) {
+    if environment == ContentEnvironment::Host
+        && let Some(wsl) = crate::content_path::wsl_share(&folder)
+    {
+        return wsl;
+    }
+    (environment, folder)
+}
+
 /// A new chat with `harness` in `folder` of `environment`, preferring the agent's
 /// program on `prefer`'s side (`LoadedConfig::chat_prefer`), under an ID no other chat
 /// has: the time, this process and a counter, in hex.
@@ -18,6 +32,7 @@ pub fn new_chat(
     folder: String,
     prefer: Option<AgentSide>,
 ) -> ChatContent {
+    let (environment, folder) = chat_folder(environment, folder);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
@@ -116,6 +131,38 @@ mod tests {
         assert_eq!(first.harness, ChatHarness::Omp);
         assert_eq!(second.harness, ChatHarness::Claude);
         assert_eq!(first.session, None);
+    }
+
+    #[test]
+    fn a_draft_on_a_wsl_share_runs_git_and_the_agent_in_that_distribution() {
+        for path in [
+            r"\\wsl.localhost\Ubuntu\home\me\my worktree",
+            r"\\WSL$\Ubuntu\home\me\my worktree\",
+            "//wsl.localhost/Ubuntu/home/me/my worktree",
+        ] {
+            let chat = new_chat(
+                ChatHarness::Omp,
+                ContentEnvironment::Host,
+                path.into(),
+                None,
+            );
+            assert_eq!(
+                chat.environment,
+                ContentEnvironment::Wsl {
+                    distribution: "Ubuntu".into()
+                }
+            );
+            assert_eq!(chat.folder, "/home/me/my worktree");
+        }
+        let share = r"\\server\projects\app";
+        let chat = new_chat(
+            ChatHarness::Omp,
+            ContentEnvironment::Host,
+            share.into(),
+            None,
+        );
+        assert_eq!(chat.environment, ContentEnvironment::Host);
+        assert_eq!(chat.folder, share);
     }
 
     #[test]

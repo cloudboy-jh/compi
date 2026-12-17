@@ -1,5 +1,5 @@
-//! A content pane's repository and its diff tabs. While a pane is visible its folder's
-//! Git changes are read again every `CHECK_INTERVAL` (`repo_changes`); its sidebar can list
+//! A content pane's repository and its diff tabs. While a pane is visible in the active
+//! window, its Git changes are read every `CHECK_INTERVAL`; its sidebar can list
 //! them in two sections as `git status` does (Unstaged: the work tree against the index,
 //! untracked files included; Staged: the index against `HEAD`), and a change opens as a
 //! diff tab beside the file tabs (`open_diff`). An open diff is read again when its change's
@@ -2361,7 +2361,10 @@ impl CompiApp {
                         Listing::NotRepo => NOT_REPO_INTERVAL,
                         _ => CHECK_INTERVAL,
                     };
-                    if repo.read_at.is_none_or(|at| at.elapsed() >= interval) {
+                    if repo
+                        .read_at
+                        .is_none_or(|at| window.is_window_active() && at.elapsed() >= interval)
+                    {
                         self.request_repo_listing(pane_id, window, cx);
                     }
                 }
@@ -2394,7 +2397,9 @@ impl CompiApp {
                 cx.background_executor()
                     .spawn(async move {
                         (|| -> crate::Result<_> {
-                            target.connect()?.read_git_changes(environment, root)
+                            target
+                                .connect_existing()?
+                                .read_git_changes(environment, root)
                         })()
                         .map_err(|error| error.to_string())
                     })

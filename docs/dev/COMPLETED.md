@@ -2,6 +2,17 @@
 
 This is an implementation history with dated verification evidence, not a claim of current cross-platform qualification. The latest recorded Windows handoff is summarized first; unfinished work is tracked in [Next steps](NEXT_STEPS.md).
 
+## 0.10.3 reliability candidate (2026-12-16, not published)
+
+Based on `16c9098`. Protocol 49 → 50, workspace format 12. Save work: updating restarts the local daemon and ends running shells and chats. Includes image retries, first-message delivery, dropped-frame recovery and tiered CI with full checks before packaging.
+
+- **Windows, `cargo dev`:** a Git project defaulted to Worktree. A Local override survived **Open here → ⋯ → Settings** and back, with the same pane and tab IDs. Switching OMP to Codex kept **Ask before anything**. The local thread stayed in the checkout; a separate OMP thread started in a linked worktree. An automatic split from PowerShell in `\\wsl.localhost\Ubuntu` opened in Ubuntu at the same `/tmp` path.
+- **Review:** a WSL-only fixture showed an uncommitted file, two commits, Claude co-author credit and the `origin/main` divider. Opening the commit showed its files in Changes. Mark reviewed cleared both commits but kept the uncommitted row. The saved commit matched HEAD after a daemon restart. Live chat-generated commit credit remains unverified.
+- **Chat and appearance:** observed Codex streaming, a mid-turn message, Stop with two prompts waiting, **Queue paused**, **Clear** and **Send now**. After stopping OMP with one sub-agent running, its row settled to **1 done**. At 732 and 1444 window pixels the provider picker and sign-in card remained usable. At the narrow width “Workspaces” and “Appearance” each fit on one line. Switched Smooth/Subtle/Off and Light/System, imported both variants of a local Zed theme via the picker, and selected and previewed a sound. This does not measure frame pacing or certify audio output.
+- **Lifecycle:** a second runner reattached to three shells; an explicit stop ended all three without forced daemon termination. A new daemon restored three non-draft threads and the Review mark. Windows handles stayed at 252 after initialization, 12 surface cycles, 20 sequential connections and 20 simultaneous disconnects. The intermittent hosted increase has not been reproduced here.
+- **Automated:** Windows formatting, dependency boundaries, all-target Clippy with warnings denied, 1,294 tests (including 43 serialized Setup tests), release workspace binaries and smoke examples passed. Release and preview daemons both reported protocol 50. Workflow lint, release script syntax and Windows process log, unexpected-exit and timeout checks passed. Ubuntu WSL passed 381 daemon tests and 16 integration tests in a disposable LF copy. Directly on the Windows checkout, CRLF in `assets/compi-monitor.sh` broke two existing collector tests.
+- **Limits:** Pi in WSL reported no API key and Claude Code reported expired authentication. No installed app was modified. Native macOS, hosted installer repair and the remaining interaction checks are tracked in [Next steps](NEXT_STEPS.md).
+
 ## Motion, smoothness and type (v0.10.0)
 
 Plan and measurements: [Motion](MOTION.md). Built 2026-12-09 on Windows; checked by compile, clippy and unit tests, with the on-screen checks listed in [Next steps](NEXT_STEPS.md). Protocol 48 → 49 (steering section below).

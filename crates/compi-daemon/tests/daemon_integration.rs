@@ -13,16 +13,15 @@ use compi_protocol::{
 };
 use compi_protocol::{DaemonClient, ServerEvent, identity, pipe};
 use std::fs;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::System::Threading::{
-    GetProcessHandleCount, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Threading::GetProcessHandleCount;
 
 static INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 static DAEMON_LOCK: Mutex<()> = Mutex::new(());
@@ -43,10 +42,15 @@ impl DaemonGuard {
     }
 
     fn start_instance(instance: String) -> Self {
+        let command = Self::command(&instance);
+        Self::start_command(instance, command)
+    }
+
+    fn start_command(instance: String, mut command: Command) -> Self {
         let serial = DAEMON_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let child = Self::spawn(&instance);
+        let child = command.spawn().unwrap();
         let mut daemon = Self {
             child,
             instance,
@@ -56,16 +60,17 @@ impl DaemonGuard {
         daemon
     }
 
-    fn spawn(instance: &str) -> Child {
-        Command::new(env!("CARGO_BIN_EXE_compi-daemon"))
+    fn command(instance: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_compi-daemon"));
+        command
             .args(["--instance", instance])
-            // This fixture launches a standalone daemon, not the shell's supervisor child.
-            .env_remove("COMPI_SUPERVISOR_PID")
+            // Like a dev daemon launched from a supervised shell, this standalone
+            // instance must not make a stop wait for the inherited process.
+            .env("COMPI_SUPERVISOR_PID", std::process::id().to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap()
+            .stderr(Stdio::inherit());
+        command
     }
 
     fn wait_ready(&mut self) {
@@ -114,7 +119,7 @@ impl DaemonGuard {
 
     fn restart(&mut self) {
         assert!(self.child.try_wait().unwrap().is_some());
-        self.child = Self::spawn(&self.instance);
+        self.child = Self::command(&self.instance).spawn().unwrap();
         self.wait_ready();
     }
 }
@@ -676,8 +681,13 @@ fn creates_surfaces_in_wsl_and_windows_working_directories() {
 
 #[test]
 fn repeated_surface_cycles_release_daemon_process_handles() {
-    let mut daemon = DaemonGuard::start();
-    let instance = daemon.instance.clone();
+    let instance = unique_instance();
+    let data = std::env::temp_dir().join(format!("compi-handles-{instance}"));
+    fs::create_dir(&data).unwrap();
+    let mut command = DaemonGuard::command(&instance);
+    command.env("COMPI_DATA_DIR", &data);
+    command.env("COMPI_PERF_LOG", "1");
+    let mut daemon = DaemonGuard::start_command(instance, command);
     let mut control = daemon.client();
     let mut cycle_client = daemon.client();
     let mut cycle = || {
@@ -691,55 +701,51 @@ fn repeated_surface_cycles_release_daemon_process_handles() {
             .unwrap();
         cycle_client.request(ClientMessage::Detach).unwrap();
         control.end_surface(&session).unwrap();
-        let started = Instant::now();
-        let condition = format!("surface {:?} to exit", session.id);
-        loop {
-            let status = query_surfaces(&mut control, started, &condition)
-                .into_iter()
-                .find(|candidate| candidate.id == session.id)
-                .unwrap()
-                .status;
-            if matches!(status, SurfaceStatus::Exited | SurfaceStatus::Failed) {
-                break;
-            }
-            assert!(
-                started.elapsed() < TIMEOUT,
-                "surface {:?} not exited after {:?}; last status: {status:?}",
-                session.id,
-                started.elapsed()
-            );
-            thread::sleep(POLL_INTERVAL);
-        }
+        wait_for_surface_status(&mut control, &session.id, SurfaceStatus::Exited);
     };
-    // The first launch creates long-lived state once (the WSL bridge and Windows command
-    // index caches, runtime workers); only growth across later cycles is a leak.
+    // Warm the WSL bridge and command index. Monitor opens its process-wide PDH and
+    // DXGI handles independently: a finished shell does not mean that work is done.
     cycle();
-    let baseline = process_handle_count(daemon.child.id());
-    for _ in 0..12 {
-        cycle();
-    }
-    for _ in 0..20 {
-        let mut transient = daemon.client();
-        transient.list_surfaces().unwrap();
-    }
-
+    let first_exit = process_handle_count(&daemon.child);
+    let startup = data.join("client-startup.log");
     let started = Instant::now();
     loop {
-        let final_count = process_handle_count(daemon.child.id());
-        if final_count <= baseline + 4 {
+        let log = fs::read_to_string(&startup).unwrap();
+        if log.contains(" metric=daemon_gpu_init_ms ") {
             break;
         }
         assert!(
             started.elapsed() < TIMEOUT,
-            "daemon process handles did not return to baseline {baseline} + 4 after {:?}; last count: {final_count}",
+            "GPU initialization not reported after {:?}: {log}",
             started.elapsed()
         );
         thread::sleep(POLL_INTERVAL);
     }
+    let baseline = settled_handle_count(&daemon.child, "startup", None);
+    eprintln!("daemon handles: first exit {first_exit}, initialized baseline {baseline}");
+    let limit = Some(baseline + 4);
+    let mut exits = [0; 12];
+    for count in &mut exits {
+        cycle();
+        *count = process_handle_count(&daemon.child);
+    }
+    eprintln!("daemon handles after each surface exit: {exits:?}");
+    settled_handle_count(&daemon.child, "surface cycles", limit);
+    for _ in 0..20 {
+        let mut transient = daemon.client();
+        transient.list_surfaces().unwrap();
+    }
+    settled_handle_count(&daemon.child, "sequential connections", limit);
 
-    drop(control);
+    // Disconnect together, then leave the accept loop idle. Reaping completed handler
+    // threads only on the next accept would retain a handle per connection here.
+    let burst: Vec<_> = (0..20).map(|_| daemon.client()).collect();
+    drop(burst);
+    settled_handle_count(&daemon.child, "simultaneous disconnects", limit);
+
+    drop((control, cycle_client));
     daemon.shutdown();
-    cleanup_metadata(&instance);
+    fs::remove_dir_all(data).unwrap();
 }
 
 #[test]
@@ -750,6 +756,7 @@ fn lifecycle_control_preserves_work_and_rejects_stale_shutdown_inventory() {
     let first = control.create_surface(80, 24, None).unwrap();
     wait_for_surface_status(&mut control, &first.id, SurfaceStatus::Running);
     let before = DaemonClient::lifecycle_status(Some(&instance)).unwrap();
+    assert_eq!(before.supervisor_pid, None);
     reject_incompatible_protocol(&instance);
     let after = DaemonClient::lifecycle_status(Some(&instance)).unwrap();
     let executable = Path::new(env!("CARGO_BIN_EXE_compi-daemon"))
@@ -1285,13 +1292,33 @@ fn cleanup_metadata(instance: &str) {
     }
 }
 
-fn process_handle_count(process_id: u32) -> u32 {
-    let process =
-        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }.unwrap();
+fn process_handle_count(child: &Child) -> u32 {
     let mut count = 0;
-    unsafe { GetProcessHandleCount(process, &mut count) }.unwrap();
-    unsafe { CloseHandle(process) }.unwrap();
+    unsafe { GetProcessHandleCount(HANDLE(child.as_raw_handle()), &mut count) }.unwrap();
     count
+}
+
+fn settled_handle_count(child: &Child, phase: &str, limit: Option<u32>) -> u32 {
+    const QUIET: Duration = Duration::from_millis(50);
+    let started = Instant::now();
+    let mut unchanged = started;
+    let mut count = process_handle_count(child);
+    loop {
+        thread::sleep(POLL_INTERVAL);
+        let next = process_handle_count(child);
+        if next != count {
+            count = next;
+            unchanged = Instant::now();
+        }
+        if limit.is_none_or(|max| count <= max) && unchanged.elapsed() >= QUIET {
+            eprintln!("daemon handles after {phase}: {count}");
+            return count;
+        }
+        assert!(
+            started.elapsed() < TIMEOUT,
+            "daemon handles did not settle after {phase}: last count {count}, limit {limit:?}"
+        );
+    }
 }
 
 fn reject_incompatible_protocol(instance: &str) {

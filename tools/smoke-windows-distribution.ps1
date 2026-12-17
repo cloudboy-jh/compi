@@ -11,6 +11,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'smoke-windows-process.ps1')
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $distribution = if ($DistributionDirectory) {
     (Resolve-Path $DistributionDirectory).Path
@@ -92,24 +93,9 @@ if (-not $UpdateDriver) { $UpdateDriver = Join-Path $projectRoot 'target\debug\e
 $startupLog = Join-Path $env:COMPI_DATA_DIR 'client-startup.log'
 
 function Invoke-Probe {
-    param([string[]]$Arguments, [string]$Label)
-    $stdout = Join-Path $evidence "$Label-probe.out.log"
-    $stderr = Join-Path $evidence "$Label-probe.err.log"
-    Write-Host "[$([DateTime]::UtcNow.ToString('o'))] Probe $Label"
-    $process = Start-Process -FilePath $probe -ArgumentList $Arguments -PassThru -NoNewWindow `
-        -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-    try {
-        if (-not $process.WaitForExit(60000)) {
-            $process.Kill()
-            $process.WaitForExit(5000) | Out-Null
-            throw "Probe $Label exceeded 60 seconds; inspect $stdout and $stderr"
-        }
-        $process.WaitForExit()
-        if ($process.ExitCode -ne 0) {
-            throw "Probe $Label failed ($($process.ExitCode)); inspect $stdout and $stderr"
-        }
-        Get-Content -LiteralPath $stdout -Raw
-    } finally { $process.Dispose() }
+    param([string[]]$Arguments, [string]$Label, [int]$Seconds = 60)
+    Invoke-SmokeProcess $probe $Arguments $evidence "$Label-probe" -Seconds $Seconds
+    Get-Content -LiteralPath (Join-Path $evidence "$Label-probe.out.log") -Raw
 }
 
 function Wait-Condition {
@@ -154,15 +140,8 @@ function Invoke-Wrapper {
     $arguments += '--silent'
     if ($RemoveData) { $arguments += '--remove-data' }
     if ($CancelAfterMs -ge 0) { $arguments += @('--cancel-after-ms', "$CancelAfterMs") }
-    $errorLog = Join-Path $evidence "$Label-wrapper.err.log"
-    $process = Start-Process -FilePath $Executable -ArgumentList $arguments -PassThru `
-        -RedirectStandardError $errorLog -RedirectStandardOutput (Join-Path $evidence "$Label-wrapper.out.log")
-    if (-not $process.WaitForExit(120000)) { throw "Wrapper $Label timed out" }
-    $process.WaitForExit()
-    $detail = if (Test-Path -LiteralPath $errorLog) { (Get-Content -Raw -LiteralPath $errorLog) -as [string] } else { '' }
-    if ($CancelAfterMs -ge 0) {
-        if ($process.ExitCode -ne 1602) { throw "Cancellation was not observed ($($process.ExitCode)): $detail" }
-    } elseif ($process.ExitCode -notin @(0, 1641, 3010)) { throw "Wrapper $Label failed ($($process.ExitCode)): $detail" }
+    $expected = if ($CancelAfterMs -ge 0) { @(1602) } else { @(0, 1641, 3010) }
+    Invoke-SmokeProcess $Executable $arguments $evidence "$Label-wrapper" -Seconds 120 -ExpectedExitCodes $expected
     if (-not $RemoveData) { Assert-PreservedData }
     $installerScenarios.Add($Label)
 }
@@ -170,15 +149,18 @@ function Invoke-ClientSmoke {
     param([string]$Directory, [string]$Label)
     $instance = 'pkg-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
     $payload = Resolve-PayloadDirectory $Directory
+    $launcher = $null
     $client = $null
     $daemon = $null
     $smokeError = $null
     $script:observedClient = $null
     $previousEnvironment = @{}
-    foreach ($key in @('COMPI_PERF_LOG', 'COMPI_PERF_SAMPLE')) {
+    foreach ($key in @('COMPI_PERF_LOG', 'COMPI_PERF_SAMPLE', 'COMPI_SUPERVISOR_PID', 'COMPI_CONFIG_FILE')) {
         $previousEnvironment[$key] = [Environment]::GetEnvironmentVariable($key)
     }
     try {
+        $env:COMPI_SUPERVISOR_PID = $null
+        $env:COMPI_CONFIG_FILE = $null
         $identity = $null
         foreach ($launch in 1..2) {
             $sample = "$instance-$launch"
@@ -186,18 +168,31 @@ function Invoke-ClientSmoke {
             $env:COMPI_PERF_LOG = '1'
             $env:COMPI_PERF_SAMPLE = $sample
             Write-Host "[$([DateTime]::UtcNow.ToString('o'))] $Label launch $launch starting packaged GUI"
-            $launcher = Start-Process -FilePath (Join-Path $Directory 'compi.exe') -ArgumentList @('--instance', $instance) -PassThru
+            $launcher = Start-Process -FilePath (Join-Path $Directory 'compi.exe') -ArgumentList @('--instance', $instance) -PassThru `
+                -RedirectStandardOutput (Join-Path $evidence "$Label-$launch-gui.out.log") `
+                -RedirectStandardError (Join-Path $evidence "$Label-$launch-gui.err.log")
             Write-Host "$Label launch $launch waiting for first terminal frame"
             Wait-Condition -Description "$Label launch $launch initial terminal snapshot" -Condition {
+                if ($launcher.HasExited -and $launcher.ExitCode -ne 0) { throw "Launcher failed ($($launcher.ExitCode))" }
+                # Poll the client-written milestone, not WMI, while the window starts.
+                if (-not (Test-Path -LiteralPath $startupLog) -or
+                    -not (Select-String -LiteralPath $startupLog -Pattern "sample=$sample .*metric=first_terminal_frame_ms " -Quiet)) {
+                    return $false
+                }
                 $candidates = @(Get-CimInstance Win32_Process -Filter "Name = 'compi.exe'" -OperationTimeoutSec 10 |
                     Where-Object { $_.ExecutablePath -eq (Join-Path $payload 'compi.exe') -and $_.CommandLine -match "--instance $instance(?:\s|$)" })
-                if ($candidates.Count -eq 1) { $script:observedClient = Get-Process -Id $candidates[0].ProcessId }
-                if (-not (Test-Path $startupLog)) { return $false }
-                $lines = Get-Content $startupLog
-                return $candidates.Count -eq 1 -and [bool]($lines -match "sample=$sample .*metric=first_terminal_frame_ms ")
+                if ($candidates.Count -ne 1) { return $false }
+                $candidate = Get-Process -Id $candidates[0].ProcessId
+                if ($candidate.MainWindowHandle -eq [IntPtr]::Zero) {
+                    $candidate.Dispose()
+                    return $false
+                }
+                $script:observedClient = $candidate
+                return $true
             }
             $client = $script:observedClient
             $launcher.Dispose()
+            $launcher = $null
             $workspaceJson = Invoke-Probe -Arguments @('--existing', '--instance', $instance, 'workspace') -Label "$Label-$launch-workspace"
             $workspaceJson | Set-Content (Join-Path $evidence "$Label-$launch-workspace.json")
             $workspace = $workspaceJson | ConvertFrom-Json
@@ -227,35 +222,69 @@ function Invoke-ClientSmoke {
     }
     catch {
         $smokeError = $_
+        # Persist the original error and state before any potentially slow shutdown.
+        Write-Host "$smokeError`n$($smokeError.ScriptStackTrace)"
+        try {
+            @{instance = $instance; launch = $launch; error = $smokeError.ToString(); stack = $smokeError.ScriptStackTrace} |
+                ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence "$Label-failure.json")
+            Get-CimInstance Win32_Process -Filter "Name = 'compi.exe' OR Name = 'compi-daemon.exe'" -OperationTimeoutSec 5 |
+                Where-Object { $_.CommandLine -match "--instance $instance(?:\s|$)" } |
+                Select-Object ProcessId, ParentProcessId, ExecutablePath, CommandLine, CreationDate |
+                ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence "$Label-processes.json")
+            Invoke-Probe @('--existing', '--instance', $instance, 'workspace') "$Label-failure" -Seconds 10 | Out-Host
+        } catch { Write-Warning "Additional package diagnostics failed: $_" }
         throw
     }
     finally {
+        $cleanupErrors = [System.Collections.Generic.List[string]]::new()
         try {
-            if (-not $client -and $smokeError) { $client = $script:observedClient }
-            if ($client -and -not $client.HasExited) { $client.Kill(); $client.WaitForExit(5000) | Out-Null }
-            if (-not $daemon) {
-                $owned = @(Get-CimInstance Win32_Process -Filter "Name = 'compi-daemon.exe'" -OperationTimeoutSec 10 |
-                    Where-Object {
-                        $_.ExecutablePath -eq (Join-Path $payload 'compi-daemon.exe') -and
-                        $_.CommandLine -match "--instance $instance(?:\s|$)"
-                    })
-                if ($owned.Count -eq 1) { $daemon = Get-Process -Id $owned[0].ProcessId }
+            if ($launcher) {
+                if (-not $launcher.HasExited) { $launcher.Kill(); $launcher.WaitForExit(5000) | Out-Null }
+                $launcher.Dispose()
             }
-            if ($daemon -and -not $daemon.HasExited) {
-                try {
-                    Invoke-Probe -Arguments @('--existing', '--instance', $instance, 'shutdown') -Label "$Label-shutdown" | Out-Host
-                } finally {
-                    if (-not $daemon.WaitForExit(10000)) { $daemon.Kill(); $daemon.WaitForExit(5000) | Out-Null }
+            # The launcher can start a GUI and daemon but fail before the first frame.
+            # Rediscover only this invocation's exact payload and random instance.
+            if ($smokeError) {
+                $owned = @(Get-CimInstance Win32_Process -Filter "Name = 'compi.exe' OR Name = 'compi-daemon.exe'" -OperationTimeoutSec 5 |
+                    Where-Object { $_.CommandLine -match "--instance $instance(?:\s|$)" })
+                foreach ($entry in $owned) {
+                    if ($entry.ExecutablePath -eq (Join-Path $payload 'compi.exe')) {
+                        $client = Get-Process -Id $entry.ProcessId -ErrorAction SilentlyContinue
+                    } elseif ($entry.ExecutablePath -eq (Join-Path $payload 'compi-daemon.exe')) {
+                        $daemon = Get-Process -Id $entry.ProcessId -ErrorAction SilentlyContinue
+                    }
                 }
             }
-        } catch {
-            if (-not $smokeError) { throw }
-            Write-Host "Package smoke cleanup also failed: $_"
-        } finally {
+        } catch { $cleanupErrors.Add($_.ToString()) }
+        try {
+            if ($client -and -not $client.HasExited) { $client.Kill(); $client.WaitForExit(5000) | Out-Null }
+        } catch { $cleanupErrors.Add($_.ToString()) }
+        try {
+            if ($daemon -and -not $daemon.HasExited) {
+                try {
+                    Invoke-Probe -Arguments @('--existing', '--instance', $instance, 'shutdown') -Label "$Label-shutdown" -Seconds 15 | Out-Host
+                } finally {
+                    if (-not $daemon.WaitForExit(10000)) {
+                        $daemon.Kill()
+                        $daemon.WaitForExit(5000) | Out-Null
+                        $cleanupErrors.Add('Packaged daemon did not exit after shutdown')
+                    }
+                }
+            }
+        } catch { $cleanupErrors.Add($_.ToString()) }
+        finally {
+            if ($client) { $client.Dispose() }
+            if ($daemon) { $daemon.Dispose() }
+            if ($cleanupErrors.Count) {
+                $detail = $cleanupErrors -join '; '
+                Write-Warning "Package smoke cleanup failed: $detail"
+                $detail | Set-Content -LiteralPath (Join-Path $evidence "$Label-cleanup.log") -ErrorAction Continue
+            }
             foreach ($key in $previousEnvironment.Keys) {
                 [Environment]::SetEnvironmentVariable($key, $previousEnvironment[$key])
             }
         }
+        if (-not $smokeError -and $cleanupErrors.Count) { throw "Package smoke cleanup failed: $detail" }
     }
 }
 
@@ -272,6 +301,8 @@ $smokeCompleted = $false
 $installerScenarios = [System.Collections.Generic.List[string]]::new()
 $updateCycle = $null
 try {
+    $protocol = & python (Join-Path $PSScriptRoot 'release_protocol.py') (Join-Path $portableDirectory "versions\$version\compi-daemon.exe")
+    if ($LASTEXITCODE -ne 0) { throw 'Portable daemon protocol verification failed' }
     Invoke-ClientSmoke $portableDirectory 'portable'
     if ($Install) {
         try {
@@ -314,16 +345,14 @@ try {
                         $endpoint.Dispose()
                     }
                 }
-                $legacyWorkspaceJson = & $probe workspace
-                if ($LASTEXITCODE -ne 0) { throw 'Cannot account for baseline default workspace; stop it deliberately before migration' }
+                $legacyWorkspaceJson = Invoke-Probe @('workspace') 'legacy-default'
                 $legacyWorkspace = $legacyWorkspaceJson | ConvertFrom-Json
                 if (@($legacyWorkspace.surfaces | Where-Object { $_.status -eq 'running' -or $_.attached }).Count -ne 0) {
                     throw 'Refusing legacy migration while default live work remains'
                 }
                 Disable-ScheduledTask -TaskName 'Compi Daemon' | Out-Null
                 Stop-ScheduledTask -TaskName 'Compi Daemon' -ErrorAction SilentlyContinue
-                & $probe shutdown
-                if ($LASTEXITCODE -ne 0) { throw 'Deliberate legacy default-daemon stop failed' }
+                Invoke-Probe @('shutdown') 'legacy-shutdown' -Seconds 15 | Out-Host
                 Wait-Condition -Description 'test-owned legacy task and daemon completely inactive' -Condition {
                     $legacyState = (Get-ScheduledTask -TaskName 'Compi Daemon').State
                     $oldProcesses = @(Get-CimInstance Win32_Process -Filter "Name = 'compi-daemon.exe'" |
@@ -405,7 +434,7 @@ try {
         $updateCycle = Get-Content -Raw -LiteralPath $cycleEvidence | ConvertFrom-Json
     }
     $qualification = @{
-        schema = 1; platform = 'windows-x86_64'; version = $version; daemon_protocol = 50
+        schema = 1; platform = 'windows-x86_64'; version = $version; daemon_protocol = [uint32]$protocol
         qualified_daemons = @($version); artifact_sha256 = (Get-FileHash -Algorithm SHA256 $updatePayload).Hash.ToLowerInvariant()
         installer_scenarios = @($installerScenarios.ToArray())
     }
@@ -416,7 +445,7 @@ try {
 }
 finally {
     try {
-        if (Test-Path $startupLog) { Copy-Item $startupLog (Join-Path $evidence 'client-startup.log') }
+        if (Test-Path $startupLog) { Copy-Item $startupLog (Join-Path $evidence 'client-startup.log') -ErrorAction Continue }
         if ($smokeCompleted) {
             Remove-Item -Recurse -Force $portableDirectory
             Remove-Item -LiteralPath $ownedMarker -Force

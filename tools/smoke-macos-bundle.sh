@@ -33,6 +33,10 @@ import uuid
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, text=True, capture_output=True, timeout=30, **kwargs)
 
+cycle = Path(os.environ["COMPI_SMOKE_CYCLE_SCRIPT"])
+sys.path.insert(0, str(cycle.parent))
+from release_protocol import daemon_protocol
+
 
 dmg = Path(sys.argv[1]).resolve(strict=True)
 probe = Path(sys.argv[2]).resolve(strict=True)
@@ -171,6 +175,7 @@ try:
         if run("/usr/bin/lipo", "-archs", executable).stdout.strip() != "arm64":
             raise RuntimeError(f"Copied executable is not ARM64: {executable}")
     run(daemon, "--check-system", env=environment)
+    protocol = daemon_protocol(daemon)
 
     # No daemon-start call: only the copied GUI may discover/start its sibling.
     launch()
@@ -218,7 +223,6 @@ try:
         stop_owned(gui)
         run(str(probe), "--instance", instance, "shutdown", env=environment)
         wait_for("old smoke daemon shutdown", lambda: not owned_pids(daemon))
-        cycle = Path(os.environ["COMPI_SMOKE_CYCLE_SCRIPT"])
         cycle_evidence = dmg.parent.parent / "distribution-smoke" / f"update-cycle-macos-{uuid.uuid4().hex[:12]}"
         subprocess.run([sys.executable, str(cycle), "--root", str(app),
                         "--artifact", str(update_artifact), "--metadata", str(update_metadata),
@@ -231,7 +235,7 @@ try:
         update_cycle = json.loads(runs[0].read_text())
     qualification = {
         "schema": 1, "platform": "macos-aarch64", "version": version,
-        "daemon_protocol": 50, "qualified_daemons": [version],
+        "daemon_protocol": protocol, "qualified_daemons": [version],
         "artifact_sha256": payload_hash, "installer_scenarios": scenarios,
     }
     if update_cycle:

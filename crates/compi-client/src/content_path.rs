@@ -98,6 +98,29 @@ pub fn work_tree_path(repo: &str, path: &str) -> String {
     }
 }
 
+/// A Windows path through a WSL share belongs to the named distribution. Keep
+/// the Linux spelling for Git and the agent, including linked worktrees whose
+/// `.git` file names a directory only that distribution can reach.
+pub(crate) fn wsl_share(path: &str) -> Option<(compi_protocol::ContentEnvironment, String)> {
+    let mut parts = path
+        .strip_prefix(['\\', '/'])?
+        .strip_prefix(['\\', '/'])?
+        .splitn(3, ['\\', '/']);
+    let (server, distribution) = (parts.next()?, parts.next()?);
+    if distribution.is_empty()
+        || !(server.eq_ignore_ascii_case("wsl.localhost") || server.eq_ignore_ascii_case("wsl$"))
+    {
+        return None;
+    }
+    let rest = parts.next().unwrap_or("").trim_end_matches(['\\', '/']);
+    Some((
+        compi_protocol::ContentEnvironment::Wsl {
+            distribution: distribution.to_owned(),
+        },
+        format!("/{}", rest.replace('\\', "/")),
+    ))
+}
+
 /// A WSL path in Windows syntax: `/mnt/c/…` is `C:\…` (the share refuses drive
 /// mounts), anything else `\\wsl.localhost\<distribution>\…`.
 pub fn wsl_windows_path(distribution: &str, path: &str) -> String {

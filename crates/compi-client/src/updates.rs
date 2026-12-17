@@ -104,7 +104,7 @@ pub struct ServiceLag {
 
 /// The default daemon's version against the installed selection; `None` when they match
 /// or when this is not an installed copy.
-fn service_lag(root: &Path, statuses: &[LifecycleStatus]) -> Option<ServiceLag> {
+pub fn service_lag(root: &Path, statuses: &[LifecycleStatus]) -> Option<ServiceLag> {
     let selection = compi_update::read_selection(root).ok().flatten()?;
     let running = &statuses
         .iter()

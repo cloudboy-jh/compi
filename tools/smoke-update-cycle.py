@@ -18,6 +18,8 @@ import tempfile
 import time
 import uuid
 
+from release_protocol import daemon_protocol
+
 
 def digest(path):
     with path.open('rb') as stream:
@@ -45,7 +47,7 @@ def main():
             parser.error('Installed fixture requires native GitHub-hosted Windows')
         sid = subprocess.check_output(
             ['powershell.exe', '-NoProfile', '-Command',
-             '[Security.Principal.WindowsIdentity]::GetCurrent().User.Value'], text=True).strip()
+             '[Security.Principal.WindowsIdentity]::GetCurrent().User.Value'], text=True, timeout=15).strip()
         expected = Path(os.environ['LOCALAPPDATA']) / 'Programs' / 'Compi'
         if root != expected.resolve() or owned.get('sid') != sid or owned.get('fixture') != 'installed-update':
             parser.error('Installed root/account is not owned by this qualification')
@@ -73,7 +75,8 @@ $default=@(Get-CimInstance Win32_Process -Filter "Name = 'compi-daemon.exe'" | W
 })
 if ($default.Count) { throw 'Installed cycle requires no running default daemon; never stop unreviewed work here' }
 '''
-        subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', preflight], check=True)
+        subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', preflight],
+                       check=True, timeout=30)
     platform = 'windows-x86_64' if windows else 'macos-aarch64'
     if windows:
         before_selection = json.loads((root / 'selection.json').read_bytes())
@@ -90,7 +93,8 @@ if ($default.Count) { throw 'Installed cycle requires no running default daemon;
         daemon_path = payload / 'compi-daemon'
     signed = json.loads(args.metadata.read_text())
     candidate = json.loads(base64.b64decode(signed['payload'], validate=True))
-    if candidate['platform'] != platform or current not in candidate['qualified_daemon_versions'] or candidate['daemon_protocol'] != 50:
+    if (candidate['platform'] != platform or current not in candidate['qualified_daemon_versions']
+            or candidate['daemon_protocol'] != daemon_protocol(daemon_path)):
         parser.error('Compatible cycle requires signed native qualification of the running B daemon')
     if tuple(map(int, candidate['version'].split('.'))) <= tuple(map(int, current.split('.'))):
         parser.error('C must be genuinely newer than B')
@@ -101,8 +105,11 @@ if ($default.Count) { throw 'Installed cycle requires no running default daemon;
     environment = os.environ.copy()
     environment.pop('COMPI_SUPERVISOR_PID', None)
     if windows:
+        environment.pop('COMPI_CONFIG_FILE', None)
         if not installed:
             environment['LOCALAPPDATA'] = str(profile)
+            environment.pop('COMPI_DATA_DIR', None)
+        environment['COMPI_PERF_LOG'] = '1'
         data = Path(environment['LOCALAPPDATA']) / 'Compi'
     else:
         data = profile / 'data'
@@ -133,10 +140,11 @@ if ($default.Count) { throw 'Installed cycle requires no running default daemon;
     log = (run_root / 'gui.log').open('wb')
 
     def run(*command, check=True, timeout=60):
-        result = subprocess.run([str(value) for value in command], env=environment,
-                                capture_output=True, text=True, timeout=timeout)
+        command = [str(value) for value in command]
         with (run_root / 'commands.log').open('a', encoding='utf8') as output:
-            output.write(json.dumps([str(value) for value in command]) + '\n' + result.stdout + result.stderr + '\n')
+            print(json.dumps(command), file=output, flush=True)
+            result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=timeout)
+            print(result.stdout + result.stderr, file=output)
         if check and result.returncode:
             raise RuntimeError(f'Command failed ({result.returncode}): {command}: {result.stderr}')
         return result
@@ -191,10 +199,12 @@ if ($owner -notlike 'S-1-*') { $owner=([Security.Principal.NTAccount]$owner).Tra
     for theme_path in (data / 'themes').rglob('*.json'):
         sentinels[theme_path] = theme_path.read_bytes()
 
-    def wait(description, condition, timeout=45):
+    def wait(description, condition, timeout=45, process=None):
         deadline = time.monotonic() + timeout
         last = None
         while time.monotonic() < deadline:
+            if process is not None and process.poll() is not None:
+                raise RuntimeError(f'GUI {process.pid} exited ({process.returncode}) before {description}')
             try:
                 value = condition()
                 if value:
@@ -205,10 +215,10 @@ if ($owner -notlike 'S-1-*') { $owner=([Security.Principal.NTAccount]$owner).Tra
         raise RuntimeError(f'Timed out: {description}; last error={last}')
 
     def workspace():
-        return json.loads(run(args.probe, '--existing', '--instance', instance, 'workspace').stdout)
+        return json.loads(run(args.probe, '--existing', '--instance', instance, 'workspace', timeout=10).stdout)
 
     def hosts():
-        return json.loads(run(driver, 'hosts', instance).stdout)
+        return json.loads(run(driver, 'hosts', instance, timeout=10).stdout)
 
     def identity(snapshot):
         return (snapshot['server_id'], snapshot['server_generation'],
@@ -221,9 +231,38 @@ if ($owner -notlike 'S-1-*') { $owner=([Security.Principal.NTAccount]$owner).Tra
         return value if len(value['surfaces']) == 1 and value['surfaces'][0]['attached'] and value['surfaces'][0]['status'] == 'running' else None
 
     def launch():
+        sample = f'{instance}-launch-{len(launched) + 1}'
+        environment['COMPI_PERF_SAMPLE'] = sample
         process = subprocess.Popen([str(gui), '--instance', instance], env=environment, stdout=log, stderr=log)
         launched.append(process)
-        return wait('test GUI attached to the original running shell', attached)
+        if not windows:
+            return wait('test GUI attached to the original running shell', attached, process=process)
+
+        # Don't open hundreds of named-pipe connections while the client initializes.
+        # A frame belongs to this launch only; require a live attachment separately.
+        startup = data / 'client-startup.log'
+        frame = re.compile(rf'sample={sample} .*metric=first_terminal_frame_ms ')
+
+        def first_frame():
+            return startup.is_file() and frame.search(startup.read_text(encoding='utf8'))
+
+        try:
+            wait(f'{sample} first terminal frame', first_frame, timeout=60, process=process)
+            return wait(f'{sample} attached to the original running shell', attached, timeout=10, process=process)
+        except (RuntimeError, OSError):
+            # Collect evidence before closing the window or stopping the owned daemon.
+            # A startup failure can precede registration as an update host.
+            for label, collect in (
+                ('startup log', lambda: shutil.copyfile(startup, run_root / f'{sample}-startup.log')),
+                ('window', lambda: capture_windows(sample, process.pid) if process.poll() is None else None),
+                ('workspace', lambda: (run_root / f'{sample}-workspace.json').write_text(
+                    json.dumps(workspace(), indent=2))),
+            ):
+                try:
+                    collect()
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                    print(f'{sample} could not collect {label}: {error}', file=sys.stderr)
+            raise
 
     def close_gui():
         current_hosts = hosts()
@@ -279,19 +318,21 @@ if ($owner -notlike 'S-1-*') { $owner=([Security.Principal.NTAccount]$owner).Tra
             if run('/bin/ps', '-p', str(pid), '-o', 'lstart=').stdout.strip() != original['CreationDate']:
                 raise RuntimeError('Update replaced the daemon process identity')
 
-    def capture_windows(label):
+    def capture_windows(label, pid=None):
         if not windows:
             return
-        current_hosts = hosts()
-        if len(current_hosts) != 1:
-            raise RuntimeError('Native capture requires one exactly-owned GUI host')
+        if pid is None:
+            current_hosts = hosts()
+            if len(current_hosts) != 1:
+                raise RuntimeError('Native capture requires one exactly-owned GUI host')
+            pid = current_hosts[0]['pid']
         image = str(run_root / (label + '.png')).replace("'", "''")
         script = f'''
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Drawing
 Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class UpdateSmokeWindow {{ [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r); public struct Rect {{ public int Left, Top, Right, Bottom; }} }}'
 [void][UpdateSmokeWindow]::SetProcessDPIAware()
-$window=(Get-Process -Id {current_hosts[0]['pid']}).MainWindowHandle
+$window=(Get-Process -Id {pid}).MainWindowHandle
 if ($window -eq [IntPtr]::Zero) {{ throw 'Owned GUI has no native window' }}
 [void][UpdateSmokeWindow]::SetForegroundWindow($window)
 Start-Sleep -Milliseconds 500
@@ -302,7 +343,7 @@ $graphics=[Drawing.Graphics]::FromImage($bitmap)
 try {{ $graphics.CopyFromScreen($rect.Left,$rect.Top,0,0,$bitmap.Size); $bitmap.Save('{image}',[Drawing.Imaging.ImageFormat]::Png) }}
 finally {{ $graphics.Dispose(); $bitmap.Dispose() }}
 '''
-        run('powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script)
+        run('powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script, timeout=15)
 
     def unchanged_install():
         if windows:
@@ -347,11 +388,13 @@ finally {{ $graphics.Dispose(); $bitmap.Dispose() }}
         initial = launch()
         daemon_identity = process_identity()
         close_gui()
+        launched[0].wait(timeout=10)
         command = f'work=$(mktemp -d /tmp/compi-cycle.{nonce}.XXXXXX); cd "$work"; export COMPI_SMOKE_MARKER={shlex.quote(nonce)}; trap \'cd /tmp; rmdir "$work"\' EXIT; i=0; while :; do printf "COMPI_CYCLE:%s:%s:%s:%08d\\n" "$$" "$COMPI_SMOKE_MARKER" "$PWD" "$i"; i=$((i+1)); sleep 0.1; done'
         run(driver, 'seed-shell', instance, command)
         before_output = wait('active shell output', inspect)
-        launch()
         original_identity = identity(initial)
+        if identity(launch()) != original_identity:
+            raise RuntimeError('Reopening the baseline GUI changed daemon or shell identity')
         bad = dict(signed)
         signature = bytearray(base64.b64decode(bad['signature'], validate=True))
         signature[0] ^= 1
@@ -558,19 +601,34 @@ throw 'Never observed the real installed replacement task before rollback'
         succeeded = True
         print(f'PASS {current}->{candidate["version"]}; exact hashes and readiness evidence: {run_root / "evidence.json"}')
     finally:
+        cleanup_errors = []
         try:
             if not windows and not driver.exists():
                 shutil.copy2(args.driver, driver)
-            close_gui()
-            run(args.probe, '--existing', '--instance', instance, 'shutdown', check=installed)
-            for process in launched:
+            if not succeeded:
+                close_gui()
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            cleanup_errors.append(f'GUI close: {error}')
+        try:
+            run(args.probe, '--existing', '--instance', instance, 'shutdown', check=installed, timeout=15)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            cleanup_errors.append(f'daemon shutdown: {error}')
+        for process in launched:
+            try:
                 process.wait(timeout=10)
-        finally:
-            log.close()
-            if driver.exists():
-                driver.unlink()
+            except subprocess.TimeoutExpired as error:
+                cleanup_errors.append(str(error))
+        log.close()
+        try:
+            driver.unlink(missing_ok=True)
+        except OSError as error:
+            cleanup_errors.append(f'driver removal: {error}')
+        if cleanup_errors:
+            print(f'Cleanup failed: {cleanup_errors}', file=sys.stderr)
+            if succeeded:
+                raise RuntimeError(f'Update smoke cleanup failed; diagnostics: {run_root}')
         if not succeeded:
-            print(f'FAILED; owned root retained, diagnostics: {run_root}', file=sys.stderr)
+            print(f'FAILED; diagnostics: {run_root}', file=sys.stderr)
 
 
 if __name__ == '__main__':

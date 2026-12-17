@@ -168,13 +168,8 @@ impl ChatHub {
                 }
             }
         }
-        Ok(self.get_or_start(
-            &mut lock(&self.chats),
-            content,
-            approval,
-            &picks,
-            surface.cloned(),
-        ))
+        let mut chats = self.accepting_chats()?;
+        Ok(self.get_or_start(&mut chats, content, approval, &picks, surface.cloned()))
     }
 
     /// Git ran without locking the workspace. Recheck the draft and commit its location
@@ -198,7 +193,7 @@ impl ChatHub {
         {
             return Err("The draft changed while Git was creating the worktree.".into());
         }
-        let mut chats = lock(&self.chats);
+        let mut chats = self.accepting_chats()?;
         let old = chats.get(&before.id).cloned();
         let mut inner = old.as_ref().map(|old| old.lock());
         if let Some(message) = inner.as_ref().and_then(|inner| inner.model_refusal()) {

@@ -1085,6 +1085,7 @@ pub(super) struct RowFrame {
     pub(super) colors: ThemeColors,
     /// Message text's size at the chat's text size, which headings step up from.
     pub(super) body_size: Pixels,
+    pub(super) scale_factor: f32,
     /// The terminal's font, for paths, commands and code.
     pub(super) mono: SharedString,
     /// The harness's mark, which sub-agents' lines lead with.
@@ -1391,7 +1392,7 @@ fn chat_text(view: &Entity<TextViewState>, tint: u32, frame: &RowFrame) -> AnyEl
     TextView::new(view)
         .selectable(true)
         .code_block_actions(frame.code_corner())
-        .style(message_style(frame))
+        .style(message_style(frame.body_size, frame.scale_factor))
         .text_size(ui_rems(UI_BODY_TEXT_SIZE))
         // The window's chrome is medium; reading text is regular, so bold and headings
         // stand out from it.
@@ -1403,11 +1404,21 @@ fn chat_text(view: &Entity<TextViewState>, tint: u32, frame: &RowFrame) -> AnyEl
 /// Messages' Markdown: headings a clear step above the body, and code that scales with
 /// the chat's text size like the rest and starts below its corner's language and Copy
 /// button, so they never cover the first line.
-fn message_style(frame: &RowFrame) -> TextViewStyle {
+fn message_style(body_size: Pixels, scale_factor: f32) -> TextViewStyle {
+    // Kit measures an unspecified cell inset as 12 px, but draws px_3 (0.75
+    // of the chat's scaled rem). Give both passes the same inset, snapped per
+    // side as GPUI lays it out, so even a fractional pixel can't cost a glyph.
+    let inset = 12.0 * f32::from(body_size) / UI_BODY_TEXT_SIZE;
+    let inset = px((inset * scale_factor).round() / scale_factor);
+    // Wrap long cells first, then scroll below the columns' readable widths.
+    let mut table = StyleRefinement::default();
+    table.overflow.x = Some(gpui::Overflow::Scroll);
     TextViewStyle {
-        heading_base_font_size: frame.body_size,
+        heading_base_font_size: body_size,
         ..TextViewStyle::default()
     }
+    .table(table)
+    .table_cell(StyleRefinement::default().px(inset).whitespace_normal())
     .paragraph_gap(gpui::rems(0.75))
     .heading_font_size(|level, body| {
         body * match level {
@@ -2566,7 +2577,7 @@ fn agent_result(agent: &ChatAgent, view: &Entity<TextViewState>, frame: &RowFram
             TextView::new(view)
                 .selectable(true)
                 .code_block_actions(frame.code_corner())
-                .style(message_style(frame))
+                .style(message_style(frame.body_size, frame.scale_factor))
                 .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(color(modal_text_color(
@@ -2794,6 +2805,33 @@ fn render_diff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_table_preserves_the_measured_word_width_at_chat_and_display_zoom() {
+        // Kit rounds the whole column up, but layout rounds each inset
+        // separately. At 17 px, two 13.6 px insets would take 28 px from
+        // a 122 px column and split a word that measured 94.375 px.
+        for (body, scale) in [(10.0, 1.25), (17.0, 1.0), (19.0, 1.5), (32.0, 2.0)] {
+            let style = message_style(px(body), scale);
+            let rem = px(DEFAULT_REM * body / UI_BODY_TEXT_SIZE);
+            let side = |padding| {
+                let Some(gpui::DefiniteLength::Absolute(length)) = padding else {
+                    panic!("Kit needs an explicit inset to measure a scaled cell");
+                };
+                f32::from(length.to_pixels(rem)) * scale
+            };
+            let left = side(style.table_cell.padding.left);
+            let right = side(style.table_cell.padding.right);
+            let expected = f32::from(gpui::rems(0.75).to_pixels(rem)) * scale;
+            assert!((left - expected).abs() <= 0.5 && (right - expected).abs() <= 0.5);
+            let word = 94.375;
+            let column = (word + left + right).ceil();
+            assert!(
+                column - left.round() - right.round() >= word,
+                "{body}@{scale}"
+            );
+        }
+    }
 
     #[test]
     fn a_tool_head_shows_the_first_line_of_a_title_with_line_breaks() {

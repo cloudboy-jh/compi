@@ -36,8 +36,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(windows)]
 use windows::Win32::Foundation::{
@@ -60,8 +60,8 @@ const REMOTE_IMAGE_STORE_BYTES: u64 = 512 * 1024 * 1024;
 const REMOTE_IMAGE_STORE_FILES: usize = 4096;
 const ACCEPT_RETRY_FIRST: Duration = Duration::from_millis(10);
 const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(1);
+const HANDLER_GRACE: Duration = Duration::from_secs(2);
 static NEXT_UPLOAD: AtomicU64 = AtomicU64::new(1);
-static UPLOAD_STORE_LOCK: Mutex<()> = Mutex::new(());
 
 struct ImageUpload {
     temporary: PathBuf,
@@ -174,6 +174,7 @@ fn ensure_daemon(instance: Option<&str>) -> Result<()> {
         command.arg("--instance").arg(instance);
     }
     command
+        .env_remove("COMPI_SUPERVISOR_PID")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_error));
@@ -316,13 +317,22 @@ fn finish_image_upload(mut upload: ImageUpload) -> Result<String> {
         .parent()
         .ok_or("image upload has no storage directory")?;
     let destination = root.join(format!("{}.{}", digest_hex(&actual), upload.extension));
-    let _store = UPLOAD_STORE_LOCK
-        .lock()
-        .map_err(|_| "remote image storage lock was poisoned")?;
+    // Named daemons can share the same data directory.
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(".store-lock"))?;
+    lock.lock()?;
     match std::fs::symlink_metadata(&destination) {
         Ok(_) => verify_image_file(&destination, upload.expected_bytes, &actual)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            ensure_upload_capacity(root, upload.expected_bytes)?;
+            ensure_upload_capacity(
+                root,
+                upload.expected_bytes,
+                REMOTE_IMAGE_STORE_FILES,
+                REMOTE_IMAGE_STORE_BYTES,
+            )?;
             match std::fs::hard_link(&upload.temporary, &destination) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -368,7 +378,12 @@ fn upload_directory() -> Result<PathBuf> {
     Ok(root)
 }
 
-fn ensure_upload_capacity(root: &Path, incoming: u64) -> Result<()> {
+fn ensure_upload_capacity(
+    root: &Path,
+    incoming: u64,
+    max_files: usize,
+    max_bytes: u64,
+) -> Result<()> {
     let mut used = 0_u64;
     let mut files = 0_usize;
     for entry in std::fs::read_dir(root)? {
@@ -384,14 +399,49 @@ fn ensure_upload_capacity(root: &Path, incoming: u64) -> Result<()> {
         files = files.saturating_add(1);
         used = used.saturating_add(metadata.len());
     }
-    if files >= REMOTE_IMAGE_STORE_FILES || used.saturating_add(incoming) > REMOTE_IMAGE_STORE_BYTES
-    {
-        return Err(format!(
-            "remote image storage is full ({REMOTE_IMAGE_STORE_BYTES} bytes or {REMOTE_IMAGE_STORE_FILES} files)"
-        )
-        .into());
+    if files < max_files && used.saturating_add(incoming) <= max_bytes {
+        return Ok(());
     }
-    Ok(())
+
+    // Only under pressure, evict the least recently uploaded content first.
+    // Count unrelated files against the limit but never remove them or active parts.
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some((digest, extension)) = name.split_once('.') else {
+            continue;
+        };
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || !supported_image_extension(extension)
+        {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        if metadata.is_file() {
+            candidates.push((metadata.modified()?, entry.path(), metadata.len()));
+        }
+    }
+    candidates.sort_unstable();
+    for (index, (_, _, bytes)) in candidates.iter().enumerate() {
+        files = files.saturating_sub(1);
+        used = used.saturating_sub(*bytes);
+        if files < max_files && used.saturating_add(incoming) <= max_bytes {
+            for (_, path, _) in &candidates[..=index] {
+                std::fs::remove_file(path)?;
+            }
+            return Ok(());
+        }
+    }
+    Err(format!("remote image storage is full ({max_bytes} bytes or {max_files} files)").into())
+}
+
+fn supported_image_extension(extension: &str) -> bool {
+    matches!(extension, "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp")
 }
 
 fn upload_extension(name: &str) -> Result<String> {
@@ -407,10 +457,7 @@ fn upload_extension(name: &str) -> Result<String> {
         .and_then(|extension| extension.to_str())
         .map(str::to_ascii_lowercase)
         .ok_or("image upload name requires a supported extension")?;
-    if !matches!(
-        extension.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
-    ) {
+    if !supported_image_extension(&extension) {
         return Err("supported image upload formats are PNG, JPEG, WebP, GIF and BMP".into());
     }
     Ok(extension)
@@ -421,7 +468,7 @@ fn verify_image_file(path: &Path, expected_bytes: u64, expected_sha256: &[u8; 32
     if !metadata.is_file() || metadata.len() != expected_bytes {
         return Err("existing remote image does not match the uploaded content".into());
     }
-    let mut file = File::open(path)?;
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 16 * 1024];
     loop {
@@ -435,6 +482,7 @@ fn verify_image_file(path: &Path, expected_bytes: u64, expected_sha256: &[u8; 32
     if &actual != expected_sha256 {
         return Err("existing remote image checksum does not match".into());
     }
+    file.set_modified(std::time::SystemTime::now())?;
     Ok(())
 }
 
@@ -506,6 +554,48 @@ fn warm_launches(manager: &SurfaceManager) {
         });
 }
 
+#[derive(Default)]
+struct Connections {
+    active: Mutex<HashMap<u64, ConnectionSink>>,
+    drained: Condvar,
+}
+
+impl Connections {
+    fn remove(&self, id: u64) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        active.remove(&id);
+        if active.is_empty() {
+            self.drained.notify_one();
+        }
+    }
+
+    // Disconnecting wakes pipe readers, but a request can still be blocked in a PTY
+    // write or an external command. Those must not hold up stopping the very processes
+    // they are waiting for. Give all handlers one shared grace period.
+    fn shutdown(&self, grace: Duration) {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for connection in active.values() {
+            connection.disconnect();
+        }
+        let (remaining, _) = self
+            .drained
+            .wait_timeout_while(active, grace, |active| !active.is_empty())
+            .unwrap_or_else(|error| error.into_inner());
+        if !remaining.is_empty() {
+            eprintln!(
+                "compi-daemon: {} requests still running at shutdown",
+                remaining.len()
+            );
+        }
+    }
+}
+
 pub fn run(instance: Option<&str>) -> Result<()> {
     let started_at = Instant::now();
     let names = identity::instance_names(instance)?;
@@ -543,8 +633,7 @@ pub fn run(instance: Option<&str>) -> Result<()> {
             }
         });
     }
-    let connections = Arc::new(Mutex::new(HashMap::<u64, ConnectionSink>::new()));
-    let handlers = Arc::new(Mutex::new(Vec::<JoinHandle<()>>::new()));
+    let connections = Arc::new(Connections::default());
     compi_protocol::perf::log_startup_metric("daemon_ready_ms", started_at.elapsed());
     let connection_ids = AtomicU64::new(1);
 
@@ -555,21 +644,12 @@ pub fn run(instance: Option<&str>) -> Result<()> {
         manager.clone(),
         stopping.clone(),
         connections.clone(),
-        handlers.clone(),
         &connection_ids,
     );
 
     stopping.store(true, Ordering::Release);
-    if let Ok(connections) = connections.lock() {
-        for connection in connections.values() {
-            connection.disconnect();
-        }
-    }
-    if let Ok(mut handlers) = handlers.lock() {
-        for handler in handlers.drain(..) {
-            let _ = handler.join();
-        }
-    }
+    connections.shutdown(HANDLER_GRACE);
+    crate::chat::hub().shutdown();
     let shutdown_reason = match &result {
         Ok(()) => "surface ended because the daemon stopped intentionally".to_owned(),
         Err(error) => format!("surface ended because the daemon failed: {error}"),
@@ -583,8 +663,7 @@ fn serve(
     #[cfg(windows)] security: &PipeSecurity,
     manager: Arc<SurfaceManager>,
     stopping: Arc<AtomicBool>,
-    connections: Arc<Mutex<HashMap<u64, ConnectionSink>>>,
-    handlers: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    connections: Arc<Connections>,
     connection_ids: &AtomicU64,
 ) -> Result<()> {
     #[cfg(windows)]
@@ -621,6 +700,7 @@ fn serve(
             }
         };
         connections
+            .active
             .lock()
             .map_err(|_| "connection registry lock was poisoned")?
             .insert(connection_id, sink.clone());
@@ -629,7 +709,7 @@ fn serve(
         let handler_stopping = stopping.clone();
         let handler_connections = connections.clone();
         let wake_pipe = names.pipe.clone();
-        let handler = thread::spawn(move || {
+        thread::spawn(move || {
             if let Err(error) = handle_connection(
                 connection,
                 sink.clone(),
@@ -641,15 +721,8 @@ fn serve(
             }
             handler_manager.unregister_client(connection_id);
             sink.disconnect();
-            if let Ok(mut connections) = handler_connections.lock() {
-                connections.remove(&connection_id);
-            }
+            handler_connections.remove(connection_id);
         });
-        let mut active_handlers = handlers
-            .lock()
-            .map_err(|_| "handler registry lock was poisoned")?;
-        reap_finished_handlers(&mut active_handlers);
-        active_handlers.push(handler);
         Ok(())
     })
 }
@@ -690,18 +763,6 @@ fn accept_connections<C>(
         serve(connection)?;
     }
     Ok(())
-}
-
-fn reap_finished_handlers(handlers: &mut Vec<JoinHandle<()>>) {
-    let mut index = 0;
-    while index < handlers.len() {
-        if handlers[index].is_finished() {
-            let handler = handlers.swap_remove(index);
-            let _ = handler.join();
-        } else {
-            index += 1;
-        }
-    }
 }
 
 fn handle_connection(
@@ -963,7 +1024,7 @@ fn handle_connection(
                             .ok()
                             .and_then(|workspace| crate::chat::chat_surface(&workspace, &chat.id));
                         let (state, events) =
-                            crate::chat::hub().watch(&chat, approval, picks, surface);
+                            crate::chat::hub().watch(&chat, approval, picks, surface)?;
                         sink.send_control(&ServerControl {
                             request_id: Some(request_id),
                             message: ServerMessage::ChatWatching {
@@ -1852,7 +1913,6 @@ fn handle_connection(
                         request_id: Some(request_id),
                         message: ServerMessage::DaemonStopping,
                     })?;
-                    thread::sleep(Duration::from_millis(25));
                     stopping.store(true, Ordering::Release);
                     let _ = pipe::connect(wake_pipe, Duration::from_millis(250));
                     break;
@@ -2387,6 +2447,48 @@ fn raise_open_file_limit() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_uploads_evict_oldest_managed_images_only_when_needed() {
+        let root = std::env::temp_dir().join(format!("compi-upload-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let old = root.join(format!("{}.png", "a".repeat(64)));
+        let new = root.join(format!("{}.jpeg", "b".repeat(64)));
+        let other = root.join("keep.png");
+        let part = root.join(".upload-a-b.part");
+        for path in [&old, &new, &other, &part] {
+            std::fs::write(path, b"1234").unwrap();
+        }
+        File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        ensure_upload_capacity(&root, 4, 4, 16).unwrap();
+        assert!(old.exists());
+        ensure_upload_capacity(&root, 4, 3, 16).unwrap();
+        assert!(!old.exists() && new.exists());
+        ensure_upload_capacity(&root, 9, 3, 16).unwrap();
+        assert!(!new.exists());
+        assert!(ensure_upload_capacity(&root, 13, 3, 16).is_err());
+        assert!(other.exists() && part.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_disconnects_a_client_even_if_its_request_cannot_finish() {
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let file = File::from(std::os::fd::OwnedFd::from(server));
+        let sink = ConnectionSink::new(1, Arc::new(file)).unwrap();
+        let connections = Connections::default();
+        connections.active.lock().unwrap().insert(1, sink.clone());
+        connections.shutdown(Duration::ZERO);
+        assert!(!sink.is_alive());
+        client.set_nonblocking(true).unwrap();
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    }
 
     #[test]
     fn accept_failures_are_retried_until_a_deliberate_stop() {

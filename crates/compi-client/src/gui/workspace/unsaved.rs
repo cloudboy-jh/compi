@@ -341,12 +341,20 @@ impl CloseScope {
     }
 }
 
-/// The content panes of `layout`.
+/// Include terminals: the same close scope blocks input until the daemon replies.
 fn layout_panes(layout: &LayoutNode, panes: &mut Vec<PaneId>) {
-    content_leaves(layout, &mut |pane_id, _| panes.push(pane_id.clone()));
+    match layout {
+        LayoutNode::Split { first, second, .. } => {
+            layout_panes(first, panes);
+            layout_panes(second, panes);
+        }
+        LayoutNode::Pane { pane_id, .. } | LayoutNode::Content { pane_id, .. } => {
+            panes.push(pane_id.clone());
+        }
+    }
 }
 
-/// The content panes in tab `tab_id`.
+/// The panes in tab `tab_id`.
 pub(super) fn tab_panes(workspace: &WorkspaceSnapshot, tab_id: &TabId) -> Vec<PaneId> {
     let mut panes = Vec::new();
     for tab in workspace
@@ -1011,6 +1019,15 @@ mod tests {
                 .collect()
         };
         let removing = |mutation| CloseScope::Panes(removed_panes(&workspace, &mutation));
+        assert_eq!(
+            removed_panes(
+                &workspace,
+                &WorkspaceMutation::RemoveTab {
+                    tab_id: TabId::new("split"),
+                },
+            ),
+            [PaneId::new("terminal"), PaneId::new("left")]
+        );
         assert_eq!(
             affected(CloseScope::File {
                 pane_id: PaneId::new("left"),

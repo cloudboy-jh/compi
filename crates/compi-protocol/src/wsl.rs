@@ -85,7 +85,10 @@ pub fn resolve_launch(
     working_directory: Option<&str>,
     requested_distribution: Option<&str>,
 ) -> Result<WslLaunch> {
-    let distribution = match requested_distribution {
+    // A split from PowerShell can name the distribution in its UNC directory.
+    // Resolve it there rather than asking the default distribution's wslpath.
+    let share = working_directory.and_then(wsl_share);
+    let distribution = match requested_distribution.or_else(|| share.map(|(name, _)| name)) {
         Some(name) => selected_wsl2_distribution(name)?,
         None => native_default_distribution().unwrap_or_else(default_wsl2_distribution)?,
     };
@@ -103,7 +106,16 @@ pub fn resolve_launch(
 
     let windows_path = Path::new(requested).is_absolute() && !requested.starts_with('/');
     let root = drive_root(&distribution.name);
-    let resolved_wsl_path = if requested.starts_with('/') {
+    let resolved_wsl_path = if let Some((name, tail)) = share {
+        if !distribution.name.eq_ignore_ascii_case(name) {
+            return Err(format!(
+                "working directory is in WSL distribution {name}, not {}",
+                distribution.name
+            )
+            .into());
+        }
+        tail.replace('\\', "/")
+    } else if requested.starts_with('/') {
         requested.to_owned()
     } else if windows_path {
         linux_path(
@@ -667,6 +679,16 @@ fn normalize_windows_path(path: &Path) -> String {
         .to_lowercase()
 }
 
+/// The distribution and rooted tail of a WSL share, including the share root itself.
+fn wsl_share(path: &str) -> Option<(&str, &str)> {
+    let (host, share) = path.strip_prefix(r"\\")?.split_once('\\')?;
+    if !host.eq_ignore_ascii_case("wsl.localhost") && !host.eq_ignore_ascii_case("wsl$") {
+        return None;
+    }
+    let (name, tail) = share.split_at(share.find(['\\', '/']).unwrap_or(share.len()));
+    (!name.is_empty()).then_some((name, if tail.is_empty() { "/" } else { tail }))
+}
+
 /// The folder a WSL shell starts in: `requested`, else your Windows `home`, where a
 /// PowerShell shell starts too; `None`, the Linux home, without either. A PowerShell
 /// pane reports `C:\x` as `/C:/x`.
@@ -703,6 +725,17 @@ fn decode_wsl_output(output: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wsl_share_inherits_the_distribution_and_rooted_folder() {
+        assert_eq!(
+            wsl_share(r"\\WSL.localhost\My Distro\home\project files"),
+            Some(("My Distro", r"\home\project files"))
+        );
+        assert_eq!(wsl_share(r"\\wsl$\Ubuntu"), Some(("Ubuntu", "/")));
+        assert_eq!(wsl_share(r"\\wsl.localhost\\tmp"), None);
+        assert_eq!(wsl_share(r"\\server\share\folder"), None);
+    }
 
     #[test]
     fn a_shell_given_no_folder_starts_in_the_windows_home() {

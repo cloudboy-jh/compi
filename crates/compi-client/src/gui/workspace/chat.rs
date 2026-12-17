@@ -137,6 +137,8 @@ enum Repo {
         truncated: bool,
     },
     None,
+    /// A failed status read doesn't tell us whether a checkout is possible.
+    Failed(SharedString),
 }
 
 /// Why Open in diff cannot act in a chat whose folder stands as `repo`.
@@ -145,7 +147,15 @@ fn diff_refusal(repo: &Repo) -> Option<&'static str> {
         Repo::At { .. } => None,
         Repo::Reading => Some("Checking for a Git repository"),
         Repo::None => Some("The chat's folder is not in a Git repository"),
+        Repo::Failed(_) => Some("Could not read the Git repository"),
     }
+}
+
+/// A worktree handoff keeps the chat ID. Its workspace update and watcher
+/// reset travel independently; never copy a session across that boundary.
+/// A branch rename in the same checkout is the update we want to keep.
+fn same_checkout(chat: &ChatContent, state: &ChatState) -> bool {
+    chat.worktree.as_ref().map(|tree| &tree.repo) == state.worktree.as_ref().map(|tree| &tree.repo)
 }
 
 /// How many files `listing` has changes in: each path once, staged or not, leaving out
@@ -221,7 +231,7 @@ fn queued_pending(pending: &[Pending], was: &[ChatQueued], now: &[ChatQueued]) -
 
 /// The pending prompts a whole new state settles, in order: those its transcript holds
 /// past the entries there were when each was sent, each entry one prompt; those its queue
-/// holds; and those the daemon accepted, which the whole state no longer owes an entry.
+/// holds; and those the daemon accepted, except while starting a new agent.
 fn settled_pending(pending: &[Pending], state: &ChatState) -> Vec<usize> {
     let mut settled = vec![false; pending.len()];
     let mut claim = |text: &str, files: &[String], images: &[String], at: Option<usize>| {
@@ -247,8 +257,12 @@ fn settled_pending(pending: &[Pending], state: &ChatState) -> Vec<usize> {
     for item in &state.queued {
         claim(&item.text, &item.files, &item.images, None);
     }
+    // The worktree agent's Reset can arrive after the handoff was accepted
+    // but before its first entry. The opening prompt is not in the queue.
+    let opening =
+        !state.thread && state.entries.is_empty() && matches!(state.status, ChatStatus::Starting);
     (0..pending.len())
-        .filter(|&at| settled[at] || pending[at].accepted)
+        .filter(|&at| settled[at] || (pending[at].accepted && !opening))
         .collect()
 }
 
@@ -1484,9 +1498,7 @@ impl CompiApp {
             let Some(state) = model
                 .state
                 .as_ref()
-                // A same-ID worktree move can arrive before its watcher's Reset.
-                // Never write the old draft's harness session into the new checkout.
-                .filter(|state| state.thread || chat.worktree.is_none())
+                .filter(|state| same_checkout(chat, state))
             else {
                 continue;
             };
@@ -1707,7 +1719,8 @@ impl CompiApp {
                             top: listing.repo,
                             branch: listing.branch,
                         },
-                        Ok(None) | Err(_) => Repo::None,
+                        Ok(None) => Repo::None,
+                        Err(error) => Repo::Failed(error.to_string().into()),
                     };
                     cx.notify();
                 }
@@ -3242,6 +3255,7 @@ impl CompiApp {
             chat: chat.into(),
             colors: *self.colors(),
             body_size: self.chat_body_size(),
+            scale_factor: window.scale_factor(),
             mono: self.typography.font.family.clone(),
             mark: harness_mark(harness),
             permission: state.permission.clone(),
@@ -3372,6 +3386,55 @@ mod tests {
         assert_eq!(queued_pending(&sent, &was, &now), vec![0]);
         let both = [queued(8, "and this"), queued(9, "steer this")];
         assert_eq!(queued_pending(&sent, &[], &both), vec![0, 1]);
+    }
+
+    #[test]
+    fn worktree_reset_keeps_the_accepted_opening_prompt_until_its_entry_arrives() {
+        let mut sent = pending("first", 1, 0);
+        sent.accepted = true;
+        let sent = [sent];
+        let mut state = ChatState {
+            worktree: Some(ChatWorktree {
+                repo: "/repo".into(),
+                branch: "compi/abcdef".into(),
+            }),
+            ..ChatState::default()
+        };
+        assert!(settled_pending(&sent, &state).is_empty());
+        state.entries.push(prompt("first"));
+        assert_eq!(settled_pending(&sent, &state), [0]);
+    }
+
+    #[test]
+    fn worktree_session_and_rename_sync_only_after_both_sides_move() {
+        let mut chat = crate::chat::new_chat(
+            ChatHarness::Omp,
+            ContentEnvironment::Host,
+            "/repo".into(),
+            None,
+        );
+        let old = ChatState {
+            session: Some("original".into()),
+            ..ChatState::default()
+        };
+        let moved = ChatState {
+            worktree: Some(ChatWorktree {
+                repo: "/repo".into(),
+                branch: "compi/fix".into(),
+            }),
+            session: Some("in-worktree".into()),
+            ..ChatState::default()
+        };
+        assert!(!same_checkout(&chat, &moved));
+        chat.folder = "/trees/abcdef".into();
+        chat.worktree = Some(ChatWorktree {
+            repo: "/repo".into(),
+            branch: "compi/abcdef".into(),
+        });
+        assert!(!same_checkout(&chat, &old));
+        // A watcher receives the first entry and rename incrementally, not
+        // another whole state with `thread` set.
+        assert!(same_checkout(&chat, &moved));
     }
 
     #[test]

@@ -82,6 +82,9 @@ type SavedCommits = HashMap<String, (u64, Arc<[CommitSpan]>)>;
 #[derive(Default)]
 pub struct ChatHub {
     chats: Mutex<HashMap<String, Arc<Chat>>>,
+    /// Set under `chats` so a request still resolving a draft cannot start an agent
+    /// after the last chat has ended.
+    stopping: OnceLock<()>,
     /// First sends for one draft cannot create competing worktrees.
     handoffs: Mutex<std::collections::HashSet<String>>,
     status: ChatStatusHub,
@@ -105,6 +108,28 @@ impl ChatHub {
         self.threads.open(instance);
     }
 
+    fn accepting_chats(&self) -> Result<MutexGuard<'_, HashMap<String, Arc<Chat>>>, String> {
+        let chats = lock(&self.chats);
+        if self.stopping.get().is_some() {
+            return Err("daemon is stopping".into());
+        }
+        Ok(chats)
+    }
+
+    /// Finish open turns before flushing. The last streamed text may exist only in
+    /// memory, and a pane closed just before shutdown can still have a queued save.
+    pub(crate) fn shutdown(&self) {
+        let mut chats = lock(&self.chats);
+        let _ = self.stopping.set(());
+        for (_, chat) in chats.drain() {
+            if let Some(record) = chat.end(EndReason::Shutdown) {
+                self.threads.save(record);
+            }
+        }
+        drop(chats);
+        self.threads.flush();
+    }
+
     /// The chat's whole state and a receiver of its later changes, starting the chat if it
     /// is not running: on its saved thread, its session resumed, when there is one.
     /// `approval` applies from the harness's next start, this one when it starts it; so
@@ -116,8 +141,8 @@ impl ChatHub {
         approval: ChatApproval,
         picks: ChatPicks,
         surface: Option<SurfaceId>,
-    ) -> (ChatState, mpsc::Receiver<ChatEvent>) {
-        let mut chats = lock(&self.chats);
+    ) -> Result<(ChatState, mpsc::Receiver<ChatEvent>), String> {
+        let mut chats = self.accepting_chats()?;
         let chat = self.get_or_start(&mut chats, content, approval, &picks, surface.clone());
         let mut inner = chat.lock();
         drop(chats);
@@ -126,7 +151,7 @@ impl ChatHub {
         inner.show_on(surface);
         let (sender, receiver) = mpsc::channel();
         inner.watchers.push(sender);
-        (fit(inner.state.clone(), WATCH_STATE_BYTES), receiver)
+        Ok((fit(inner.state.clone(), WATCH_STATE_BYTES), receiver))
     }
 
     fn get_or_start(
@@ -338,7 +363,10 @@ impl ChatHub {
     /// Chat `id`'s worktree branch `from` was renamed `to`: its state shows it and its
     /// thread keeps it, also when the chat ended meanwhile.
     fn branch_renamed(&self, id: &str, from: &str, to: String) {
-        if let Ok(chat) = self.get(id) {
+        let Ok(chats) = self.accepting_chats() else {
+            return;
+        };
+        if let Some(chat) = chats.get(id) {
             let mut inner = chat.lock();
             if !inner.closed {
                 inner.branch_renamed(from, to);
@@ -430,7 +458,7 @@ impl ChatHub {
         for (id, chat) in ended {
             if chats.get(&id).is_some_and(|kept| Arc::ptr_eq(kept, &chat)) {
                 chats.remove(&id);
-                if let Some(record) = chat.end() {
+                if let Some(record) = chat.end(EndReason::PaneClosed) {
                     self.threads.save(record);
                 }
             }
@@ -543,7 +571,8 @@ impl ChatHub {
         if held_chats(workspace).contains_key(id) {
             return Err("Close its pane first".into());
         }
-        let running = lock(&self.chats).remove(id);
+        let mut chats = self.accepting_chats()?;
+        let running = chats.remove(id);
         if running.is_none() && !self.threads.contains(id) {
             return Err(format!("there is no thread {id}"));
         }
@@ -1119,12 +1148,31 @@ impl Drop for Locked<'_> {
     }
 }
 
+enum EndReason {
+    PaneClosed,
+    Shutdown,
+}
+
 struct Agent {
     child: Child,
     input: ChildStdin,
-    stderr: Arc<Mutex<String>>,
     #[cfg(windows)]
     _job: Option<std::os::windows::io::OwnedHandle>,
+}
+
+fn spawn_agent(
+    command: &mut std::process::Command,
+    harness: ChatHarness,
+) -> std::io::Result<Child> {
+    if harness == ChatHarness::OpenCode {
+        // The npm launcher may start the actual server as a child.
+        crate::process_tree::isolate(command);
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
 }
 
 /// How much of an answer a sign-in takes: a pasted redirect page fits.
@@ -1183,6 +1231,9 @@ impl Chat {
     /// and, at the same time, the agent's own approval setting when it does not read it
     /// itself (OMP).
     fn spawn(self: &Arc<Self>, inner: &mut Inner) {
+        if inner.closed {
+            return;
+        }
         inner.generation += 1;
         inner.initialized = false;
         inner.providers_due = true;
@@ -1248,11 +1299,7 @@ impl Chat {
         })
         .and_then(|(mut command, started)| {
             inner.started = started;
-            command
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
+            spawn_agent(&mut command, self.content.harness)
                 .map_err(|error| self.spawn_error(&error))
         }) {
             Ok(child) => child,
@@ -1276,15 +1323,14 @@ impl Chat {
                 .spawn(move || keep_tail(errors, &stderr));
         }
         {
-            let (chat, tail) = (self.clone(), stderr.clone());
+            let chat = self.clone();
             let _ = thread::Builder::new()
                 .name("compi-chat".into())
-                .spawn(move || chat.read(output, generation, tail));
+                .spawn(move || chat.read(output, generation, stderr));
         }
         inner.agent = Some(Agent {
             child,
             input,
-            stderr,
             #[cfg(windows)]
             _job: job,
         });
@@ -1343,15 +1389,16 @@ impl Chat {
                 self.check_providers();
             }
         }
-        let mut inner = self.lock();
-        if inner.closed || inner.generation != generation {
-            return;
-        }
-        let Some(mut agent) = inner.agent.take() else {
+        let Some((mut inner, code)) = self.wait_for_exit(|inner| {
+            if inner.closed || inner.generation != generation {
+                return None;
+            }
+            Some(&mut inner.agent.as_mut()?.child)
+        }) else {
             return;
         };
-        let code = agent.child.wait().ok().and_then(|status| status.code());
-        let tail = lock(&agent.stderr).trim().to_owned();
+        inner.agent.take();
+        let tail = lock(&tail).trim().to_owned();
         let message = if code == Some(127) {
             not_installed(&self.content)
         } else {
@@ -1371,6 +1418,24 @@ impl Chat {
         inner.emit(ChatEvent::Status {
             status: ChatStatus::Failed { message },
         });
+    }
+
+    // EOF need not mean the process exited. Leave the child accessible to stop()
+    // instead of holding the chat lock across wait(), including during shutdown.
+    fn wait_for_exit(
+        &self,
+        child: impl Fn(&mut Inner) -> Option<&mut Child>,
+    ) -> Option<(Locked<'_>, Option<i32>)> {
+        loop {
+            let mut inner = self.lock();
+            match child(&mut inner)?.try_wait() {
+                Ok(None) => {
+                    drop(inner);
+                    thread::sleep(Duration::from_millis(20));
+                }
+                result => return Some((inner, result.ok().flatten().and_then(|exit| exit.code()))),
+            }
+        }
     }
 
     /// Whether the harness takes a prompt now: it waits for one, and has a session to
@@ -1772,15 +1837,20 @@ impl Chat {
                 inner.sign_in_said(signal);
             }
         }
-        let mut inner = self.lock();
-        let Some(SignIn {
-            way: SignInRun::Program { mut child, .. },
-            ..
-        }) = inner.sign_in.take_if(|sign_in| sign_in.run == run)
-        else {
+        let Some((mut inner, code)) = self.wait_for_exit(|inner| {
+            let sign_in = inner
+                .sign_in
+                .as_mut()
+                .filter(|sign_in| sign_in.run == run)?;
+            let SignInRun::Program { child, input, .. } = &mut sign_in.way else {
+                return None;
+            };
+            input.take();
+            Some(child)
+        }) else {
             return;
         };
-        let code = child.wait().ok().and_then(|status| status.code());
+        inner.sign_in.take();
         let tail = lock(stderr).clone();
         let ended = login::ended(
             inner.state.login.as_ref().map(|login| &login.step),
@@ -1907,13 +1977,12 @@ impl Chat {
         }
     }
 
-    /// Ends the chat once no pane or view holds it: a running turn is cancelled and ends
-    /// as a restart ends it, the harness stops and its status goes. Returns its thread to
-    /// save one last time, when it has one.
-    fn end(&self) -> Option<ThreadRecord> {
+    /// End a running turn and return the final transcript, if the chat has one.
+    fn end(&self, reason: EndReason) -> Option<ThreadRecord> {
         let mut inner = self.lock();
         let working = inner.state.working();
-        if working {
+        // Don't write another request to a possibly stalled agent during shutdown.
+        if working && matches!(reason, EndReason::PaneClosed) {
             (inner.driver.wire().interrupt)(&mut inner);
         }
         inner.stop();
@@ -2733,6 +2802,14 @@ impl Inner {
         }) = self.agent.take()
         {
             drop(input);
+            // `opencode serve` does not exit on stdin EOF. A detached grace timer
+            // dies with the daemon, including for a pane closed just before exit.
+            #[cfg(unix)]
+            if matches!(self.driver, Driver::OpenCode(_)) {
+                crate::process_tree::Tree::of(&child).kill(&mut child);
+                let _ = child.wait();
+                return;
+            }
             let _ = thread::Builder::new()
                 .name("compi-chat-stop".into())
                 .spawn(move || {
@@ -4301,7 +4378,6 @@ mod tests {
         chat.lock().agent = Some(Agent {
             input: child.stdin.take().unwrap(),
             child,
-            stderr: Arc::default(),
         });
         let hub = ChatHub::default();
         lock(&hub.chats).insert(id.into(), chat.clone());
@@ -4660,6 +4736,109 @@ mod tests {
             agents: Vec::new(),
             waits_on_agents: false,
         }))
+    }
+
+    #[test]
+    fn shutdown_flushes_the_live_turn_and_pending_deletes_without_saving_drafts() {
+        let folder =
+            std::env::temp_dir().join(format!("compi-threads-shutdown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let hub = ChatHub {
+            threads: Arc::new(ThreadStore::at(folder.clone())),
+            ..ChatHub::default()
+        };
+        let live = provider_chat("chat-live");
+        let draft = provider_chat("chat-draft");
+        {
+            let mut inner = lock(&live.inner);
+            inner.start_prompt(text_prompt("start"));
+            inner.state.entries.push(ChatEntry::Agent {
+                text: "still streaming".into(),
+            });
+            inner.state.entries.push(running_tool("unanswered"));
+        }
+        lock(&hub.chats).insert(live.content.id.clone(), live);
+        lock(&hub.chats).insert(draft.content.id.clone(), draft.clone());
+        hub.threads.save(ThreadRecord::new(
+            thread_chat("chat-deleted"),
+            None,
+            10,
+            20,
+            Vec::new(),
+        ));
+        hub.threads.flush();
+        hub.threads.delete("chat-deleted");
+        hub.shutdown();
+
+        // Read the files independently, never the writer's in-memory queue.
+        let reopened = ThreadStore::at(folder.clone());
+        let saved = reopened.load("chat-live").unwrap();
+        assert!(matches!(
+            saved.entries.as_slice(),
+            [
+                ChatEntry::User { ended_ms: Some(_), .. },
+                ChatEntry::Agent { text },
+                ChatEntry::Tool(tool),
+            ] if text == "still streaming" && tool.status == ChatToolStatus::Stopped
+        ));
+        assert!(reopened.load("chat-draft").is_none());
+        assert!(reopened.load("chat-deleted").is_none());
+        let watched = hub.watch(
+            &draft.content,
+            ChatApproval::Harness,
+            ChatPicks::default(),
+            None,
+        );
+        assert!(watched.is_err());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_reaps_opencode_and_stops_the_server_beneath_its_launcher() {
+        use std::os::fd::AsRawFd;
+        // Like an npm launcher and its server, neither exits on stdin EOF. The
+        // descendant keeps stdout open until the entire group has been stopped.
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "sleep 15 & echo ready; wait"]);
+        let mut child = spawn_agent(&mut command, ChatHarness::OpenCode).unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut ready = String::new();
+        output.read_line(&mut ready).unwrap();
+        assert_eq!(ready, "ready\n");
+        let content = ChatContent {
+            harness: ChatHarness::OpenCode,
+            ..thread_chat("chat-server")
+        };
+        let hub = ChatHub::default();
+        let chat = Arc::new(Chat {
+            inner: Mutex::new(Inner {
+                driver: Driver::new(content.harness),
+                agent: Some(Agent {
+                    input: child.stdin.take().unwrap(),
+                    child,
+                }),
+                ..Inner::default()
+            }),
+            instance: None,
+            content,
+        });
+        lock(&hub.chats).insert(chat.content.id.clone(), chat);
+        hub.shutdown();
+
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        let mut pipe = libc::pollfd {
+            fd: output.get_ref().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut pipe, 1, 2_000) }, 1);
+        assert_eq!(output.read(&mut [0]).unwrap(), 0);
     }
 
     #[test]

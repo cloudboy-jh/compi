@@ -7,6 +7,7 @@ use std::mem::{size_of, size_of_val};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::sync::{Arc, Weak};
 use windows::Win32::Foundation::{
     FreeLibrary, HANDLE, HMODULE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
@@ -153,7 +154,7 @@ impl Drop for Pseudoconsole {
 pub struct ConptySession {
     hpc: Option<Pseudoconsole>,
     process: OwnedHandle,
-    job: OwnedHandle,
+    job: Arc<OwnedHandle>,
     input: Option<File>,
     output: Option<File>,
 }
@@ -205,7 +206,7 @@ impl ConptySession {
             Ok(Self {
                 hpc: Some(hpc),
                 process,
-                job,
+                job: Arc::new(job),
                 input: Some(File::from(host_input)),
                 output: Some(File::from(host_output)),
             })
@@ -221,8 +222,9 @@ impl ConptySession {
         Ok((input, output))
     }
 
-    pub fn job(&self) -> Result<OwnedHandle> {
-        Ok(self.job.try_clone()?)
+    /// Monitor may borrow the job for a lookup, not keep it alive with an exited pane.
+    pub(crate) fn job(&self) -> Weak<OwnedHandle> {
+        Arc::downgrade(&self.job)
     }
 
     pub fn resize_owned(&self, cols: i16, rows: i16) -> Result<()> {
@@ -468,7 +470,10 @@ mod tests {
     use std::io::Read;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+    use windows::Win32::System::JobObjects::IsProcessInJob;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    };
 
     /// The runtime loads only from beside the executable, and since Cargo 1.100 a test
     /// runs from its own unit folder, which the build script can't name.
@@ -507,6 +512,7 @@ mod tests {
         };
         stage_runtime_beside_test();
         let mut pty = ConptySession::spawn(&launch, 80, 24).unwrap();
+        let monitor = pty.job();
         let (input, mut output) = pty.take_io().unwrap();
         let (sender, receiver) = mpsc::channel();
         let reader = std::thread::spawn(move || {
@@ -535,13 +541,27 @@ mod tests {
                 && let Some((pid, _)) = rest.split_once("_END")
                 && let Ok(pid) = pid.parse::<u32>()
             {
-                break unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
+                let access = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+                break unsafe { OpenProcess(access, false, pid) }
                     .map(|handle| unsafe { OwnedHandle::from_raw_handle(handle.0) })
                     .unwrap();
             }
         };
         while pty.wait(50).unwrap().is_none() {
             assert!(Instant::now() < deadline, "launcher did not exit");
+        }
+        {
+            let job = monitor.upgrade().unwrap();
+            let mut inside = windows::core::BOOL(0);
+            unsafe {
+                IsProcessInJob(
+                    HANDLE(descendant.as_raw_handle()),
+                    Some(HANDLE(job.as_raw_handle())),
+                    &mut inside,
+                )
+            }
+            .unwrap();
+            assert!(inside.as_bool(), "Monitor lost the launcher's descendant");
         }
         assert_eq!(
             unsafe { WaitForSingleObject(HANDLE(descendant.as_raw_handle()), 0) },
@@ -555,5 +575,10 @@ mod tests {
         pty.close_pseudoconsole();
         drop(input);
         reader.join().unwrap();
+        drop(pty);
+        assert!(
+            monitor.upgrade().is_none(),
+            "retained pane kept a job alive"
+        );
     }
 }

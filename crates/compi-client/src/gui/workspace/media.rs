@@ -451,6 +451,7 @@ impl CompiApp {
                 && view.surface_id == origin.surface_id
                 && view.lifetime == origin.lifetime
                 && view.state == ConnectionState::Attached
+                && !view.closing
                 && !view.stop.load(Ordering::Acquire)
         });
         let Some(view) = view else {

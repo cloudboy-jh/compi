@@ -70,6 +70,7 @@ pub struct Surface {
     trace: Mutex<Option<TerminalTraceRecorder>>,
     pending_latency: Mutex<VecDeque<PendingLatency>>,
     commands: SyncSender<SurfaceCommand>,
+    shutdown: AtomicBool,
     worker: Mutex<Option<JoinHandle<()>>>,
     worker_finished: AtomicBool,
     pending_cleanup: Mutex<Option<PtySession>>,
@@ -81,9 +82,9 @@ pub struct Surface {
     /// The PTY's session, which every process of the terminal is in unless it left.
     #[cfg(unix)]
     session_id: libc::pid_t,
-    /// Monitor's job handle, released after the terminal's process cleanup succeeds.
+    /// The worker (or a pending cleanup retry) owns the job, not the retained screen.
     #[cfg(windows)]
-    job: Mutex<Option<OwnedHandle>>,
+    job: Weak<OwnedHandle>,
     #[cfg(unix)]
     metadata_fd: std::fs::File,
     program_status: Arc<ProgramStatusHub>,
@@ -117,6 +118,23 @@ enum SurfaceCommand {
     Kill {
         for_removal: bool,
     },
+}
+
+impl SurfaceCommand {
+    // Shutdown must reach the worker even if resizes have filled every queue slot.
+    fn next(
+        commands: &Receiver<Self>,
+        shutdown: &AtomicBool,
+        terminating: bool,
+    ) -> std::result::Result<Self, TryRecvError> {
+        if !shutdown.load(Ordering::Acquire) {
+            return commands.try_recv();
+        }
+        if terminating {
+            return Err(TryRecvError::Empty);
+        }
+        Ok(Self::Kill { for_removal: false })
+    }
 }
 
 #[derive(Clone)]
@@ -470,9 +488,15 @@ impl SurfaceManager {
             product_version: env!("CARGO_PKG_VERSION").into(),
             protocol_version: compi_protocol::PROTOCOL_VERSION,
             daemon_pid: std::process::id(),
-            supervisor_pid: std::env::var("COMPI_SUPERVISOR_PID")
-                .ok()
-                .and_then(|pid| pid.parse().ok()),
+            // Only the default Windows daemon is launched by --supervise. A named
+            // instance can inherit the variable from a shell of that other daemon.
+            supervisor_pid: if cfg!(windows) && self.instance.is_none() {
+                std::env::var("COMPI_SUPERVISOR_PID")
+                    .ok()
+                    .and_then(|pid| pid.parse().ok())
+            } else {
+                None
+            },
             daemon_executable: self
                 .daemon_executable
                 .as_ref()
@@ -592,7 +616,12 @@ impl SurfaceManager {
             .map(|surfaces| surfaces.values().cloned().collect())
             .unwrap_or_default();
         for surface in &surfaces {
-            let _ = surface.kill(false);
+            if let Err(error) = surface.kill(false) {
+                eprintln!(
+                    "compi-daemon: could not stop surface {}: {error}",
+                    surface.id.as_str()
+                );
+            }
         }
         for surface in surfaces {
             surface.join();
@@ -684,8 +713,6 @@ impl Surface {
         }
         #[cfg(unix)]
         let session_id = pty.session_id();
-        #[cfg(windows)]
-        let job = pty.job()?;
         #[cfg(unix)]
         let metadata_fd = pty.metadata_fd()?;
         let (input, mut output) = pty.take_io()?;
@@ -747,6 +774,7 @@ impl Surface {
             trace: Mutex::new(trace),
             pending_latency: Mutex::new(VecDeque::new()),
             commands: command_sender,
+            shutdown: AtomicBool::new(false),
             worker: Mutex::new(None),
             worker_finished: AtomicBool::new(false),
             pending_cleanup: Mutex::new(None),
@@ -758,7 +786,7 @@ impl Surface {
             #[cfg(unix)]
             session_id,
             #[cfg(windows)]
-            job: Mutex::new(Some(job)),
+            job: pty.job(),
             #[cfg(unix)]
             metadata_fd,
             program_status,
@@ -935,7 +963,8 @@ impl Surface {
         let mut removal_requested = false;
         let exit_code = 'running: loop {
             loop {
-                match commands.try_recv() {
+                let terminating = termination_deadline.is_some();
+                match SurfaceCommand::next(&commands, &self.shutdown, terminating) {
                     Ok(SurfaceCommand::Resize {
                         cols,
                         rows,
@@ -1020,7 +1049,11 @@ impl Surface {
         };
 
         let cleanup_failed = match pty.close() {
-            Ok(()) => false,
+            Ok(()) => {
+                // Release the process and job before clients can observe Exited.
+                drop(pty);
+                false
+            }
             Err(error) => {
                 failure = Some(format!("PTY descendant cleanup failed: {error}"));
                 if let Ok(mut pending) = self.pending_cleanup.lock() {
@@ -1043,13 +1076,6 @@ impl Surface {
         // Retain the final grid, not a live trace file, after this process ends.
         if let Ok(mut trace) = self.trace.lock() {
             trace.take();
-        }
-        #[cfg(windows)]
-        if !cleanup_failed {
-            self.job
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
         }
 
         let client = if let Ok(mut state) = self.state.lock() {
@@ -1725,11 +1751,6 @@ impl Surface {
             })?;
             pending.take();
             drop(pending);
-            #[cfg(windows)]
-            self.job
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
             let exit_code = {
                 let mut state = self.state.lock().map_err(|_| {
                     SurfaceError::Internal("surface state lock was poisoned".into())
@@ -1746,6 +1767,10 @@ impl Surface {
             return Ok(());
         }
         drop(pending);
+        if !for_removal {
+            self.shutdown.store(true, Ordering::Release);
+            return Ok(());
+        }
         if !matches!(
             self.info().status,
             SurfaceStatus::Starting | SurfaceStatus::Running | SurfaceStatus::Ending
@@ -1786,8 +1811,7 @@ impl Surface {
         use windows::Win32::System::JobObjects::IsProcessInJob;
         use windows::core::BOOL;
 
-        let job = self.job.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(job) = job.as_ref() else {
+        let Some(job) = self.job.upgrade() else {
             return false;
         };
         let mut inside = BOOL(0);
@@ -2096,4 +2120,35 @@ fn validate_dimensions(cols: i16, rows: i16) -> Result<()> {
         return Err("terminal dimensions must be between 1 and 1000".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_preempts_a_full_resize_queue_without_repeating_termination() {
+        let (sender, commands) = sync_channel(1);
+        let (acknowledgement, _reply) = sync_channel(0);
+        sender
+            .try_send(SurfaceCommand::Resize {
+                cols: 100,
+                rows: 30,
+                acknowledgement,
+            })
+            .unwrap();
+        assert!(matches!(
+            sender.try_send(SurfaceCommand::Kill { for_removal: false }),
+            Err(TrySendError::Full(_))
+        ));
+        let shutdown = AtomicBool::new(true);
+        assert!(matches!(
+            SurfaceCommand::next(&commands, &shutdown, false),
+            Ok(SurfaceCommand::Kill { for_removal: false })
+        ));
+        assert!(matches!(
+            SurfaceCommand::next(&commands, &shutdown, true),
+            Err(TryRecvError::Empty)
+        ));
+    }
 }

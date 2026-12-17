@@ -232,7 +232,7 @@ pub fn acquire(instance: Option<&str>, request: LaunchRequest) -> Result<HostAcq
         let operation_guard = if restore {
             None
         } else {
-            compi_update::guard_client_launch()?
+            compi_update::guard_client_launch(&compi_update::InstallTarget::detect()?)?
         };
         if let Some(lock) = platform::HostLock::try_acquire(&lock_name)? {
             let listener = platform::Listener::bind(&endpoint)?;

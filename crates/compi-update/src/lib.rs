@@ -491,12 +491,10 @@ impl UpdateManager {
             signature: release.signature.clone(),
         };
         let release = verify_manifest(&serde_json::to_vec(&envelope)?, &self.config)?;
-        let _lock = OperationLock::acquire(&target.root)?;
-        recover_locked(target)?;
+        let (_lock, _) = MaintenanceLock::staging(target)?;
         ensure_newer_than_selected(target, &release.manifest.version)?;
         let attempt = unique_id();
         let state = state_dir(&target.root);
-        fs::create_dir_all(&state)?;
         let owned = state.join(format!("stage-{attempt}"));
         fs::create_dir(&owned)?;
         let result = (|| {

@@ -8,7 +8,7 @@ use compi_protocol::system_metrics::{GpuTotals, TOTALS_INTERVAL_MS};
 use parking_lot::Mutex;
 use std::sync::{Arc, Weak};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
 };
@@ -37,10 +37,15 @@ impl GpuReader {
     pub fn new() -> Self {
         let latest = Arc::new(Mutex::new(None));
         let shared = Arc::downgrade(&latest);
+        let started = Instant::now();
         // Without the thread the GPU stays unavailable; the other totals go on.
-        let _ = thread::Builder::new()
+        if thread::Builder::new()
             .name("compi-gpu-counters".into())
-            .spawn(move || sample(shared));
+            .spawn(move || sample(shared, started))
+            .is_err()
+        {
+            compi_protocol::perf::log_startup_metric("daemon_gpu_init_ms", started.elapsed());
+        }
         Self { latest }
     }
 
@@ -51,7 +56,7 @@ impl GpuReader {
 }
 
 /// Reads every interval until the reader is dropped.
-fn sample(latest: Weak<Mutex<Option<GpuTotals>>>) {
+fn sample(latest: Weak<Mutex<Option<GpuTotals>>>, started: Instant) {
     let mut counters = Counters::open();
     let mut adapter = main_adapter();
     let mut reads = 0u32;
@@ -76,6 +81,11 @@ fn sample(latest: Weak<Mutex<Option<GpuTotals>>>) {
         };
         *latest.lock() = totals;
         drop(latest);
+        // PDH and DXGI initialize independently of the first host sample. Report the
+        // completed attempt even on hosts with no hardware adapter or counters.
+        if reads == 1 {
+            compi_protocol::perf::log_startup_metric("daemon_gpu_init_ms", started.elapsed());
+        }
         thread::sleep(Duration::from_millis(TOTALS_INTERVAL_MS));
     }
 }

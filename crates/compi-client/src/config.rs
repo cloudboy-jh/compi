@@ -559,16 +559,8 @@ fn folder_key(environment: &compi_protocol::ContentEnvironment, root: &str) -> S
     };
     match environment {
         ContentEnvironment::Host => {
-            let share = ["\\\\wsl.localhost\\", "\\\\wsl$\\"]
-                .iter()
-                .find_map(|prefix| {
-                    root.get(..prefix.len())
-                        .filter(|head| head.eq_ignore_ascii_case(prefix))
-                        .map(|_| &root[prefix.len()..])
-                });
-            if let Some(rest) = share {
-                let (distribution, path) = rest.split_once('\\').unwrap_or((rest, ""));
-                return linux(distribution, &format!("/{}", path.replace('\\', "/")));
+            if let Some((wsl, path)) = crate::content_path::wsl_share(root) {
+                return folder_key(&wsl, &path);
             }
             let bytes = root.as_bytes();
             let windows_path = root.starts_with("\\\\")
@@ -1906,7 +1898,10 @@ impl LoadedConfig {
                 }
                 let project = project_from_key(key)?;
                 let root = project_folder_key(&project);
-                contains_folder_key(&root, &folder).then_some((root.len(), key, project))
+                // When both names of a mounted checkout have settings, prefer
+                // the draft's own environment over an arbitrary key ordering.
+                let rank = (root.len(), project.environment == *environment);
+                contains_folder_key(&root, &folder).then_some((rank, key, project))
             })
             .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(a.1)));
         if let Some((_, _, project)) = closest {
@@ -5206,6 +5201,58 @@ mod tests {
         assert_eq!(sibling, parent);
         assert_eq!(
             loaded.new_thread_worktree(Some(&sibling)),
+            ChatWorktreeMode::Local
+        );
+    }
+
+    #[test]
+    fn draft_checkout_respects_local_overrides_and_wsl_aliases_of_a_mounted_repo() {
+        use compi_protocol::ContentEnvironment;
+        let mut config = parse(
+            r#"
+version = 1
+[chat]
+worktree = "worktree"
+[projects.'host:C:\src\app']
+worktree = "local"
+"#,
+            FontOverrides::default(),
+        );
+        let wsl = ContentEnvironment::Wsl {
+            distribution: "Ubuntu".into(),
+        };
+        let checkout = |config: &LoadedConfig, environment: &ContentEnvironment, folder: &str| {
+            let project = config.chat_project(environment, folder, None);
+            config.new_thread_worktree(Some(&project))
+        };
+        assert_eq!(
+            checkout(&config, &wsl, "/mnt/c/src/another"),
+            ChatWorktreeMode::Worktree
+        );
+        for folder in [r"\\wsl$\Ubuntu\mnt\c\src\app\lib", "C:/SRC/app"] {
+            assert_eq!(
+                checkout(&config, &ContentEnvironment::Host, folder),
+                ChatWorktreeMode::Local
+            );
+        }
+        assert_eq!(
+            checkout(&config, &wsl, "/mnt/c/src/app/lib"),
+            ChatWorktreeMode::Local
+        );
+        // An explicit WSL project can follow the global setting independently.
+        config.projects.insert(
+            "wsl:Ubuntu:/mnt/c/src/app".into(),
+            ProjectSettings {
+                saved: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            checkout(&config, &wsl, "/mnt/c/src/app/lib"),
+            ChatWorktreeMode::Worktree
+        );
+        assert_eq!(
+            checkout(&config, &ContentEnvironment::Host, r"C:\src\app\lib"),
             ChatWorktreeMode::Local
         );
     }

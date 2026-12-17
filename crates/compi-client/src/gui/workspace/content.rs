@@ -2620,8 +2620,10 @@ impl CompiApp {
                     .update_in(cx, |this, window, cx| {
                         this.check_shown_files(window);
                         this.refresh_repos(window, cx);
+                        if window.is_window_active() {
+                            this.refresh_gutters(cx);
+                        }
                         this.write_backups(false, cx);
-                        this.refresh_gutters(cx);
                     })
                     .is_err()
                 {

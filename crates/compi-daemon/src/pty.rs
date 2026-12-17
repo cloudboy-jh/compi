@@ -47,9 +47,9 @@ impl PtySession {
         self.native.session_id
     }
 
-    /// Another handle to the job every process of the terminal is in.
+    /// Non-owning access to the terminal's job for process attribution.
     #[cfg(windows)]
-    pub fn job(&self) -> Result<std::os::windows::io::OwnedHandle> {
+    pub(crate) fn job(&self) -> std::sync::Weak<std::os::windows::io::OwnedHandle> {
         self.native.job()
     }
 

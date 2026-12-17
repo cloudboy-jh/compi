@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import subprocess
 
+from release_protocol import daemon_protocol
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -21,6 +23,7 @@ def main():
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', args.repository):
         parser.error('Invalid GitHub repository')
     version = args.tag[1:]
+    protocol = daemon_protocol()
     platforms = [('windows-x86_64', f'Compi-{version}-Windows-x64-update.zip', '10.0.19041'),
                  ('macos-aarch64', f'Compi-{version}-macOS-arm64.app.zip', '14.0')]
     verified = []
@@ -33,7 +36,7 @@ def main():
         if (qualification.get('schema') != 1 or qualification.get('platform') != platform
                 or qualification.get('version') != version
                 or qualification.get('artifact_sha256') != digest
-                or qualification.get('daemon_protocol') != 50):
+                or qualification.get('daemon_protocol') != protocol):
             raise SystemExit(f'Native qualification does not match {filename}')
         daemons = qualification.get('qualified_daemons')
         if not isinstance(daemons, list) or not daemons or any(
@@ -44,7 +47,7 @@ def main():
         command = [str(args.signer.resolve()), 'sign', '--version', version,
                    '--platform', platform, '--artifact', str(artifact.resolve()),
                    '--url', f'https://github.com/{args.repository}/releases/download/{args.tag}/{artifact.name}',
-                   '--output', str(args.distribution.resolve()), '--daemon-protocol', '50',
+                   '--output', str(args.distribution.resolve()), '--daemon-protocol', str(protocol),
                    '--minimum-os', minimum_os, '--notes', str(args.notes.resolve())]
         command.extend(['--qualification', str((args.distribution / f'qualification-{platform}.json').resolve())])
         for daemon in sorted(set(daemons)):

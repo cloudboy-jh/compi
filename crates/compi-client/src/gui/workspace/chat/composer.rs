@@ -1001,6 +1001,7 @@ impl CompiApp {
             chat: chat.id.as_str().into(),
             colors,
             body_size: self.chat_body_size(),
+            scale_factor: positive_scale(self.typography_scale),
             mono: self.typography.font.family.clone(),
             mark: harness_mark(chat.harness),
             permission: None,

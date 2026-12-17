@@ -3,6 +3,7 @@ param([string]$DistributionDirectory = 'target/distribution')
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'smoke-windows-process.ps1')
 # Never install, stop a daemon, or touch a task on a developer/self-hosted account.
 if (-not $IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
     throw 'Installed update qualification requires a fresh native GitHub-hosted Windows runner'
@@ -54,8 +55,9 @@ foreach ($path in @($setup, $portable)) { if (-not (Test-Path -LiteralPath $path
 $run = Join-Path $projectRoot ('target\distribution-smoke\installed-' + [guid]::NewGuid().ToString('N'))
 $scaffold = Join-Path $env:RUNNER_TEMP ('compi-installed-fixture-' + [guid]::NewGuid().ToString('N'))
 $source = Join-Path $scaffold 'source'
-# The release workflow caches this directory and builds its smoke diagnostics there first.
-$build = Join-Path $projectRoot 'target\installer\diagnostics'
+# Use the same optimized GPUI build as the packaged portable smoke. Distribution
+# artifacts have already been copied out; only the disposable fixture gets this key.
+$build = Join-Path $projectRoot 'target\installer\product'
 $privateKey = Join-Path $scaffold 'disposable-ed25519.key'
 $marker = Join-Path (Split-Path $root -Parent) '.Compi.compi-smoke-owned.json'
 $nonce = [guid]::NewGuid().ToString('N')
@@ -93,13 +95,7 @@ function Invoke-Setup([string]$Executable, [string]$Operation, [string]$Label) {
         $arguments += $Matches[0]
     }
     $arguments += '--silent'
-    $process = Start-Process -FilePath $Executable -ArgumentList $arguments -PassThru `
-        -RedirectStandardOutput (Join-Path $run "$Label.out.log") -RedirectStandardError (Join-Path $run "$Label.err.log")
-    try {
-        if (-not $process.WaitForExit(180000)) { throw "Setup $Label timed out" }
-        $process.WaitForExit()
-        if ($process.ExitCode -notin @(0, 1641, 3010)) { throw "Setup $Label failed ($($process.ExitCode)); see $run" }
-    } finally { $process.Dispose() }
+    Invoke-SmokeProcess $Executable $arguments $run $Label -Seconds 180 -ExpectedExitCodes @(0, 1641, 3010)
 }
 function Assert-Owned {
     if (-not $owned -or -not (Test-Path -LiteralPath $marker)) { throw 'No installed qualification ownership' }
@@ -124,12 +120,12 @@ function Assert-Owned {
         }
     }
 }
-function Read-Installed([string]$ExpectedVersion, [string]$Label) {
+function Read-Installed([string]$ExpectedVersion, [string]$Label, [string]$TaskVersion = $ExpectedVersion) {
     Assert-Owned
     $selection = Get-Content -LiteralPath (Join-Path $root 'selection.json') -Raw | ConvertFrom-Json
     $task = Get-ScheduledTask -TaskName $taskName -TaskPath '\'
-    $expectedDaemon = Join-Path $root "versions\$ExpectedVersion\compi-daemon.exe"
-    if ($selection.version -ne $ExpectedVersion -or $selection.task_version -ne $ExpectedVersion -or
+    $expectedDaemon = Join-Path $root "versions\$TaskVersion\compi-daemon.exe"
+    if ($selection.version -ne $ExpectedVersion -or $selection.task_version -ne $TaskVersion -or
         $task.Actions.Execute.Trim('"') -ne $expectedDaemon) { throw "Incorrect installed selection/task for $Label" }
     $value = @{selection = $selection; task_name = $taskName; account_sid = $sid; task_owner = $task.Principal.UserId;
                task_executable = $task.Actions.Execute; task_arguments = $task.Actions.Arguments;
@@ -140,12 +136,12 @@ function Read-Installed([string]$ExpectedVersion, [string]$Label) {
     return $value
 }
 function Get-OwnedProcesses {
-    $processes = @(Get-CimInstance Win32_Process | Where-Object {
+    $processes = @(Get-CimInstance Win32_Process -OperationTimeoutSec 10 | Where-Object {
         $_.Name -in @('compi.exe', 'compi-daemon.exe', 'compi-update-worker.exe') -and
         $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)
     })
     foreach ($process in $processes) {
-        $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid
+        $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -OperationTimeoutSec 10
         if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne $sid) { throw 'An installed-root process belongs to another account; refusing mutation' }
     }
     return $processes
@@ -159,18 +155,49 @@ function Stop-OwnedDefault {
     $processes = @(Get-OwnedProcesses | Where-Object { $_.Name -eq 'compi-daemon.exe' -and $_.CommandLine -notmatch '--instance(?:\s|=)' })
     if ($processes.Count) {
         if (-not $probe) { throw 'Cannot safely stop installed default daemon without existing-only probe' }
-        & $probe --existing workspace | Set-Content -LiteralPath (Join-Path $run 'default-before-stop.json')
-        if ($LASTEXITCODE -ne 0) { throw 'Owned default processes exist without an inspectable endpoint' }
-        $workspace = Get-Content -LiteralPath (Join-Path $run 'default-before-stop.json') -Raw | ConvertFrom-Json
+        Invoke-SmokeProcess $probe @('--existing', 'workspace') $run 'default-before-stop' -Seconds 10
+        $workspace = Get-Content -LiteralPath (Join-Path $run 'default-before-stop.out.log') -Raw | ConvertFrom-Json
         if (@($workspace.surfaces).Count -ne 0) { throw 'Refusing to stop default daemon with live shell work' }
-        & $probe --existing shutdown
-        if ($LASTEXITCODE -ne 0) { throw 'Owned default shutdown failed' }
+        Invoke-SmokeProcess $probe @('--existing', 'shutdown') $run 'default-stop' -Seconds 15
     }
     Wait-Condition -Description 'owned idle default daemon and supervisor exit' -Condition {
         $remaining = @(Get-OwnedProcesses | Where-Object { $_.Name -eq 'compi-daemon.exe' -and $_.CommandLine -notmatch '--instance(?:\s|=)' })
         return $remaining.Count -eq 0
     }
     if ($task) { Enable-ScheduledTask -TaskName $taskName -TaskPath '\' | Out-Null }
+}
+
+function Read-Service([string]$Generation, [string]$Label) {
+    Assert-Owned
+    $executable = Join-Path $root "versions\$Generation\compi-daemon.exe"
+    Wait-Condition -Description "supervisor and daemon for $Generation" -Condition {
+        $active = @(Get-OwnedProcesses | Where-Object { $_.ExecutablePath -eq $executable })
+        return $active.Count -eq 2
+    }
+    Invoke-SmokeProcess $probe @('--existing', 'workspace') $run "$Label-workspace" -Seconds 10
+    # Observe the live lifecycle endpoint and the actual Settings warning model.
+    $inspector = Join-Path $root "versions\$version\compi-update-smoke.exe"
+    Copy-Item -LiteralPath $driver -Destination $inspector
+    try {
+        Invoke-SmokeProcess $inspector @('service-lag') $run $Label -Seconds 30
+    } finally { Remove-Item -LiteralPath $inspector }
+    $result = Get-Content -Raw -LiteralPath (Join-Path $run "$Label.out.log") | ConvertFrom-Json
+    $status = $result.daemon
+    if ($status.product_version -ne $Generation -or $status.protocol_version -ne $protocol -or
+        $status.daemon_executable.Replace('\\?\', '') -ne $executable -or $status.live_surfaces.Count -ne 0) {
+        throw "Unexpected generation or live work in $Label"
+    }
+    Write-Json (Join-Path $run "$Label.json") $result
+    return $result
+}
+
+function Build-Generation([string]$Generation, [string[]]$Targets, [string]$Label) {
+    $updated = $manifest.Remove($versionMatch.Groups[1].Index, $version.Length).Insert($versionMatch.Groups[1].Index, $Generation)
+    [IO.File]::WriteAllText((Join-Path $source 'Cargo.toml'), $updated, $utf8)
+    Push-Location $source
+    try {
+        Invoke-Cargo -Arguments (@('build', '--release', '--offline') + $Targets) -Label $Label
+    } finally { Pop-Location }
 }
 
 try {
@@ -195,17 +222,20 @@ try {
     $env:CARGO_TARGET_DIR = $build
     Push-Location $source
     try {
-        Invoke-Cargo -Arguments @('build', '--locked', '-p', 'compi-update', '--bin', 'compi-release-metadata') -Label 'build-keygen'
-        $signer = Join-Path $build 'debug\compi-release-metadata.exe'
+        Invoke-Cargo -Arguments @('build', '--release', '--locked', '-p', 'compi-update', '--bin', 'compi-release-metadata') -Label 'build-keygen'
+        $signer = Join-Path $build 'release\compi-release-metadata.exe'
         $publicKey = (& $signer keygen --private-key $privateKey | Out-String).Trim()
         if ($LASTEXITCODE -ne 0 -or [Convert]::FromBase64String($publicKey).Length -ne 32) { throw 'Disposable key generation failed' }
         $env:COMPI_UPDATE_PUBLIC_KEY = $publicKey
-        Invoke-Cargo -Arguments @('build', '--locked', '-p', 'compi-client', '-p', 'compi-daemon', '-p', 'compi-update', '--bins', '--examples') -Label 'build-fixture-baseline'
+        $products = @('-p', 'compi-client', '-p', 'compi-daemon', '-p', 'compi-update', '--bins')
+        Invoke-Cargo -Arguments (@('build', '--release', '--locked') + $products + @('--example', 'compi-probe', '--example', 'compi-update-smoke')) -Label 'build-fixture-baseline'
     } finally { Pop-Location }
-    $bin = Join-Path $build 'debug'
+    $bin = Join-Path $build 'release'
     $probe = Join-Path $bin 'examples\compi-probe.exe'
     $driver = Join-Path $run 'compi-update-smoke.exe'
     Copy-Item -LiteralPath (Join-Path $bin 'examples\compi-update-smoke.exe') -Destination $driver
+    $protocol = & python (Join-Path $PSScriptRoot 'release_protocol.py') (Join-Path $bin 'compi-daemon.exe')
+    if ($LASTEXITCODE -ne 0) { throw 'Fixture baseline daemon protocol verification failed' }
     # Authenticate the historical release with its published Ed25519 Setup envelope,
     # then require exact version, URL, byte length, and SHA before executing anything.
     $baselineMetadata = Join-Path $run 'official-0.3.0-setup-metadata.json'
@@ -262,22 +292,48 @@ print(json.dumps(m['setup']))
     }
     Stop-OwnedDefault
     Assert-Owned
+    # Model a lagging sign-in task with a genuinely older, protocol-compatible
+    # fixture daemon. Never run the historical, incompatible 0.3.0 daemon here.
+    $staleVersion = '0.0.0'
+    $stale = Join-Path $root "versions\$staleVersion"
+    $baselineDaemon = Join-Path $scaffold 'compi-daemon.exe'
+    Copy-Item -LiteralPath (Join-Path $bin 'compi-daemon.exe') -Destination $baselineDaemon
+    Build-Generation $staleVersion @('-p', 'compi-daemon', '--bin', 'compi-daemon') 'build-stale-service'
+    Assert-Owned
+    New-Item -ItemType Directory -Path $stale | Out-Null
+    foreach ($name in @('compi-daemon.exe', 'conpty.dll', 'OpenConsole.exe', 'ConPTY-LICENSE.txt')) {
+        Copy-Item -LiteralPath (Join-Path $bin $name) -Destination $stale
+    }
+    Invoke-SmokeProcess (Join-Path $stale 'compi-daemon.exe') @('--install-task') $run 'register-stale' -Seconds 30
+    Write-Json (Join-Path $root 'selection.json') @{schema = 1; version = $version; task_version = $staleVersion}
+    $null = Read-Installed $version 'stale-service-selection' $staleVersion
+    Start-ScheduledTask -TaskName $taskName -TaskPath '\'
+    $before = Read-Service $staleVersion 'stale-service'
+    if (-not $before.lag -or -not $before.lag.task_behind -or $before.lag.running -ne $staleVersion -or $before.lag.selected -ne $version) {
+        throw 'Settings did not identify a stale background service requiring repair'
+    }
+    Assert-Owned
+    Invoke-Setup $setup 'repair' 'repair-stale-service'
+    $null = Read-Installed $version 'repaired-service-selection'
+    $after = Read-Service $version 'repaired-service'
+    if ($null -ne $after.lag -or $before.daemon.server_generation -eq $after.daemon.server_generation) {
+        throw 'Repair did not replace the stale service and clear the warning'
+    }
+    Stop-OwnedDefault
+    Assert-Owned
     # Only this disposable account's fixture is changed to the disposable trust key.
     # Do not modify distribution artifacts or replace the stable helper with C.
-    foreach ($name in @('compi.exe', 'compi-daemon.exe', 'compi-update-worker.exe')) {
+    Copy-Item -LiteralPath $baselineDaemon -Destination (Join-Path $root "versions\$version\compi-daemon.exe") -Force
+    foreach ($name in @('compi.exe', 'compi-update-worker.exe')) {
         Copy-Item -LiteralPath (Join-Path $bin $name) -Destination (Join-Path $root "versions\$version\$name") -Force
     }
     Copy-Item -LiteralPath (Join-Path $bin 'compi-update-worker.exe') -Destination (Join-Path $root 'compi-update-worker.exe') -Force
     $fixtureHelperHash = Hash (Join-Path $root 'compi-update-worker.exe')
     # Build a genuinely newer generation from the same repaired source; only the
     # copied workspace version changes. Lockfile resolution remains offline.
-    $snapshotManifest = Join-Path $source 'Cargo.toml'
-    $updatedManifest = $manifest.Remove($versionMatch.Groups[1].Index, $version.Length).Insert($versionMatch.Groups[1].Index, $futureVersion)
-    [IO.File]::WriteAllText($snapshotManifest, $updatedManifest, $utf8)
-    Push-Location $source
-    try {
-        Invoke-Cargo -Arguments @('build', '--offline', '-p', 'compi-client', '-p', 'compi-daemon', '-p', 'compi-update', '--bins') -Label 'build-fixture-future'
-    } finally { Pop-Location }
+    Build-Generation $futureVersion $products 'build-fixture-future'
+    $futureProtocol = & python (Join-Path $PSScriptRoot 'release_protocol.py') (Join-Path $bin 'compi-daemon.exe')
+    if ($LASTEXITCODE -ne 0 -or $futureProtocol -ne $protocol) { throw 'Incompatible candidate daemon protocol' }
     $candidateDirectory = Join-Path $run 'future-payload'
     New-Item -ItemType Directory -Path $candidateDirectory | Out-Null
     foreach ($name in @('compi.exe', 'compi-daemon.exe', 'compi-update-worker.exe', 'conpty.dll', 'OpenConsole.exe', 'ConPTY-LICENSE.txt')) {
@@ -291,7 +347,7 @@ print(json.dumps(m['setup']))
     Compress-Archive -Path (Join-Path $candidateDirectory '*') -DestinationPath $candidateArchive
     & $signer sign --version $futureVersion --platform windows-x86_64 --artifact $candidateArchive `
         --url "https://github.com/cloudboy-jh/compi/releases/download/v$futureVersion/Compi-$futureVersion-Windows-x64-update.zip" `
-        --output $run --daemon-protocol 50 --qualified-daemon $version --key-file $privateKey
+        --output $run --daemon-protocol $protocol --qualified-daemon $version --key-file $privateKey
     if ($LASTEXITCODE -ne 0) { throw 'Disposable candidate metadata signing failed' }
     $candidateMetadata = Join-Path $run 'compi-update-windows-x86_64.json'
     & python (Join-Path $PSScriptRoot 'smoke-update-cycle.py') --installed-fixture --root $root `
@@ -312,6 +368,7 @@ print(json.dumps(m['setup']))
     Write-Json (Join-Path $run 'installed-qualification.json') @{
         schema = 1; platform = 'windows-x86_64'; version = $version; account_sid = $sid;
         setup_migration_receipt = 'setup-migration-evidence.json'; installed_fixture_cycle_receipt = $cycleReceipts[0];
+        stale_service_receipt = 'stale-service.json'; repaired_service_receipt = 'repaired-service.json';
         fixture_public_key = $publicKey; fixture_artifact_sha256 = (Hash $candidateArchive);
         fixture_stable_helper_sha256 = $fixtureHelperHash; final_install = $finalInstalled;
         update_state_diagnostics = 'update-state-before-uninstall';
@@ -335,8 +392,7 @@ print(json.dumps(m['setup']))
                 }
                 $named = @(Get-OwnedProcesses | Where-Object { $_.Name -eq 'compi-daemon.exe' -and $_.CommandLine -match ('--instance ' + [regex]::Escape($claim.instance) + '(?:\s|$)') })
                 if ($named.Count) {
-                    & $probe --existing --instance $claim.instance shutdown
-                    if ($LASTEXITCODE -ne 0) { throw 'Owned named qualification daemon cleanup failed' }
+                    Invoke-SmokeProcess $probe @('--existing', '--instance', $claim.instance, 'shutdown') $run 'named-stop' -Seconds 15
                 }
             }
             foreach ($guiProcess in @(Get-OwnedProcesses | Where-Object { $_.Name -eq 'compi.exe' })) {
@@ -378,4 +434,4 @@ print(json.dumps(m['setup']))
 if ($failure -or $cleanupErrors.Count) {
     throw "Installed qualification failed. Operation: $failure; cleanup: $($cleanupErrors -join '; '); evidence: $run"
 }
-Write-Host "PASS installed Setup migration and future in-app task replacement/rollback: $run\installed-qualification.json"
+Write-Host "PASS installed Setup migration, stale service repair and future in-app task replacement/rollback: $run\installed-qualification.json"

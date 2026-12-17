@@ -2105,27 +2105,33 @@ fn parse_pid(value: &[u8]) -> Option<u32> {
 fn parse_osc7_path(value: &[u8]) -> Option<String> {
     let uri = std::str::from_utf8(value).ok()?;
     let location = uri.strip_prefix("file://")?;
-    let path = &location[location.find('/')?..];
-    let bytes = path.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let high = hex_digit(*bytes.get(index + 1)?)?;
-            let low = hex_digit(*bytes.get(index + 2)?)?;
-            decoded.push(high << 4 | low);
-            index += 3;
+    let (host, path) = location.split_at(location.find('/')?);
+    // Only the local WSL aliases denote UNC shares. An ordinary shell's hostname
+    // must not turn a reported Unix directory into a network access.
+    let wsl = cfg!(windows)
+        && (host.eq_ignore_ascii_case("wsl.localhost") || host.eq_ignore_ascii_case("wsl$"));
+    let source = if wsl { &uri["file:".len()..] } else { path };
+    let mut decoded = Vec::with_capacity(source.len());
+    let mut bytes = source.bytes();
+    while let Some(byte) = bytes.next() {
+        let byte = if byte == b'%' {
+            hex_digit(bytes.next()?)? << 4 | hex_digit(bytes.next()?)?
         } else {
-            decoded.push(bytes[index]);
-            index += 1;
+            byte
+        };
+        if byte == 0 {
+            return None;
+        }
+        decoded.push(if wsl && byte == b'/' { b'\\' } else { byte });
+    }
+    let decoded = String::from_utf8(decoded).ok()?;
+    if wsl {
+        let share = &decoded[host.len() + 3..]; // after \\host\
+        if share.is_empty() || share.starts_with('\\') {
+            return None;
         }
     }
-    if decoded.contains(&0) {
-        return None;
-    }
-    String::from_utf8(decoded)
-        .ok()
-        .filter(|path| path.starts_with('/'))
+    Some(decoded)
 }
 
 fn parse_osc8_uri(params: &[&[u8]]) -> Option<SmolStr> {
@@ -2668,6 +2674,34 @@ mod tests {
             terminal.snapshot().current_directory.as_deref(),
             Some("/home/dev/Agent Projects/π")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn osc7_wsl_share_replaces_the_previous_drive_for_splits() {
+        let mut terminal = TerminalState::new(12, 3);
+        terminal.advance(b"\x1b]7;file://localhost/C:/old%20folder\x07");
+        assert_eq!(terminal.current_directory(), Some("/C:/old folder"));
+        let (delta, _) = terminal
+            .advance(b"\x1b]7;file://wsl.localhost/My%20Distro/home/a%20b/%CF%80%3B%25\x07");
+        let folder = r"\\wsl.localhost\My Distro\home\a b\π;%";
+        assert_eq!(delta.unwrap().current_directory.as_deref(), Some(folder));
+        assert_eq!(
+            terminal.snapshot().current_directory.as_deref(),
+            Some(folder)
+        );
+        assert_eq!(
+            terminal
+                .current_directory()
+                .and_then(crate::launch::windows_directory)
+                .as_deref(),
+            Some(folder)
+        );
+        terminal.advance(b"\x1b]7;file://wsl$/Ubuntu/\x07");
+        terminal.advance(b"\x1b]7;file://wsl.localhost/\x07");
+        assert_eq!(terminal.current_directory(), Some(r"\\wsl$\Ubuntu\"));
+        terminal.advance(b"\x1b]7;file://wsl.localhost.example/home/me\x07");
+        assert_eq!(terminal.current_directory(), Some("/home/me"));
     }
 
     #[test]

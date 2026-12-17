@@ -81,6 +81,7 @@ pub(super) fn run(
     }
     if let Some(path) = options.values.get("--folder") {
         let (environment, folder) = handoff_folder(client, state, options, path)?;
+        let (environment, folder) = crate::chat::chat_folder(environment, folder);
         let repo = client.resolve_project_folder(environment.clone(), folder.clone())?;
         let project = config.chat_project(&environment, &folder, Some(&repo));
         let agent = match options.values.get("--agent") {

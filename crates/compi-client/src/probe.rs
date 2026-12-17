@@ -901,6 +901,7 @@ fn start_daemon(instance: Option<&str>) -> Result<()> {
         command.arg("--instance").arg(instance);
     }
     command
+        .env_remove("COMPI_SUPERVISOR_PID")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_error));

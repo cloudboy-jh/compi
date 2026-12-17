@@ -3,8 +3,8 @@
 //! (`compi_protocol::review`). What the pane shows, every project or one, lives in the
 //! daemon (`PaneContent::Review`); the lists, folds and reads are this window's.
 //!
-//! A shown pane reads its projects when it first shows, then every `REFRESH` while it
-//! shows, one read at a time. Rows hand off to the diff views beside the pane: the
+//! A pane reads its projects when first shown, then every `REFRESH` while active,
+//! one read at a time. Rows hand off to the diff views beside the pane: the
 //! Uncommitted row opens the repository's Changes list, a commit row that commit's
 //! changes, as `compi diff COMMIT` does. **Mark reviewed** marks the HEAD the list showed.
 use super::changes::{fold_chevron, line_counts};
@@ -238,7 +238,9 @@ impl CompiApp {
                     marks: 0,
                 });
             let due = pane.projects != projects
-                || pane.read_at.is_none_or(|read| read.elapsed() >= REFRESH);
+                || pane
+                    .read_at
+                    .is_none_or(|read| window.is_window_active() && read.elapsed() >= REFRESH);
             if !pane.reading && due {
                 self.read_review(pane_id, projects, cx);
             }
@@ -261,7 +263,7 @@ impl CompiApp {
             let read = cx
                 .background_executor()
                 .spawn(async move {
-                    (|| -> crate::Result<_> { target.connect()?.read_review(projects) })()
+                    (|| -> crate::Result<_> { target.connect_existing()?.read_review(projects) })()
                         .map_err(|error| error.to_string())
                 })
                 .await;

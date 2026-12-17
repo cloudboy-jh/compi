@@ -105,7 +105,7 @@ impl CompiApp {
                 }
             }
         }
-        if self.connection_error.is_some() {
+        if self.connection_error.is_some() || !self.notifications.window_active {
             return;
         }
         if !self.config.metadata.directory

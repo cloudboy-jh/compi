@@ -41,6 +41,29 @@ fn run() -> compi_client::Result<()> {
             client.request(ClientMessage::Detach)?;
             Ok(())
         }
+        Some("service-lag") if args.len() == 1 => {
+            let target = compi_update::InstallTarget::detect()?;
+            if target.kind != compi_update::InstallationKind::InstalledWindows {
+                return Err("Service inspection requires an installed Windows copy".into());
+            }
+            let statuses =
+                compi_protocol::DaemonClient::local_lifecycle_statuses_for_install(&target.root)?;
+            let [daemon] = statuses.as_slice() else {
+                return Err("Expected only the installed default service".into());
+            };
+            if daemon.instance.is_some() || daemon.supervisor_pid.is_none() {
+                return Err("Expected a supervised default service".into());
+            }
+            let lag = compi_client::updates::service_lag(&target.root, &statuses).map(|lag| {
+                serde_json::json!({
+                    "running": lag.running,
+                    "selected": lag.selected,
+                    "task_behind": lag.task_behind,
+                })
+            });
+            println!("{}", serde_json::json!({"daemon": daemon, "lag": lag}));
+            Ok(())
+        }
         Some("hosts") if args.len() == 2 => {
             let hosts: Vec<_> = update_hosts()?.into_iter()
                 .filter(|host| host.instance.as_deref() == Some(args[1].as_str())).collect();
@@ -121,7 +144,7 @@ fn run() -> compi_client::Result<()> {
                 Ok(_) => Err("Cancelled preparation unexpectedly produced an installable journal".into()),
             }
         }
-        _ => Err("Usage: compi-update-smoke import-theme FILE | hosts INSTANCE | install INSTANCE VERSION OUTCOME | seed-shell INSTANCE COMMAND | prepare INSTANCE HANDOFF ROLLBACK_HANDOFF VERSION HOSTS | release HOSTS HANDOFF | abort HOSTS HANDOFF | cancel-stage METADATA ARTIFACT CURRENT_VERSION".into()),
+        _ => Err("Usage: compi-update-smoke import-theme FILE | service-lag | hosts INSTANCE | install INSTANCE VERSION OUTCOME | seed-shell INSTANCE COMMAND | prepare INSTANCE HANDOFF ROLLBACK_HANDOFF VERSION HOSTS | release HOSTS HANDOFF | abort HOSTS HANDOFF | cancel-stage METADATA ARTIFACT CURRENT_VERSION".into()),
     }
 }
 

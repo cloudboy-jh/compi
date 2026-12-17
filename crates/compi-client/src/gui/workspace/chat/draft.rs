@@ -576,14 +576,20 @@ impl CompiApp {
                     .into_any_element(),
             );
         }
-        let Repo::At { top, branch, .. } = &model.repo else {
+        let picked_worktree = matches!(chat.draft_location, Some(DraftLocation::Worktree { .. }));
+        // A saved Worktree choice still needs an escape to Local if Git has
+        // since gone away. A status error isn't evidence of a non-Git folder.
+        if matches!(model.repo, Repo::None) && !picked_worktree {
             return None;
-        };
+        }
         let base = draft_worktree_base(
             chat.draft_location.as_ref(),
             self.config.new_thread_worktree(Some(project))
                 == crate::config::ChatWorktreeMode::Worktree,
         );
+        if matches!(model.repo, Repo::Reading) && base.is_none() {
+            return None;
+        }
         let busy = if self.mutation_pending {
             Some("Wait for the workspace change")
         } else {
@@ -591,7 +597,6 @@ impl CompiApp {
         };
         let local_id = chat.id.clone();
         let worktree_id = chat.id.clone();
-        let picked_worktree = matches!(chat.draft_location, Some(DraftLocation::Worktree { .. }));
         let switch = controls::segmented(
             SharedString::from(format!("draft-worktree-{}", chat.id)),
             [
@@ -617,30 +622,61 @@ impl CompiApp {
                     })),
             ],
         );
-        let branch_chat = chat.id.clone();
-        let branch_repo = top.clone();
-        let branch_button = base.map(|selected| {
-            let base_label = selected
-                .map(branch_label)
-                .or(branch.as_deref())
-                .unwrap_or("HEAD");
-            controls::text_button("draft-base-branch", format!("from {base_label}"))
-                .header()
-                .icon(IconName::GitBranch)
-                .tooltip("Base branch for the new worktree")
-                .loading(model.draft_branches_loading)
-                .disabled_because(busy)
-                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                    this.open_draft_branch_menu(
-                        &branch_chat,
-                        branch_repo.clone(),
-                        event.position(),
-                        window,
-                        cx,
-                    );
-                    cx.stop_propagation();
-                }))
-        });
+        let branch_button = match &model.repo {
+            Repo::At { top, branch, .. } => base.map(|selected| {
+                let branch_chat = chat.id.clone();
+                let branch_repo = top.clone();
+                let base_label = selected
+                    .map(branch_label)
+                    .or(branch.as_deref())
+                    .unwrap_or("HEAD");
+                controls::text_button("draft-base-branch", format!("from {base_label}"))
+                    .header()
+                    .shrink()
+                    .icon(IconName::GitBranch)
+                    .tooltip(format!("Base branch: {base_label}"))
+                    .loading(model.draft_branches_loading)
+                    .disabled_because(busy)
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        this.open_draft_branch_menu(
+                            &branch_chat,
+                            branch_repo.clone(),
+                            event.position(),
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }))
+            }),
+            Repo::Reading => Some(
+                controls::text_button("draft-checking-git", "Checking Git…")
+                    .header()
+                    .loading(true),
+            ),
+            Repo::Failed(_) | Repo::None => {
+                let reason = match &model.repo {
+                    Repo::Failed(error) => error.clone(),
+                    _ => "No Git repository here. Choose Local or retry.".into(),
+                };
+                let id = chat.id.clone();
+                Some(
+                    controls::text_button("draft-retry-git", "Retry Git")
+                        .header()
+                        .tooltip("Could not read Git status")
+                        .detail(reason)
+                        .disabled_because(busy)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if let Some((_, chat)) = this.chat_pane(&id)
+                                && let Some(model) = this.chat.chats.get_mut(&id)
+                            {
+                                model.repo = Repo::Reading;
+                                this.read_chat_repo(&chat, cx);
+                                cx.notify();
+                            }
+                        })),
+                )
+            }
+        };
         Some(
             div()
                 .mt_2()
@@ -979,12 +1015,8 @@ impl CompiApp {
             return;
         };
         let DraftReturn { draft, .. } = back;
-        let draft = PaneContent::Chat(crate::chat::new_chat(
-            draft.harness,
-            draft.environment,
-            draft.folder,
-            draft.prefer,
-        ));
+        let (harness, prefer) = (draft.harness, draft.prefer);
+        let draft = PaneContent::Chat(restart_draft(draft, harness, prefer));
         let terminal = self
             .workspace
             .as_ref()
@@ -1150,7 +1182,9 @@ impl CompiApp {
                 menu_item(
                     name,
                     cx.listener(move |this, _, window, cx| {
-                        this.switch_draft_project(&chat, project.clone(), window, cx);
+                        if !checked {
+                            this.switch_draft_project(&chat, project.clone(), window, cx);
+                        }
                         cx.notify();
                     }),
                 )

@@ -74,25 +74,8 @@ pub(super) fn native_path(environment: &ContentEnvironment, path: &str) -> Optio
 /// With): a path on a WSL share is that distribution's Linux path; any other is the
 /// host's own.
 pub(super) fn system_content(path: &str) -> (ContentEnvironment, String) {
-    for share in [r"\\wsl.localhost\", r"\\wsl$\"] {
-        let Some(rest) = path
-            .get(..share.len())
-            .filter(|start| start.eq_ignore_ascii_case(share))
-            .map(|_| &path[share.len()..])
-        else {
-            continue;
-        };
-        let (distribution, rest) = rest.split_once('\\').unwrap_or((rest, ""));
-        if !distribution.is_empty() {
-            return (
-                ContentEnvironment::Wsl {
-                    distribution: distribution.to_owned(),
-                },
-                format!("/{}", rest.replace('\\', "/").trim_end_matches('/')),
-            );
-        }
-    }
-    (ContentEnvironment::Host, path.to_owned())
+    crate::content_path::wsl_share(path)
+        .unwrap_or_else(|| (ContentEnvironment::Host, path.to_owned()))
 }
 
 /// A file the system's picker returned, as a program in `environment` names it: a

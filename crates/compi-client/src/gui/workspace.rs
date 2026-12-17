@@ -1099,6 +1099,7 @@ impl CompiApp {
             layout: None,
             divider_drag: None,
             closing_focus: None,
+            closing_panes: Vec::new(),
             preview_layout: None,
             last_resize: Instant::now() - Duration::from_secs(1),
             loading_surfaces: false,
@@ -2001,6 +2002,12 @@ impl CompiApp {
             | WorkspaceMutation::DetachPane { pane_id } => Some(pane_id.clone()),
             _ => None,
         };
+        self.closing_panes = unsaved::removed_panes(workspace, &operation);
+        if !self.closing_panes.is_empty() {
+            for view in &mut self.surface_views {
+                view.closing = self.closing_panes.contains(&view.pane_id);
+            }
+        }
         let mutation = MutationRequest {
             server_id: workspace.server_id.clone(),
             expected_generation: workspace.server_generation.clone(),
@@ -2666,6 +2673,12 @@ impl CompiApp {
                 self.preview_layout = None;
                 self.divider_drag = None;
                 let closing_focus = self.closing_focus.take();
+                if !self.closing_panes.is_empty() {
+                    self.closing_panes.clear();
+                    for view in &mut self.surface_views {
+                        view.closing = false;
+                    }
+                }
                 match result {
                     Ok((workspace, receipt)) => {
                         self.global_error = None;
@@ -3242,6 +3255,7 @@ impl CompiApp {
                     closed: Arc::new(AtomicBool::new(true)),
                     mirror: ScreenMirror::default(),
                     state: ConnectionState::Connecting,
+                    closing: self.closing_panes.contains(&pane_id),
                     error: None,
                     final_attachment_attempted: false,
                     runtime_unavailable: false,

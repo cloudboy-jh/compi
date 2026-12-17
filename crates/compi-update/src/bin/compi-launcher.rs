@@ -11,7 +11,6 @@ fn main() {
 }
 fn run() -> compi_update::Result<()> {
     let target = InstallTarget::detect()?;
-    let lock = guard_client_launch()?;
     let mut arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     let generation = if arguments
         .first()
@@ -31,8 +30,8 @@ fn run() -> compi_update::Result<()> {
     } else {
         None
     };
+    let _lock = guard_client_launch(&target)?;
     let executable = selected_executable(&target.root, generation.as_deref())?;
-    drop(lock);
     let mut command = std::process::Command::new(executable);
     command.args(arguments);
     // The daemon is a console program; without a console here Windows would open one for it.

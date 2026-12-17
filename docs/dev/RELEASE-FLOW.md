@@ -15,7 +15,7 @@ Build → commit → choose a useful batch → package and check → publish →
 
 1. **Choose the cutoff.** Select the exact commit and included changes. Everything in that snapshot ships; no routine cherry-picking or release branch is required.
 2. **Write the notes.** Rewrite [`docs/user/release-notes.md`](../user/release-notes.md): first line `# <version>`, then 3–5 one-line summary bullets, then `##` sections with short user-facing changes, fixes, platform limitations, and whether updating requires ending running shells. Do not paste a commit log or claim unfinished features.
-3. **Set the version.** Update the root workspace version, Setup's version in `installer/bootstrapper/Cargo.toml` (`tools/build-installer.ps1` refuses a mismatch) and the lockfile consistently. Check any packaging/version references required by the existing scripts. When the daemon protocol changed, update the protocol pinned in `tools/sign-release-metadata.py`, `tools/smoke-update-cycle.py`, `tools/smoke-macos-bundle.sh`, `tools/smoke-windows-distribution.ps1` and `tools/smoke-windows-installed-update.ps1`, then check the signed metadata's `daemon_protocol` on the draft.
+3. **Set the version.** Update the root workspace version, Setup's version in `installer/bootstrapper/Cargo.toml` (`tools/build-installer.ps1` refuses a mismatch) and the lockfile consistently. Packaging and smoke checks read the daemon protocol from `compi-protocol`. Check the signed metadata's `daemon_protocol` on the draft.
 4. **Check the source.** Run the existing relevant formatting, lint, tests, and CI. Keep verification bounded to the changed behavior and existing release requirements; no new blanket qualification matrix.
 5. **Commit and tag.** With explicit authorization, commit release preparation and tag that exact commit as `v<workspace-version>`. Push the tag to trigger the Release workflow. Never move an already published tag to different source.
 6. **Check the draft.** Both platform jobs, package smoke checks, checksums, and metadata signing must succeed. Check the packaged app and the update from the previous published version where native hosts are available. State unavailable checks plainly; do not treat cross-compilation as native qualification.
@@ -28,14 +28,14 @@ A failed package/update check is a blocker to investigate, not a reason to inven
 
 ## Existing release and updater behavior
 
-Checked against the code at v0.9.8:
+Required gates:
 
 - A `v*` tag triggers the Release workflow. Build scripts check the expected tag against the workspace version.
-- Windows and macOS packages are built and smoke-checked; the publish job depends on both jobs.
+- Full Core CI runs before packaging. Windows and macOS packages must pass native smoke checks, including the Windows installed-update qualification, before the draft can be created.
 - Checksums are combined/verified and native release metadata is signed with `docs/user/release-notes.md` as its notes. The Windows job fails first if that file's heading does not match the tag.
 - The Windows job also publishes the Setup as stable-named `Compi-Setup.exe` (in `SHA256SUMS.txt`) with its own signed `compi-setup-<platform>.json`. In-app **Repair Compi** downloads it from the latest release, so check both are on the draft.
 - The workflow creates a draft GitHub release for deliberate publication.
-- A manual dispatch without `release_tag` produces build artifacts only. To recover a draft blocked by a stuck advisory installed-update check, dispatch from `main` with the existing `release_tag` and `check_installed_update=false`. Both native jobs still check out that tag and verify their packages. Record the skipped installed check; it is not an upgrade result.
+- A manual dispatch without `release_tag` produces build artifacts only. For an installed-update failure, inspect `windows-installed-update-qualification` and use the dedicated Windows installed-update workflow to diagnose the same build. A diagnostic run does not replace the release gate.
 - The updater requests GitHub's latest release and rejects drafts/prereleases. Pushing commits or a tag alone does not make an update available.
 - Update checks do not silently download, install, close windows, or restart daemons.
 

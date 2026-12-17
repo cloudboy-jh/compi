@@ -93,15 +93,20 @@ $null = Register-EngineEvent -SourceIdentifier PowerShell.OnIdle -Action {
         try { [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt() } catch { }
     }
 }
-# The folder as OSC 7, for a folder on a drive; Compi keeps the last one otherwise.
+# Keep the WSL share as the file URI's authority, not part of a drive or Linux path.
 function global:__compi_location_report {
     $location = $ExecutionContext.SessionState.Path.CurrentLocation
-    if ($location.Provider.Name -eq 'FileSystem' -and $location.ProviderPath -match '^[A-Za-z]:') {
-        $path = $location.ProviderPath
-        $segments = $path.Substring(2).Split('\') | ForEach-Object { [Uri]::EscapeDataString($_) }
-        return "$([char]27)]7;file://localhost/$($path.Substring(0, 2))$($segments -join '/')$([char]7)"
-    }
-    ''
+    if ($location.Provider.Name -ne 'FileSystem') { return '' }
+    $path = $location.ProviderPath
+    if ($path -match '^[A-Za-z]:') {
+        $prefix = "localhost/$($path.Substring(0, 2))"
+        $rest = $path.Substring(2)
+    } elseif ($path -match '^\\\\(wsl\.localhost|wsl\$)(\\[^\\]+.*)$') {
+        $prefix = $Matches[1]
+        $rest = $Matches[2]
+    } else { return '' }
+    $segments = $rest.Split('\') | ForEach-Object { [Uri]::EscapeDataString($_) }
+    "$([char]27)]7;file://$prefix$($segments -join '/')$([char]7)"
 }
 # The default WSL distribution and its user's home, read from the registry and the
 # distribution's /etc/passwd until found once; $null without WSL.

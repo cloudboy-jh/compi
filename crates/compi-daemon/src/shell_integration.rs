@@ -1345,6 +1345,47 @@ mod windows_tests {
     }
 
     #[test]
+    fn powershell_reports_a_wsl_folder_for_an_automatic_split() {
+        let distribution = compi_protocol::wsl::directory_distribution(None).unwrap();
+        let name = format!("compi split %;π {}", std::process::id());
+        let folder = format!(r"\\wsl.localhost\{distribution}\tmp\{name}");
+        std::fs::create_dir(&folder).unwrap();
+        let output = Command::new(powershell_program())
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(concat!(
+                "$ErrorActionPreference = 'Stop'\n",
+                "Set-Variable HOME $env:COMPI_TEST_FOLDER -Force\n",
+                include_str!("../../../assets/compi-shell.ps1"),
+                "\nSet-Location -LiteralPath $env:COMPI_TEST_FOLDER\n",
+                "[Console]::Write((__compi_location_report))"
+            ))
+            .env("COMPI_TEST_FOLDER", &folder)
+            .env_remove("COMPI_CLI")
+            .output();
+        let mut terminal = crate::terminal::TerminalState::new(12, 3);
+        if let Ok(output) = &output {
+            terminal.advance(&output.stdout);
+        }
+        let reported = terminal.current_directory();
+        let launch = reported.map(|path| compi_protocol::wsl::resolve_launch(Some(path), None));
+        std::fs::remove_dir(&folder).unwrap();
+        let output = output.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(reported, Some(folder.as_str()));
+        assert_eq!(
+            compi_protocol::WindowsShell::Automatic.for_directory(reported),
+            compi_protocol::WindowsShell::Wsl
+        );
+        let launch = launch.unwrap().unwrap();
+        assert_eq!(launch.distribution, distribution);
+        assert_eq!(launch.directory, format!("/tmp/{name}"));
+    }
+
+    #[test]
     fn the_users_powershell_7_wins_over_windows_powershell() {
         let root = std::env::temp_dir().join(format!("compi-pwsh-{}", std::process::id()));
         let on_path = root.join("bin");

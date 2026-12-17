@@ -1,0 +1,76 @@
+name: Windows installed-update qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_run_id:
+        description: "Release run with distribution-Windows-x64 matching this checkout's version"
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  installed-update:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Require this repository's Release workflow, never a PR artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.release_run_id }}
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || exit 1
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" | jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .path == ".github/workflows/release.yml" and .head_repository.full_name == $repo and
+            (.event == "push" or .event == "workflow_dispatch")'
+      - uses: actions/download-artifact@v7
+        with:
+          name: distribution-Windows-x64
+          path: target/distribution
+          run-id: ${{ inputs.release_run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify downloaded package hashes
+        shell: bash
+        working-directory: target/distribution
+        run: sha256sum --check SHA256SUMS-Windows-x64.txt
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
+          workspaces: . -> target/installer/product
+          save-if: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+      - name: Provision default WSL2 distribution
+        uses: Vampire/setup-wsl@d1da7f2c0322a5ee4f24975344f67fc0f5baf364 # v7
+        with:
+          distribution: Ubuntu-24.04
+          set-as-default: 'true'
+          wsl-version: '2'
+      - name: Prepare pinned Microsoft ConPTY runtime
+        shell: pwsh
+        run: .\tools\prepare-conpty.ps1
+      - name: Verify installed Setup migration, service repair and in-app update
+        timeout-minutes: 60
+        shell: pwsh
+        run: .\tools\smoke-windows-installed-update.ps1 -DistributionDirectory target/distribution
+      - name: Preserve installed-update qualification evidence
+        if: always()
+        timeout-minutes: 3
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-installed-update-qualification
+          path: |
+            target/distribution-smoke/installed-*/**/*.json
+            target/distribution-smoke/installed-*/**/*.log
+            target/distribution-smoke/installed-*/**/*.xml
+            target/distribution-smoke/installed-*/**/*.png
+          if-no-files-found: ignore

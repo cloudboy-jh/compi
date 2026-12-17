@@ -389,6 +389,7 @@ struct SurfaceView {
     closed: Arc<AtomicBool>,
     mirror: ScreenMirror,
     state: ConnectionState,
+    closing: bool,
     error: Option<PaneError>,
     final_attachment_attempted: bool,
     runtime_unavailable: bool,
@@ -425,7 +426,8 @@ struct SurfaceView {
 
 impl SurfaceView {
     fn send(&mut self, message: ClientMessage) {
-        if matches!(message, ClientMessage::Input { .. }) && self.state != ConnectionState::Attached
+        if matches!(message, ClientMessage::Input { .. })
+            && (self.closing || self.state != ConnectionState::Attached)
         {
             return;
         }
@@ -1184,6 +1186,8 @@ struct CompiApp {
     /// The pane a close moved the keyboard away from until the daemon answers; a
     /// refused close gives it back.
     closing_focus: Option<PaneId>,
+    /// Also covers the last pane of a tab, where focus has nowhere to move yet.
+    closing_panes: Vec<PaneId>,
     preview_layout: Option<LayoutNode>,
     last_resize: Instant,
     loading_surfaces: bool,
