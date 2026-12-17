@@ -4,6 +4,8 @@ Open work only. Product scope and order live in the vault's `feat and bugs.md`; 
 
 Latest public release: [0.10.2](https://github.com/cloudboy-jh/compi/releases/tag/v0.10.2), daemon protocol 49, workspace format 12. The local 0.10.3 candidate uses protocol 50. Updating requires consent to restart the local daemon and end its running shells and chats.
 
+Agent-era build order (Dec 2026): [Work priorities](PRIORITIES.md).
+
 ## Next
 
 - **Agent access:** sign in to Pi in WSL (`pi`, then `/login`) before `agent-smoke --agent pi --env wsl`. The 0.10.3 run reported no API key. Claude Code also needs a fresh login.
