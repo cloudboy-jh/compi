@@ -1347,9 +1347,21 @@ mod windows_tests {
     #[test]
     fn powershell_reports_a_wsl_folder_for_an_automatic_split() {
         let distribution = compi_protocol::wsl::directory_distribution(None).unwrap();
-        let name = format!("compi split %;π {}", std::process::id());
-        let folder = format!(r"\\wsl.localhost\{distribution}\tmp\{name}");
-        std::fs::create_dir(&folder).unwrap();
+        // Own the fixture from Linux. Only the paths under test need the UNC provider.
+        let created = wsl_command(Some(&distribution), None)
+            .args(["/bin/mktemp", "-d", "/var/tmp/compi split %;π XXXXXXXXXX"])
+            .output()
+            .unwrap();
+        assert!(
+            created.status.success(),
+            "{}",
+            String::from_utf8_lossy(&created.stderr)
+        );
+        let directory = std::str::from_utf8(&created.stdout).unwrap().trim_end();
+        let folder = format!(
+            r"\\wsl.localhost\{distribution}{}",
+            directory.replace('/', "\\")
+        );
         let output = Command::new(powershell_program())
             .args(["-NoProfile", "-NonInteractive", "-Command"])
             .arg(concat!(
@@ -1368,7 +1380,9 @@ mod windows_tests {
         }
         let reported = terminal.current_directory();
         let launch = reported.map(|path| compi_protocol::wsl::resolve_launch(Some(path), None));
-        std::fs::remove_dir(&folder).unwrap();
+        let cleanup = wsl_command(Some(&distribution), None)
+            .args(["/bin/rmdir", "--", directory])
+            .output();
         let output = output.unwrap();
         assert!(
             output.status.success(),
@@ -1382,7 +1396,13 @@ mod windows_tests {
         );
         let launch = launch.unwrap().unwrap();
         assert_eq!(launch.distribution, distribution);
-        assert_eq!(launch.directory, format!("/tmp/{name}"));
+        assert_eq!(launch.directory, directory);
+        let cleanup = cleanup.unwrap();
+        assert!(
+            cleanup.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cleanup.stderr)
+        );
     }
 
     #[test]
