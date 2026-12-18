@@ -2,7 +2,7 @@
 // console window before the GUI client appears.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use compi_update::{InstallTarget, guard_client_launch, selected_executable};
+use compi_update::{InstallTarget, selected_executable};
 fn main() {
     if let Err(error) = run() {
         report(&format!("Compi launch failed: {error}"));
@@ -11,7 +11,7 @@ fn main() {
 }
 fn run() -> compi_update::Result<()> {
     let target = InstallTarget::detect()?;
-    let lock = guard_client_launch()?;
+    let _lock = target.guard_client_launch()?;
     let mut arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     let generation = if arguments
         .first()
@@ -32,7 +32,6 @@ fn run() -> compi_update::Result<()> {
         None
     };
     let executable = selected_executable(&target.root, generation.as_deref())?;
-    drop(lock);
     let mut command = std::process::Command::new(executable);
     command.args(arguments);
     // The daemon is a console program; without a console here Windows would open one for it.

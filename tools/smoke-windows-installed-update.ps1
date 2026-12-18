@@ -3,6 +3,7 @@ param([string]$DistributionDirectory = 'target/distribution')
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'smoke-windows-process.ps1')
 # Never install, stop a daemon, or touch a task on a developer/self-hosted account.
 if (-not $IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
     throw 'Installed update qualification requires a fresh native GitHub-hosted Windows runner'
@@ -16,7 +17,7 @@ $registration = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Compi
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $taskName = "Compi Daemon-$sid"
 $existingTasks = @(Get-ScheduledTask | Where-Object { $_.TaskName -like 'Compi Daemon*' })
-$existingProcesses = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('compi.exe', 'compi-daemon.exe', 'compi-update-worker.exe', 'compi-launcher.exe') })
+$existingProcesses = @(Get-CimInstance Win32_Process -OperationTimeoutSec 10 | Where-Object { $_.Name -in @('compi.exe', 'compi-daemon.exe', 'compi-update-worker.exe', 'compi-launcher.exe') })
 $existingRegistrations = @(foreach ($hive in @('HKCU:', 'HKLM:')) {
     foreach ($branch in @('Software\Microsoft\Windows\CurrentVersion\Uninstall', 'Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')) {
         $uninstallRoot = Join-Path $hive $branch
@@ -54,8 +55,11 @@ foreach ($path in @($setup, $portable)) { if (-not (Test-Path -LiteralPath $path
 $run = Join-Path $projectRoot ('target\distribution-smoke\installed-' + [guid]::NewGuid().ToString('N'))
 $scaffold = Join-Path $env:RUNNER_TEMP ('compi-installed-fixture-' + [guid]::NewGuid().ToString('N'))
 $source = Join-Path $scaffold 'source'
-# The release workflow caches this directory and builds its smoke diagnostics there first.
-$build = Join-Path $projectRoot 'target\installer\diagnostics'
+# Reuse the packaged GUI's optimized GPUI dependencies on the hosted software renderer.
+# Distribution files have already been copied out and never get the disposable key.
+$build = Join-Path $projectRoot 'target\installer\product'
+$bin = Join-Path $build 'release'
+$products = @('-p', 'compi-client', '-p', 'compi-daemon', '-p', 'compi-update', '--bins')
 $privateKey = Join-Path $scaffold 'disposable-ed25519.key'
 $marker = Join-Path (Split-Path $root -Parent) '.Compi.compi-smoke-owned.json'
 $nonce = [guid]::NewGuid().ToString('N')
@@ -93,13 +97,7 @@ function Invoke-Setup([string]$Executable, [string]$Operation, [string]$Label) {
         $arguments += $Matches[0]
     }
     $arguments += '--silent'
-    $process = Start-Process -FilePath $Executable -ArgumentList $arguments -PassThru `
-        -RedirectStandardOutput (Join-Path $run "$Label.out.log") -RedirectStandardError (Join-Path $run "$Label.err.log")
-    try {
-        if (-not $process.WaitForExit(180000)) { throw "Setup $Label timed out" }
-        $process.WaitForExit()
-        if ($process.ExitCode -notin @(0, 1641, 3010)) { throw "Setup $Label failed ($($process.ExitCode)); see $run" }
-    } finally { $process.Dispose() }
+    Invoke-SmokeProcess $Executable $arguments $run $Label -Seconds 180 -ExpectedExitCodes @(0, 1641, 3010)
 }
 function Assert-Owned {
     if (-not $owned -or -not (Test-Path -LiteralPath $marker)) { throw 'No installed qualification ownership' }
@@ -140,12 +138,12 @@ function Read-Installed([string]$ExpectedVersion, [string]$Label) {
     return $value
 }
 function Get-OwnedProcesses {
-    $processes = @(Get-CimInstance Win32_Process | Where-Object {
+    $processes = @(Get-CimInstance Win32_Process -OperationTimeoutSec 10 | Where-Object {
         $_.Name -in @('compi.exe', 'compi-daemon.exe', 'compi-update-worker.exe') -and
         $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)
     })
     foreach ($process in $processes) {
-        $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid
+        $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -OperationTimeoutSec 10
         if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne $sid) { throw 'An installed-root process belongs to another account; refusing mutation' }
     }
     return $processes
@@ -159,12 +157,10 @@ function Stop-OwnedDefault {
     $processes = @(Get-OwnedProcesses | Where-Object { $_.Name -eq 'compi-daemon.exe' -and $_.CommandLine -notmatch '--instance(?:\s|=)' })
     if ($processes.Count) {
         if (-not $probe) { throw 'Cannot safely stop installed default daemon without existing-only probe' }
-        & $probe --existing workspace | Set-Content -LiteralPath (Join-Path $run 'default-before-stop.json')
-        if ($LASTEXITCODE -ne 0) { throw 'Owned default processes exist without an inspectable endpoint' }
-        $workspace = Get-Content -LiteralPath (Join-Path $run 'default-before-stop.json') -Raw | ConvertFrom-Json
+        Invoke-SmokeProcess $probe @('--existing', 'workspace') $run 'default-before-stop' -Seconds 10
+        $workspace = Get-Content -LiteralPath (Join-Path $run 'default-before-stop.out.log') -Raw | ConvertFrom-Json
         if (@($workspace.surfaces).Count -ne 0) { throw 'Refusing to stop default daemon with live shell work' }
-        & $probe --existing shutdown
-        if ($LASTEXITCODE -ne 0) { throw 'Owned default shutdown failed' }
+        Invoke-SmokeProcess $probe @('--existing', 'shutdown') $run 'default-stop' -Seconds 15
     }
     Wait-Condition -Description 'owned idle default daemon and supervisor exit' -Condition {
         $remaining = @(Get-OwnedProcesses | Where-Object { $_.Name -eq 'compi-daemon.exe' -and $_.CommandLine -notmatch '--instance(?:\s|=)' })
@@ -195,14 +191,13 @@ try {
     $env:CARGO_TARGET_DIR = $build
     Push-Location $source
     try {
-        Invoke-Cargo -Arguments @('build', '--locked', '-p', 'compi-update', '--bin', 'compi-release-metadata') -Label 'build-keygen'
-        $signer = Join-Path $build 'debug\compi-release-metadata.exe'
+        Invoke-Cargo -Arguments @('build', '--release', '--locked', '-p', 'compi-update', '--bin', 'compi-release-metadata') -Label 'build-keygen'
+        $signer = Join-Path $bin 'compi-release-metadata.exe'
         $publicKey = (& $signer keygen --private-key $privateKey | Out-String).Trim()
         if ($LASTEXITCODE -ne 0 -or [Convert]::FromBase64String($publicKey).Length -ne 32) { throw 'Disposable key generation failed' }
         $env:COMPI_UPDATE_PUBLIC_KEY = $publicKey
-        Invoke-Cargo -Arguments @('build', '--locked', '-p', 'compi-client', '-p', 'compi-daemon', '-p', 'compi-update', '--bins', '--examples') -Label 'build-fixture-baseline'
+        Invoke-Cargo -Arguments (@('build', '--release', '--locked') + $products + @('--example', 'compi-probe', '--example', 'compi-update-smoke')) -Label 'build-fixture-baseline'
     } finally { Pop-Location }
-    $bin = Join-Path $build 'debug'
     $probe = Join-Path $bin 'examples\compi-probe.exe'
     $driver = Join-Path $run 'compi-update-smoke.exe'
     Copy-Item -LiteralPath (Join-Path $bin 'examples\compi-update-smoke.exe') -Destination $driver
@@ -276,7 +271,7 @@ print(json.dumps(m['setup']))
     [IO.File]::WriteAllText($snapshotManifest, $updatedManifest, $utf8)
     Push-Location $source
     try {
-        Invoke-Cargo -Arguments @('build', '--offline', '-p', 'compi-client', '-p', 'compi-daemon', '-p', 'compi-update', '--bins') -Label 'build-fixture-future'
+        Invoke-Cargo -Arguments (@('build', '--release', '--offline') + $products) -Label 'build-fixture-future'
     } finally { Pop-Location }
     $candidateDirectory = Join-Path $run 'future-payload'
     New-Item -ItemType Directory -Path $candidateDirectory | Out-Null
@@ -294,9 +289,10 @@ print(json.dumps(m['setup']))
         --output $run --daemon-protocol 50 --qualified-daemon $version --key-file $privateKey
     if ($LASTEXITCODE -ne 0) { throw 'Disposable candidate metadata signing failed' }
     $candidateMetadata = Join-Path $run 'compi-update-windows-x86_64.json'
-    & python (Join-Path $PSScriptRoot 'smoke-update-cycle.py') --installed-fixture --root $root `
-        --artifact $candidateArchive --metadata $candidateMetadata --probe $probe --driver $driver --evidence $run
-    if ($LASTEXITCODE -ne 0) { throw 'Real installed in-app qualification failed' }
+    & python -u (Join-Path $PSScriptRoot 'smoke-update-cycle.py') --installed-fixture --root $root `
+        --artifact $candidateArchive --metadata $candidateMetadata --probe $probe --driver $driver --evidence $run 2>&1 |
+        Tee-Object -FilePath (Join-Path $run 'update-cycle.log') | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Real installed in-app qualification failed ($LASTEXITCODE); see update-cycle.log" }
     $cycleReceipts = @(Get-ChildItem -LiteralPath $run -Directory -Filter 'cycle-*' | ForEach-Object { Join-Path $_.FullName 'evidence.json' })
     if ($cycleReceipts.Count -ne 1 -or -not (Test-Path -LiteralPath $cycleReceipts[0])) { throw 'Missing exact installed cycle receipt' }
     $cycle = Get-Content -LiteralPath $cycleReceipts[0] -Raw | ConvertFrom-Json
@@ -335,8 +331,7 @@ print(json.dumps(m['setup']))
                 }
                 $named = @(Get-OwnedProcesses | Where-Object { $_.Name -eq 'compi-daemon.exe' -and $_.CommandLine -match ('--instance ' + [regex]::Escape($claim.instance) + '(?:\s|$)') })
                 if ($named.Count) {
-                    & $probe --existing --instance $claim.instance shutdown
-                    if ($LASTEXITCODE -ne 0) { throw 'Owned named qualification daemon cleanup failed' }
+                    Invoke-SmokeProcess $probe @('--existing', '--instance', $claim.instance, 'shutdown') $run 'named-stop' -Seconds 15
                 }
             }
             foreach ($guiProcess in @(Get-OwnedProcesses | Where-Object { $_.Name -eq 'compi.exe' })) {

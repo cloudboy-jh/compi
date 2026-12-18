@@ -1,5 +1,5 @@
-//! A content pane's repository and its diff tabs. While a pane is visible its folder's
-//! Git changes are read again every `CHECK_INTERVAL` (`repo_changes`); its sidebar can list
+//! A content pane's repository and its diff tabs. For shown panes in the active window,
+//! Git changes are read again every `CHECK_INTERVAL` (`repo_changes`); each sidebar can list
 //! them in two sections as `git status` does (Unstaged: the work tree against the index,
 //! untracked files included; Staged: the index against `HEAD`), and a change opens as a
 //! diff tab beside the file tabs (`open_diff`). An open diff is read again when its change's
@@ -89,6 +89,19 @@ pub(super) enum SidebarMode {
     Changes,
 }
 
+/// A refresh requested during a read. Only writes require a read even after focus moves.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reread {
+    Activation,
+    Write,
+}
+
+impl Reread {
+    fn needed(self, polling: bool) -> bool {
+        self == Self::Write || polling
+    }
+}
+
 /// The Git changes of a content pane's folder and the Changes list built from them.
 pub(super) struct RepoStatus {
     /// The folder read: the pane's root.
@@ -124,8 +137,7 @@ pub(super) struct RepoStatus {
     in_flight: Vec<InFlight>,
     /// Counts the writes sent, to tell their answers apart.
     writes: u64,
-    /// A write finished while a listing read was out: read again once it lands.
-    reread: bool,
+    reread: Option<Reread>,
     /// What the last write left under the commit box.
     outcome: Option<Outcome>,
     /// The keyboard selection: what the row shows, and where it was last.
@@ -395,7 +407,7 @@ impl RepoStatus {
             commit: None,
             in_flight: Vec::new(),
             writes: 0,
-            reread: false,
+            reread: None,
             outcome: None,
             selected: None,
             commits: HashMap::new(),
@@ -2336,11 +2348,26 @@ impl CompiApp {
         cx.notify();
     }
 
+    fn repo_polling_enabled(&self, window: &Window) -> bool {
+        window.is_window_active() && !self.update_quiesced.load(Ordering::Acquire)
+    }
+
+    /// Don't wait for the watch tick or the previous listing's interval on focus.
+    pub(super) fn resume_repo_polling(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.repo_polling_enabled(window) {
+            return;
+        }
+        let shown: Vec<_> = self.shown_content_panes().cloned().collect();
+        for pane_id in shown {
+            self.refresh_repo_now(&pane_id, Reread::Activation, window, cx);
+        }
+    }
+
     /// On the watch tick: reads each shown content pane's folder again once its interval
     /// passed since the last read finished, one read per pane at a time, and marks reads
     /// that take a while.
     pub(super) fn refresh_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.update_quiesced.load(Ordering::Acquire) {
+        if !self.repo_polling_enabled(window) {
             return;
         }
         let shown: Vec<PaneId> = self.shown_content_panes().cloned().collect();
@@ -2448,11 +2475,11 @@ impl CompiApp {
                 true
             }
         };
-        let reread = std::mem::take(&mut repo.reread);
+        let reread = repo.reread.take();
         if let Some((path, scope, line)) = repo.pending_open.take() {
             self.open_diff(pane_id, path, scope, line, window, cx);
         }
-        if reread {
+        if reread.is_some_and(|reason| reason.needed(self.repo_polling_enabled(window))) {
             self.request_repo_listing(pane_id, window, cx);
         }
         if changed {
@@ -2676,17 +2703,23 @@ impl CompiApp {
             .map(|(pane_id, _)| pane_id.clone())
             .collect();
         for pane_id in listing {
-            self.refresh_repo_now(&pane_id, window, cx);
+            self.refresh_repo_now(&pane_id, Reread::Write, window, cx);
         }
     }
 
     /// Reads `pane_id`'s folder now; a read already out is answered, then read again.
-    fn refresh_repo_now(&mut self, pane_id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
+    fn refresh_repo_now(
+        &mut self,
+        pane_id: &PaneId,
+        reason: Reread,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ui) = self.content.panes.get_mut(pane_id) else {
             return;
         };
         if ui.repo.reading.is_some() {
-            ui.repo.reread = true;
+            ui.repo.reread = ui.repo.reread.max(Some(reason));
         } else {
             self.request_repo_listing(pane_id, window, cx);
         }
@@ -4858,6 +4891,13 @@ fn indent_guides(levels: usize, border: u32) -> impl Iterator<Item = gpui::Div> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn losing_focus_cancels_queued_activation_but_not_post_write_refresh() {
+        assert!(!Reread::Activation.needed(false));
+        assert!(Reread::Activation.needed(true));
+        assert!(Reread::Write.max(Reread::Activation).needed(false));
+    }
 
     fn change(scope: GitScope, kind: GitChangeKind, path: &str) -> GitChange {
         GitChange {

@@ -430,11 +430,18 @@ impl ChatHub {
         for (id, chat) in ended {
             if chats.get(&id).is_some_and(|kept| Arc::ptr_eq(kept, &chat)) {
                 chats.remove(&id);
-                if let Some(record) = chat.end() {
-                    self.threads.save(record);
-                }
+                chat.end(&self.threads);
             }
         }
+    }
+
+    /// Once the daemon has stopped serving clients, even chats still held by panes
+    /// end. Wait for their final transcripts and any earlier saves and deletes.
+    pub(crate) fn shutdown(&self) {
+        for (_, chat) in lock(&self.chats).drain() {
+            chat.end(&self.threads);
+        }
+        self.threads.flush();
     }
 
     /// Every thread kept, newest change first, with what runs in it and whether a pane or
@@ -1119,9 +1126,7 @@ impl Drop for Locked<'_> {
 struct Agent {
     child: Child,
     input: ChildStdin,
-    stderr: Arc<Mutex<String>>,
-    #[cfg(windows)]
-    _job: Option<std::os::windows::io::OwnedHandle>,
+    tree: crate::process_tree::Tree,
 }
 
 /// How much of an answer a sign-in takes: a pasted redirect page fits.
@@ -1245,6 +1250,7 @@ impl Chat {
         })
         .and_then(|(mut command, started)| {
             inner.started = started;
+            crate::process_tree::isolate(&mut command);
             command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -1260,8 +1266,7 @@ impl Chat {
                 return;
             }
         };
-        #[cfg(windows)]
-        let job = unsafe { crate::conpty::create_kill_on_close_job(&child) }.ok();
+        let tree = crate::process_tree::Tree::of(&child);
         let output = child.stdout.take().expect("stdout is piped");
         let errors = child.stderr.take().expect("stderr is piped");
         let input = child.stdin.take().expect("stdin is piped");
@@ -1272,19 +1277,11 @@ impl Chat {
                 .name("compi-chat-stderr".into())
                 .spawn(move || keep_tail(errors, &stderr));
         }
-        {
-            let (chat, tail) = (self.clone(), stderr.clone());
-            let _ = thread::Builder::new()
-                .name("compi-chat".into())
-                .spawn(move || chat.read(output, generation, tail));
-        }
-        inner.agent = Some(Agent {
-            child,
-            input,
-            stderr,
-            #[cfg(windows)]
-            _job: job,
-        });
+        let chat = self.clone();
+        let _ = thread::Builder::new()
+            .name("compi-chat".into())
+            .spawn(move || chat.read(output, generation, stderr));
+        inner.agent = Some(Agent { child, input, tree });
         (wire.start)(inner);
     }
 
@@ -1340,15 +1337,31 @@ impl Chat {
                 self.check_providers();
             }
         }
-        let mut inner = self.lock();
-        if inner.closed || inner.generation != generation {
-            return;
-        }
-        let Some(mut agent) = inner.agent.take() else {
-            return;
+        // A server can close stdout and keep running. Leave the child available to
+        // stop rather than waiting for its exit while holding the chat lock.
+        let (mut inner, code) = loop {
+            let mut inner = self.lock();
+            if inner.closed || inner.generation != generation {
+                return;
+            }
+            let Some(agent) = inner.agent.as_mut() else {
+                return;
+            };
+            match agent.child.try_wait() {
+                Ok(None) => {
+                    drop(inner);
+                    thread::sleep(Duration::from_millis(20));
+                }
+                result => {
+                    inner.agent = None;
+                    break (
+                        inner,
+                        result.ok().flatten().and_then(|status| status.code()),
+                    );
+                }
+            }
         };
-        let code = agent.child.wait().ok().and_then(|status| status.code());
-        let tail = lock(&agent.stderr).trim().to_owned();
+        let tail = lock(&tail).trim().to_owned();
         let message = if code == Some(127) {
             not_installed(&self.content)
         } else {
@@ -1586,6 +1599,10 @@ impl Chat {
     /// at a turn's end, and the queue empties.
     fn restart(self: &Arc<Self>) {
         let mut inner = self.lock();
+        // An update or sign-in can finish after the chat ended.
+        if inner.closed {
+            return;
+        }
         if inner.thread.is_none() && inner.state.entries.is_empty() && inner.state.session.is_some()
         {
             inner.emit(ChatEvent::Session { session: None });
@@ -1903,10 +1920,9 @@ impl Chat {
         }
     }
 
-    /// Ends the chat once no pane or view holds it: a running turn is cancelled and ends
-    /// as a restart ends it, the harness stops and its status goes. Returns its thread to
-    /// save one last time, when it has one.
-    fn end(&self) -> Option<ThreadRecord> {
+    /// Ends the chat: a running turn is cancelled and ends as a restart ends it,
+    /// the harness stops, its status goes and its thread is saved one last time.
+    fn end(&self, threads: &Arc<ThreadStore>) {
         let mut inner = self.lock();
         let working = inner.state.working();
         if working {
@@ -1919,10 +1935,11 @@ impl Chat {
             inner.end_turn();
         }
         inner.save_thread(false);
-        let record = inner.thread_to_save(&self.content);
+        if let Some(record) = inner.thread_to_save(&self.content) {
+            threads.save(record);
+        }
         inner.closed = true;
         inner.watchers.clear();
-        record
     }
 }
 
@@ -2706,8 +2723,9 @@ impl Inner {
         }
     }
 
-    /// Stops the harness: its input closes, which ends it, and it is killed if it takes
-    /// longer than `STOP_GRACE`.
+    /// Standard-input harnesses get `STOP_GRACE` to exit after their input closes.
+    /// OpenCode's HTTP server ignores EOF. Stop its whole tree here, not on a
+    /// detached thread that might not run before the daemon exits.
     fn stop(&mut self) {
         self.generation += 1;
         self.initialized = false;
@@ -2716,11 +2734,14 @@ impl Inner {
         if let Some(Agent {
             mut child,
             input,
-            #[cfg(windows)]
-            _job,
-            ..
+            mut tree,
         }) = self.agent.take()
         {
+            if matches!(self.driver, Driver::OpenCode(_)) {
+                tree.kill(&mut child);
+                let _ = child.wait();
+                return;
+            }
             drop(input);
             let _ = thread::Builder::new()
                 .name("compi-chat-stop".into())
@@ -2732,10 +2753,8 @@ impl Inner {
                         }
                         thread::sleep(Duration::from_millis(20));
                     }
-                    let _ = child.kill();
+                    tree.kill(&mut child);
                     let _ = child.wait();
-                    #[cfg(windows)]
-                    drop(_job);
                 });
         }
     }
@@ -4289,8 +4308,8 @@ mod tests {
         let chat = provider_chat(id);
         chat.lock().agent = Some(Agent {
             input: child.stdin.take().unwrap(),
+            tree: crate::process_tree::Tree::of(&child),
             child,
-            stderr: Arc::default(),
         });
         let hub = ChatHub::default();
         lock(&hub.chats).insert(id.into(), chat.clone());
@@ -4959,6 +4978,45 @@ mod tests {
         ));
         assert_eq!(saved.chat.session.as_deref(), Some("s1"));
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn shutdown_saves_the_last_partial_reply_and_settles_the_open_turn() {
+        let folder =
+            std::env::temp_dir().join(format!("compi-threads-shutdown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let hub = ChatHub {
+            threads: Arc::new(ThreadStore::at(folder.clone())),
+            ..ChatHub::default()
+        };
+        let chat = provider_chat("chat-active");
+        {
+            let mut inner = lock(&chat.inner);
+            inner.start_prompt(text_prompt("build"));
+            inner.emit(ChatEvent::Entry {
+                entry: ChatEntry::Agent {
+                    text: "Working on it".into(),
+                },
+            });
+            inner.emit(ChatEvent::Entry {
+                entry: running_tool("build-1"),
+            });
+        }
+        lock(&hub.chats).insert(chat.content.id.clone(), chat);
+        hub.shutdown();
+
+        // Read from disk, not from the writer's queue.
+        let saved = ThreadStore::at(folder.clone()).load("chat-active").unwrap();
+        assert!(matches!(
+            saved.entries.as_slice(),
+            [
+                ChatEntry::User { ended_ms: Some(_), .. },
+                ChatEntry::Agent { text },
+                ChatEntry::Tool(tool),
+            ] if text == "Working on it" && tool.status == ChatToolStatus::Stopped
+                && tool.ended_ms.is_some()
+        ));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// A workspace whose one tab holds a content pane for each chat of `ids`.

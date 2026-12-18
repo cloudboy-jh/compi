@@ -11,6 +11,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'smoke-windows-process.ps1')
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $distribution = if ($DistributionDirectory) {
     (Resolve-Path $DistributionDirectory).Path
@@ -93,23 +94,8 @@ $startupLog = Join-Path $env:COMPI_DATA_DIR 'client-startup.log'
 
 function Invoke-Probe {
     param([string[]]$Arguments, [string]$Label)
-    $stdout = Join-Path $evidence "$Label-probe.out.log"
-    $stderr = Join-Path $evidence "$Label-probe.err.log"
-    Write-Host "[$([DateTime]::UtcNow.ToString('o'))] Probe $Label"
-    $process = Start-Process -FilePath $probe -ArgumentList $Arguments -PassThru -NoNewWindow `
-        -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-    try {
-        if (-not $process.WaitForExit(60000)) {
-            $process.Kill()
-            $process.WaitForExit(5000) | Out-Null
-            throw "Probe $Label exceeded 60 seconds; inspect $stdout and $stderr"
-        }
-        $process.WaitForExit()
-        if ($process.ExitCode -ne 0) {
-            throw "Probe $Label failed ($($process.ExitCode)); inspect $stdout and $stderr"
-        }
-        Get-Content -LiteralPath $stdout -Raw
-    } finally { $process.Dispose() }
+    Invoke-SmokeProcess $probe $Arguments $evidence "$Label-probe"
+    Get-Content -LiteralPath (Join-Path $evidence "$Label-probe.out.log") -Raw
 }
 
 function Wait-Condition {

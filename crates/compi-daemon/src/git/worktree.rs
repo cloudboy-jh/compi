@@ -651,7 +651,7 @@ mod tests {
     }
 
     impl TempRepo {
-        fn new() -> Option<Self> {
+        fn new() -> Self {
             static ID: AtomicU64 = AtomicU64::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "compi-worktree-test-{}-{}",
@@ -659,22 +659,13 @@ mod tests {
                 ID.fetch_add(1, Ordering::Relaxed)
             ));
             let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).ok()?;
-            let ok = Command::new("git")
-                .args(["init", "-q"])
-                .current_dir(&dir)
-                .status()
-                .ok()?
-                .success();
-            if !ok {
-                let _ = fs::remove_dir_all(&dir);
-                return None;
-            }
+            fs::create_dir(&dir).expect("create test repository directory");
             #[cfg(unix)]
             let link = {
                 let link = dir.with_extension("link");
                 let _ = fs::remove_file(&link);
-                std::os::unix::fs::symlink(&dir, &link).ok().map(|()| link)
+                std::os::unix::fs::symlink(&dir, &link).expect("link test repository");
+                Some(link)
             };
             #[cfg(not(unix))]
             let link = None;
@@ -683,12 +674,13 @@ mod tests {
                 worktrees: Vec::new(),
                 link,
             };
+            repo.git(&["init", "-q"]);
             repo.git(&["config", "user.name", "Test"]);
             repo.git(&["config", "user.email", "test@example.com"]);
             repo.write("shared.txt", "original\n");
             repo.git(&["add", "."]);
             repo.git(&["commit", "-qm", "initial"]);
-            Some(repo)
+            repo
         }
 
         fn root(&self) -> String {
@@ -755,9 +747,7 @@ mod tests {
 
     #[test]
     fn two_worktrees_isolate_concurrent_edits_and_warn_before_force_removal() {
-        let Some(mut repo) = TempRepo::new() else {
-            return;
-        };
+        let mut repo = TempRepo::new();
         let env = ContentEnvironment::Host;
         let root = repo.root();
 
@@ -904,9 +894,7 @@ mod tests {
 
     #[test]
     fn a_host_worktree_points_at_its_repository_by_a_relative_path() {
-        let Some(mut repo) = TempRepo::new() else {
-            return;
-        };
+        let mut repo = TempRepo::new();
         let (_, path, branch) = repo.create_worktree();
         let pointer = fs::read_to_string(PathBuf::from(&path).join(".git")).unwrap();
         let gitdir = pointer.trim_end().strip_prefix("gitdir: ").unwrap();
@@ -934,9 +922,7 @@ mod tests {
 
     #[test]
     fn a_worktree_branch_is_renamed_once_with_a_suffix_when_taken_and_removed_by_its_new_name() {
-        let Some(mut repo) = TempRepo::new() else {
-            return;
-        };
+        let mut repo = TempRepo::new();
         let env = ContentEnvironment::Host;
         let root = repo.root();
         let (_, path_a, branch_a) = repo.create_worktree();

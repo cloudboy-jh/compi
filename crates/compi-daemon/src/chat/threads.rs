@@ -243,7 +243,6 @@ impl ThreadStore {
     }
 
     /// Blocks until every change waiting so far is written.
-    #[cfg(test)]
     pub fn flush(&self) {
         let mut state = self.state();
         while state.writer || !state.pending.is_empty() {

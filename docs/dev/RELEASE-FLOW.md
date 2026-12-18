@@ -35,7 +35,7 @@ Checked against the code at v0.9.8:
 - Checksums are combined/verified and native release metadata is signed with `docs/user/release-notes.md` as its notes. The Windows job fails first if that file's heading does not match the tag.
 - The Windows job also publishes the Setup as stable-named `Compi-Setup.exe` (in `SHA256SUMS.txt`) with its own signed `compi-setup-<platform>.json`. In-app **Repair Compi** downloads it from the latest release, so check both are on the draft.
 - The workflow creates a draft GitHub release for deliberate publication.
-- A manual dispatch without `release_tag` produces build artifacts only. To recover a draft blocked by a stuck advisory installed-update check, dispatch from `main` with the existing `release_tag` and `check_installed_update=false`. Both native jobs still check out that tag and verify their packages. Record the skipped installed check; it is not an upgrade result.
+- A manual dispatch without `release_tag` produces build artifacts only. A release requires a passing installed Windows update check. If it fails, inspect `windows-installed-update-qualification` before retrying.
 - The updater requests GitHub's latest release and rejects drafts/prereleases. Pushing commits or a tag alone does not make an update available.
 - Update checks do not silently download, install, close windows, or restart daemons.
 

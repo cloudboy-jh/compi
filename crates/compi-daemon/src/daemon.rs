@@ -55,13 +55,12 @@ use windows::Win32::System::Threading::{
 #[cfg(windows)]
 use windows::core::PCWSTR;
 
+mod upload_store;
+
 const MAX_CONNECTION_UPLOADS: usize = 4;
-const REMOTE_IMAGE_STORE_BYTES: u64 = 512 * 1024 * 1024;
-const REMOTE_IMAGE_STORE_FILES: usize = 4096;
 const ACCEPT_RETRY_FIRST: Duration = Duration::from_millis(10);
 const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(1);
 static NEXT_UPLOAD: AtomicU64 = AtomicU64::new(1);
-static UPLOAD_STORE_LOCK: Mutex<()> = Mutex::new(());
 
 struct ImageUpload {
     temporary: PathBuf,
@@ -244,18 +243,18 @@ fn begin_image_upload(
         }
         match options.open(&temporary) {
             Ok(file) => {
-                return Ok((
-                    upload_id,
-                    ImageUpload {
-                        temporary,
-                        file: Some(file),
-                        extension,
-                        expected_bytes,
-                        expected_sha256,
-                        written: 0,
-                        hasher: Sha256::new(),
-                    },
-                ));
+                let upload = ImageUpload {
+                    temporary,
+                    file: Some(file),
+                    extension,
+                    expected_bytes,
+                    expected_sha256,
+                    written: 0,
+                    hasher: Sha256::new(),
+                };
+                // An idle connection can keep a partial upload open past cleanup age.
+                upload.file.as_ref().unwrap().lock()?;
+                return Ok((upload_id, upload));
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
@@ -301,28 +300,33 @@ fn finish_image_upload(mut upload: ImageUpload) -> Result<String> {
         )
         .into());
     }
-    upload
-        .file
-        .as_mut()
-        .ok_or("image upload is already finished")?
-        .sync_all()?;
-    upload.file.take();
     let actual: [u8; 32] = std::mem::take(&mut upload.hasher).finalize().into();
     if actual != upload.expected_sha256 {
         return Err("image upload checksum does not match".into());
     }
+    let file = upload
+        .file
+        .as_ref()
+        .ok_or("image upload is already finished")?;
+    file.set_modified(std::time::SystemTime::now())?;
+    file.sync_all()?;
     let root = upload
         .temporary
         .parent()
         .ok_or("image upload has no storage directory")?;
     let destination = root.join(format!("{}.{}", digest_hex(&actual), upload.extension));
-    let _store = UPLOAD_STORE_LOCK
-        .lock()
-        .map_err(|_| "remote image storage lock was poisoned")?;
+    // One store across all daemon instances. Serialize eviction, publication and reuse.
+    let store = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(".lock"))?;
+    store.lock()?;
+    upload.file.take();
     match std::fs::symlink_metadata(&destination) {
         Ok(_) => verify_image_file(&destination, upload.expected_bytes, &actual)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            ensure_upload_capacity(root, upload.expected_bytes)?;
+            upload_store::make_room(root, &upload.temporary, upload.expected_bytes)?;
             match std::fs::hard_link(&upload.temporary, &destination) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -368,32 +372,6 @@ fn upload_directory() -> Result<PathBuf> {
     Ok(root)
 }
 
-fn ensure_upload_capacity(root: &Path, incoming: u64) -> Result<()> {
-    let mut used = 0_u64;
-    let mut files = 0_usize;
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with('.') {
-            continue;
-        }
-        let metadata = std::fs::symlink_metadata(entry.path())?;
-        if !metadata.is_file() {
-            return Err("remote image storage contains an unexpected entry".into());
-        }
-        files = files.saturating_add(1);
-        used = used.saturating_add(metadata.len());
-    }
-    if files >= REMOTE_IMAGE_STORE_FILES || used.saturating_add(incoming) > REMOTE_IMAGE_STORE_BYTES
-    {
-        return Err(format!(
-            "remote image storage is full ({REMOTE_IMAGE_STORE_BYTES} bytes or {REMOTE_IMAGE_STORE_FILES} files)"
-        )
-        .into());
-    }
-    Ok(())
-}
-
 fn upload_extension(name: &str) -> Result<String> {
     if name.is_empty()
         || name.len() > 255
@@ -421,7 +399,7 @@ fn verify_image_file(path: &Path, expected_bytes: u64, expected_sha256: &[u8; 32
     if !metadata.is_file() || metadata.len() != expected_bytes {
         return Err("existing remote image does not match the uploaded content".into());
     }
-    let mut file = File::open(path)?;
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 16 * 1024];
     loop {
@@ -435,6 +413,8 @@ fn verify_image_file(path: &Path, expected_bytes: u64, expected_sha256: &[u8; 32
     if &actual != expected_sha256 {
         return Err("existing remote image checksum does not match".into());
     }
+    // A repeated paste needs the same grace period as a new upload.
+    file.set_modified(std::time::SystemTime::now())?;
     Ok(())
 }
 
@@ -570,6 +550,9 @@ pub fn run(instance: Option<&str>) -> Result<()> {
             let _ = handler.join();
         }
     }
+    // No connection can start another chat now, whether shutdown was requested
+    // directly, consented to during an update, or caused by a server failure.
+    crate::chat::hub().shutdown();
     let shutdown_reason = match &result {
         Ok(()) => "surface ended because the daemon stopped intentionally".to_owned(),
         Err(error) => format!("surface ended because the daemon failed: {error}"),

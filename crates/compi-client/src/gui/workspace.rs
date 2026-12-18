@@ -1168,8 +1168,12 @@ impl CompiApp {
         });
         this.subscriptions
             .push(cx.observe_window_activation(window, |this, window, cx| {
-                this.notifications.window_active = window.is_window_active();
-                this.report_focus(window.is_window_active() && this.overlay.is_none());
+                let active = window.is_window_active();
+                this.notifications.window_active = active;
+                this.report_focus(active && this.overlay.is_none());
+                if active {
+                    this.resume_repo_polling(window, cx);
+                }
                 cx.notify();
             }));
         let editor_keys = cx.entity().downgrade();

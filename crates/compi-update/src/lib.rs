@@ -491,12 +491,10 @@ impl UpdateManager {
             signature: release.signature.clone(),
         };
         let release = verify_manifest(&serde_json::to_vec(&envelope)?, &self.config)?;
-        let _lock = OperationLock::acquire(&target.root)?;
-        recover_locked(target)?;
+        let _lock = OperationLock::for_staging(target)?;
         ensure_newer_than_selected(target, &release.manifest.version)?;
         let attempt = unique_id();
         let state = state_dir(&target.root);
-        fs::create_dir_all(&state)?;
         let owned = state.join(format!("stage-{attempt}"));
         fs::create_dir(&owned)?;
         let result = (|| {
@@ -846,6 +844,61 @@ mod tests {
             verify_signed(&bytes, &config).unwrap().manifest.version,
             "1.1.0"
         );
+    }
+    #[test]
+    fn launch_can_overlap_staging_and_pruning_without_losing_the_download() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = InstallTarget {
+            kind: InstallationKind::PortableWindows,
+            root: directory.path().canonicalize().unwrap().join("Compi"),
+        };
+        let installed = target.root.join("versions/1.0.0");
+        fs::create_dir_all(&installed).unwrap();
+        fs::write(installed.join("compi.exe"), "installed").unwrap();
+        fs::write(installed.join("compi-daemon.exe"), "daemon").unwrap();
+        activate_msi_payload(&target.root, "1.0.0", "1.0.0").unwrap();
+
+        let (config, mut manifest, key) = signed();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for name in ["compi.exe", "compi-daemon.exe", "compi-update-worker.exe"] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"new").unwrap();
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        manifest.artifact.size = bytes.len() as u64;
+        manifest.artifact.sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let release = verify_manifest(&envelope(&manifest, &key), &config).unwrap();
+        let package = directory.path().join("package.zip");
+        fs::write(&package, bytes).unwrap();
+
+        let mut launch = None;
+        let prepared = prepare_local(
+            &release,
+            &target,
+            &package,
+            &config,
+            &Cancellation::new(),
+            |event| {
+                if event.phase == UpdatePhase::Staging && launch.is_none() {
+                    launch = target.guard_client_launch().unwrap();
+                    assert_eq!(
+                        selected_executable(&target.root, None).unwrap(),
+                        installed.join("compi.exe")
+                    );
+                    // Cleanup must not delete the in-progress, not-yet-journaled stage.
+                    prune(&target).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        let _launch = launch.unwrap();
+        assert!(OperationLock::acquire(&target.root).is_err());
+        let stale = state_dir(&target.root).join("stage-abandoned");
+        fs::create_dir(&stale).unwrap();
+        prune(&target).unwrap();
+        assert!(!stale.exists());
+        assert_eq!(fs::read(prepared.stage.join("compi.exe")).unwrap(), b"new");
     }
     #[test]
     fn cancellation_preserves_selected_payload() {

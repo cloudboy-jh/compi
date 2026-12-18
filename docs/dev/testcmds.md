@@ -32,7 +32,7 @@ Core CI allows 60 minutes on Windows for the serialized WSL suite and headless r
 
 ### Installer and in-app update qualification
 
-The bootstrapper (`compi-setup`) is a workspace member outside the default members. Run its behavioral library tests on their own with `cargo test --locked -p compi-setup --lib -- --test-threads=1`; Core CI's workspace tests exclude it. Setup embeds `installer/bootstrapper/payload/Compi.msi`, which the packaging script builds; without it the build script embeds an empty stand-in, so linting and building the workspace work, and the packaging script refuses a Setup that does not embed its package.
+The bootstrapper (`compi-setup`) is a workspace member outside the default members. Like Core CI, run its behavioral library tests separately with `cargo test --locked -p compi-setup --lib -- --test-threads=1`. Setup embeds `installer/bootstrapper/payload/Compi.msi`, which the packaging script builds; without it the build script embeds an empty stand-in, so linting and building the workspace work, and the packaging script refuses a Setup that does not embed its package.
 
 For 0.9.8, native qualification receipts, metadata signing and compatible-cycle checks use daemon protocol 47; [Release flow](RELEASE-FLOW.md) lists the scripts that pin it. The update-qualified client presentation format remains 5; it is separate from daemon workspace format 12.
 

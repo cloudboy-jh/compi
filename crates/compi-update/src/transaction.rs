@@ -63,6 +63,16 @@ impl InstallTarget {
             Ok(Self { kind, root })
         }
     }
+
+    /// Hold through payload launch or GUI registration. A never-updated copy needs no
+    /// updater directory, including when the product directory is read-only.
+    pub fn guard_client_launch(&self) -> Result<Option<OperationLock>> {
+        if !state_dir(&self.root).try_exists()? {
+            return Ok(None);
+        }
+        let (lock, _) = OperationLock::stable(self, LockMode::Launch)?;
+        Ok(Some(lock))
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -161,30 +171,72 @@ pub(crate) fn state_dir(root: &Path) -> PathBuf {
         root.join(".compi-update")
     }
 }
+#[derive(Clone, Copy)]
+enum LockMode {
+    Exclusive,
+    Launch,
+    Maintenance,
+}
+/// Setup, activation and rollback take the original installation lock exclusively.
+/// Launches and maintenance share it; only one process may write staging or prune.
 pub struct OperationLock {
-    file: File,
+    _maintenance: Option<File>,
+    _installation: File,
 }
 impl OperationLock {
     pub fn acquire(root: &Path) -> Result<Self> {
+        Self::lock(root, LockMode::Exclusive)
+    }
+    fn lock(root: &Path, mode: LockMode) -> Result<Self> {
         let state = state_dir(root);
         fs::create_dir_all(&state)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(state.join("operation.lock"))?;
-        file.try_lock_exclusive().map_err(|e| {
+        let open = |name: &str| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(state.join(name))
+        };
+        let busy = |e| {
             err(format!(
                 "Another install/update/repair/removal owns this installation: {e}"
             ))
-        })?;
-        Ok(Self { file })
+        };
+        let installation = open("operation.lock")?;
+        match mode {
+            LockMode::Exclusive => installation.try_lock_exclusive(),
+            LockMode::Launch | LockMode::Maintenance => FileExt::try_lock_shared(&installation),
+        }
+        .map_err(busy)?;
+        let maintenance = if matches!(mode, LockMode::Maintenance) {
+            let writer = open("maintenance.lock")?;
+            writer.try_lock_exclusive().map_err(busy)?;
+            Some(writer)
+        } else {
+            None
+        };
+        Ok(Self {
+            _maintenance: maintenance,
+            _installation: installation,
+        })
     }
-}
-impl Drop for OperationLock {
-    fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.file);
+    fn stable(target: &InstallTarget, mode: LockMode) -> Result<(Self, Option<Journal>)> {
+        loop {
+            let lock = Self::lock(&target.root, mode)?;
+            let journal = operation_status(target)?;
+            if !journal.as_ref().is_some_and(Journal::needs_recovery) {
+                return Ok((lock, journal));
+            }
+            // Never roll back under a shared lock. Recovery re-reads the journal under
+            // exclusive ownership; check again when we regain shared ownership.
+            drop(lock);
+            recover(target)?;
+        }
+    }
+    pub(crate) fn for_staging(target: &InstallTarget) -> Result<Self> {
+        let (lock, _) = Self::stable(target, LockMode::Maintenance)?;
+        Ok(lock)
     }
 }
 pub(crate) fn unique_id() -> String {
@@ -245,7 +297,9 @@ fn atomic_replace(from: &Path, to: &Path) -> Result<()> {
     }
 }
 pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path, max: u64) -> Result<T> {
-    let file = File::open(path)?;
+    read_json_file(File::open(path)?, max)
+}
+fn read_json_file<T: serde::de::DeserializeOwned>(file: File, max: u64) -> Result<T> {
     if file.metadata()?.len() > max {
         return Err(err("State file exceeds size limit"));
     }
@@ -332,6 +386,12 @@ pub struct Journal {
     pub error: Option<String>,
 }
 impl Journal {
+    fn needs_recovery(&self) -> bool {
+        matches!(
+            self.phase,
+            JournalStage::Activating | JournalStage::Activated | JournalStage::Relaunching
+        )
+    }
     pub(crate) fn prepared(
         target: InstallTarget,
         attempt: String,
@@ -719,22 +779,10 @@ fn restore_owned_task(_: &Journal, _: &OwnedTaskRegistration) -> Result<()> {
 }
 pub fn recover(target: &InstallTarget) -> Result<()> {
     let _lock = OperationLock::acquire(&target.root)?;
-    recover_locked(target)
-}
-pub(crate) fn recover_locked(target: &InstallTarget) -> Result<()> {
-    let path = state_dir(&target.root).join("journal.json");
-    if !path.exists() {
-        return Ok(());
-    }
-    let mut journal: Journal = read_json(&path, 1024 * 1024)?;
-    validate_journal(&path, &journal)?;
-    if journal.target.root != target.root || journal.target.kind != target.kind {
-        return Err(err("Recovery target does not match journal"));
-    }
-    if matches!(
-        journal.phase,
-        JournalStage::Activating | JournalStage::Activated | JournalStage::Relaunching
-    ) {
+    if let Some(mut journal) = operation_status(target)?
+        && journal.needs_recovery()
+    {
+        let path = operation_journal_path(target);
         // Older/missing requests cannot prove the default daemon was preserved.
         let request_path =
             state_dir(&target.root).join(format!("request-{}.json", journal.attempt));
@@ -887,6 +935,11 @@ fn refresh_root_files(journal: &Journal) {
         let backup = root_backup(journal, name);
         let result = (|| -> Result<()> {
             fs::copy(&source, &next)?;
+            if journal.phase == JournalStage::Complete {
+                // Startup cleanup runs alongside launches. No rollback copy is needed,
+                // and the launcher must never disappear between two renames.
+                return atomic_replace(&next, &destination);
+            }
             let previous = destination.is_file();
             if previous {
                 rename_retrying(&destination, &backup)?;
@@ -1558,8 +1611,7 @@ pub fn prepare_local(
         signature: release.signature.clone(),
     };
     let verified = verify_manifest(&serde_json::to_vec(&envelope)?, config)?;
-    let _lock = OperationLock::acquire(&target.root)?;
-    recover_locked(target)?;
+    let _lock = OperationLock::for_staging(target)?;
     ensure_newer_than_selected(target, &verified.manifest.version)?;
     cancel.check()?;
     verify_package(package, &verified.manifest.artifact)?;
@@ -1611,11 +1663,15 @@ pub fn new_receipt_token() -> String {
     unique_id()
 }
 pub fn operation_status(target: &InstallTarget) -> Result<Option<Journal>> {
-    let path = state_dir(&target.root).join("journal.json");
-    if !path.exists() {
-        return Ok(None);
-    }
-    let journal: Journal = read_json(&path, 1024 * 1024)?;
+    let path = operation_journal_path(target);
+    // Maintenance may atomically replace the journal or drop a stale download while
+    // a launcher reads it. Open once so the existence check and read cannot race.
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let journal: Journal = read_json_file(file, 1024 * 1024)?;
     validate_journal(&path, &journal)?;
     if journal.target.root != target.root || journal.target.kind != target.kind {
         return Err(err("Operation journal targets another installation"));
@@ -1623,9 +1679,7 @@ pub fn operation_status(target: &InstallTarget) -> Result<Option<Journal>> {
     Ok(Some(journal))
 }
 pub fn pending_update(target: &InstallTarget) -> Result<Option<PreparedUpdate>> {
-    let _lock = OperationLock::acquire(&target.root)?;
-    recover_locked(target)?;
-    let Some(journal) = operation_status(target)? else {
+    let (_lock, Some(journal)) = OperationLock::stable(target, LockMode::Maintenance)? else {
         return Ok(None);
     };
     if journal.phase != JournalStage::Prepared {
@@ -1714,17 +1768,6 @@ fn compare_payload(expected: &Path, existing: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Ordinary launches do not create updater state or require writable product directories.
-pub fn guard_client_launch() -> Result<Option<OperationLock>> {
-    let target = InstallTarget::detect()?;
-    let root = &target.root;
-    if !state_dir(root).exists() {
-        return Ok(None);
-    }
-    let lock = OperationLock::acquire(root)?;
-    recover_locked(&target)?;
-    Ok(Some(lock))
-}
 fn registry_directory() -> Result<PathBuf> {
     #[cfg(windows)]
     let data = match std::env::var_os("COMPI_DATA_DIR") {
@@ -1925,10 +1968,10 @@ struct Removed {
 /// Deletes what no transaction needs: every `versions\<v>` except the selected client and
 /// task generations and folders still in use, staging other than the pending or retryable
 /// package, retained macOS bundles nothing runs from, rollback leftovers, and transient
-/// files older than this process. Does nothing while another operation holds the lock or a
-/// journal is mid-activation. Quiet: outcomes go to the update log only.
+/// files older than this process. Skips concurrent writers and interrupted activations,
+/// not launches. Quiet: outcomes go to the update log only.
 pub fn prune(target: &InstallTarget) -> Result<()> {
-    let Ok(_lock) = OperationLock::acquire(&target.root) else {
+    let Ok(_lock) = OperationLock::lock(&target.root, LockMode::Maintenance) else {
         return Ok(());
     };
     prune_locked(
@@ -1953,12 +1996,7 @@ fn prune_locked(
                 return Ok(());
             }
         };
-    if journal.as_ref().is_some_and(|journal| {
-        matches!(
-            journal.phase,
-            JournalStage::Activating | JournalStage::Activated | JournalStage::Relaunching
-        )
-    }) {
+    if journal.as_ref().is_some_and(Journal::needs_recovery) {
         return Ok(());
     }
     let mut removed = Removed::default();
@@ -2852,8 +2890,14 @@ if ($t) {{ Assert-Owner $t.Principal.UserId @($t.Actions | ForEach-Object {{ $_.
         );
         atomic_json(&state_dir(&target.root).join("journal.json"), &journal).unwrap();
         preserved_daemon_request(&target, &journal);
-        recover(&target).unwrap();
+        // A shared reader must not let another launch roll back underneath it.
+        let reader = OperationLock::lock(&target.root, LockMode::Launch).unwrap();
+        assert!(target.guard_client_launch().is_err());
+        assert_eq!(read_selection(&target.root).unwrap(), Some(changed));
+        drop(reader);
+        let launch = target.guard_client_launch().unwrap().unwrap();
         assert_eq!(read_selection(&target.root).unwrap(), Some(previous));
+        drop(launch);
         assert_eq!(
             operation_status(&target).unwrap().unwrap().phase,
             JournalStage::RolledBack
@@ -3146,18 +3190,40 @@ done
         };
         restore_selection(&target.root, Some(&previous)).unwrap();
         let mut journal = journal(target.clone(), None, JournalStage::Activated);
-        journal.stage = directory.path().join("unrelated");
-        atomic_json(&state_dir(&target.root).join("journal.json"), &journal).unwrap();
-        assert!(recover(&target).is_err());
+        preserved_daemon_request(&target, &journal);
+        let owned = std::mem::replace(&mut journal.stage, directory.path().join("unrelated"));
+        let path = operation_journal_path(&target);
+        atomic_json(&path, &journal).unwrap();
+        assert_eq!(
+            recover(&target).unwrap_err().to_string(),
+            "Journal staging ownership rejected"
+        );
         assert_eq!(read_selection(&target.root).unwrap(), Some(previous));
+        // With only the stage corrected, recovery must reach and restore the old selection.
+        journal.stage = owned;
+        atomic_json(&path, &journal).unwrap();
+        recover(&target).unwrap();
+        assert_eq!(read_selection(&target.root).unwrap(), None);
     }
     #[test]
     fn operation_lock_serializes_and_releases_after_drop() {
         let directory = tempdir();
-        let lock = OperationLock::acquire(directory.path()).unwrap();
-        assert!(OperationLock::acquire(directory.path()).is_err());
+        let target = InstallTarget {
+            kind: InstallationKind::InstalledWindows,
+            root: directory.path().join("Compi"),
+        };
+        fs::create_dir(&target.root).unwrap();
+        assert!(target.guard_client_launch().unwrap().is_none());
+        assert!(!state_dir(&target.root).exists());
+        // Setup can own the installation even when no update journal exists.
+        let lock = OperationLock::acquire(&target.root).unwrap();
+        assert!(OperationLock::acquire(&target.root).is_err());
+        assert!(target.guard_client_launch().is_err());
         drop(lock);
-        let _next = OperationLock::acquire(directory.path()).unwrap();
+        let launch = target.guard_client_launch().unwrap().unwrap();
+        assert!(OperationLock::acquire(&target.root).is_err());
+        drop(launch);
+        let _next = OperationLock::acquire(&target.root).unwrap();
     }
     fn entries(directory: &Path) -> Vec<String> {
         let mut names = fs::read_dir(directory)

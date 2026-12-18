@@ -108,6 +108,10 @@ struct DaemonGuard {
 
 impl DaemonGuard {
     fn start() -> Self {
+        Self::start_with_shell(None)
+    }
+
+    fn start_with_shell(script: Option<&str>) -> Self {
         let test_lock = DAEMON_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -123,7 +127,7 @@ impl DaemonGuard {
         let directory = std::env::temp_dir().join(format!("compi-{instance}"));
         fs::create_dir(&directory).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
-        let child = Self::spawn(&instance, &directory);
+        let child = Self::spawn(&instance, &directory, script);
         let mut daemon = Self {
             child,
             instance,
@@ -134,12 +138,21 @@ impl DaemonGuard {
         daemon
     }
 
-    fn spawn(instance: &str, directory: &std::path::Path) -> Child {
+    fn spawn(instance: &str, directory: &std::path::Path, script: Option<&str>) -> Child {
+        let shell = match script {
+            Some(script) => {
+                let path = directory.join("login-shell");
+                fs::write(&path, script).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+                path
+            }
+            None => PathBuf::from("/bin/bash"),
+        };
         let log = fs::File::create(directory.join("daemon.log")).unwrap();
         Command::new(env!("CARGO_BIN_EXE_compi-daemon"))
             .args(["--instance", instance])
             .env("COMPI_DATA_DIR", directory)
-            .env("SHELL", "/bin/bash")
+            .env("SHELL", shell)
             .env("HOME", directory)
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
@@ -228,12 +241,16 @@ impl DaemonGuard {
                 .is_socket(),
             "abrupt daemon death should leave the stale endpoint to recover"
         );
-        self.child = Self::spawn(&self.instance, &self.directory);
+        self.child = Self::spawn(&self.instance, &self.directory, None);
         self.wait_ready();
     }
 
     fn shutdown(&mut self) {
         self.client().shutdown_daemon().unwrap();
+        self.wait_for_shutdown();
+    }
+
+    fn wait_for_shutdown(&mut self) {
         let started = Instant::now();
         let deadline = started + TIMEOUT;
         while self.child.try_wait().unwrap().is_none() {
@@ -718,6 +735,63 @@ fn process_running(pid: libc::pid_t) -> bool {
         .unwrap();
     let state = String::from_utf8(output.stdout).unwrap();
     output.status.success() && !state.trim().is_empty() && !state.trim().starts_with('Z')
+}
+
+#[test]
+fn daemon_shutdown_stops_the_opencode_launcher_and_server() {
+    use compi_protocol::chat::{ChatApproval, ChatContent, ChatHarness, ChatPicks};
+
+    // A launcher and its server that ignore stdin and don't keep stdout open.
+    // Use a private login shell so the test never starts an installed agent.
+    let shell = "#!/bin/sh
+exec >/dev/null
+/bin/sleep 60 &
+echo $! > server.pid
+echo $$ > launcher.pid
+wait
+";
+    for conditional in [false, true] {
+        let mut daemon = DaemonGuard::start_with_shell(Some(shell));
+        let mut watcher = daemon.client();
+        watcher
+            .watch_chat(
+                ChatContent {
+                    id: "shutdown-chat".into(),
+                    harness: ChatHarness::OpenCode,
+                    environment: ContentEnvironment::Host,
+                    folder: daemon.directory.to_str().unwrap().into(),
+                    prefer: None,
+                    session: None,
+                    worktree: None,
+                    draft_location: None,
+                },
+                ChatApproval::Harness,
+                ChatPicks::default(),
+            )
+            .unwrap();
+        let pids =
+            ["launcher.pid", "server.pid"].map(|name| read_pid(&daemon.directory.join(name)));
+        assert!(pids.iter().all(|pid| process_running(*pid)));
+        if conditional {
+            let mut client = daemon.unhandshaken_client();
+            let consent = client.lifecycle().unwrap().consent();
+            assert!(matches!(
+                client
+                    .request(ClientMessage::ConditionalStop {
+                        lifecycle_version: compi_protocol::LIFECYCLE_VERSION,
+                        consent,
+                    })
+                    .unwrap(),
+                ServerMessage::DaemonStopping
+            ));
+            daemon.wait_for_shutdown();
+        } else {
+            daemon.shutdown();
+        }
+        for pid in pids {
+            assert!(!process_running(pid), "process {pid} outlived the daemon");
+        }
+    }
 }
 
 #[test]
