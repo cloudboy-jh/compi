@@ -1634,11 +1634,14 @@ impl CompiApp {
                     .when(draft, |field| field.min_h(ui_rems(DRAFT_FIELD_HEIGHT)))
                     // The field pads its text 10 px across and 8 px down; the hint sits
                     // where typing starts, 12 px in from the card and 12 px down.
-                    .child(
-                        Textarea::new(&model.composer)
+                    .child({
+                        let input = Textarea::new(&model.composer)
                             .appearance(false)
-                            .font_weight(FontWeight::NORMAL),
-                    )
+                            .font_weight(FontWeight::NORMAL);
+                        #[cfg(target_os = "macos")]
+                        let input = composer_field::ComposerField(model.composer.clone(), input);
+                        input
+                    })
                     .when(empty, |draft| {
                         // The hint ends in "…" where the card is too narrow for it.
                         let harness = chat.harness.name();

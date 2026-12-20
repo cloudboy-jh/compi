@@ -42,6 +42,8 @@ use gpui_component::{RopeExt as _, Sizable as _, Size};
 use std::rc::Rc;
 
 mod composer;
+#[cfg(target_os = "macos")]
+mod composer_field;
 mod draft;
 mod export;
 mod models;
