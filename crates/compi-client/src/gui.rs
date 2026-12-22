@@ -52,6 +52,7 @@ use gpui::{
 use image::{Frame as ImageFrame, RgbaImage};
 #[cfg(target_os = "macos")]
 use objc2::{class, msg_send};
+#[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use smallvec::smallvec;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
@@ -2027,22 +2028,7 @@ fn toggle_window_maximized(window: &Window) {
 
 #[cfg(target_os = "macos")]
 fn start_native_window_move(window: &Window) {
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
-    };
-    // GPUI 0.2.2's Mac backend does not implement start_window_move.
-    // The GPUI-owned NSView supplies the window and current drag event.
-    unsafe {
-        let view = handle.ns_view.as_ptr() as *mut objc2::runtime::AnyObject;
-        let native_window: *mut objc2::runtime::AnyObject = msg_send![view, window];
-        let event: *mut objc2::runtime::AnyObject = msg_send![native_window, currentEvent];
-        if !event.is_null() {
-            let _: () = msg_send![native_window, performWindowDragWithEvent: event];
-        }
-    }
+    window.start_window_move();
 }
 
 #[cfg(target_os = "macos")]

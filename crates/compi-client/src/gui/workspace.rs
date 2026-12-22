@@ -837,6 +837,9 @@ fn open_window_mode(
                 #[cfg(windows)]
                 traffic_light_position: None,
             }),
+            // Let tabs and group labels take the press before AppKit can move the
+            // window. Empty titlebar space starts a native move after the drag threshold.
+            app_owns_titlebar_drag: true,
             focus: activate,
             ..Default::default()
         },
