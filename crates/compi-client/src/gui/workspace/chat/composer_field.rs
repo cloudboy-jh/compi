@@ -136,6 +136,16 @@ mod tests {
     }
 
     #[test]
+    fn dictation_replaces_a_backward_selection_across_an_emoji() {
+        let draft = "a\u{1f600}Xb";
+        let (_, mut selection) = text_run(NodeId(1), draft, 1..6);
+        assert_eq!(selection.focus.character_index, 3);
+        std::mem::swap(&mut selection.anchor, &mut selection.focus);
+        let range = byte_range(draft, &selection).unwrap();
+        assert_eq!(replacement(draft, range, "aok\nb"), Some("ok\n"));
+    }
+
+    #[test]
     fn dictation_changes_only_the_original_selection() {
         assert_eq!(replacement("", 0..0, "Review this"), Some("Review this"));
         assert_eq!(replacement("a𐐀b", 1..5, "aok\nb"), Some("ok\n"));
