@@ -432,6 +432,12 @@ mod tests {
         let big = "x".repeat(TAIL_BYTES as usize);
         let lines = [
             r#"{"type":"session","id":"01a1","cwd":"/w"}"#.to_owned(),
+            // OMP's listing can see only the system prompt in its first 4 KiB.
+            serde_json::json!({
+                "type": "custom", "customType": "committed-head",
+                "data": { "systemPrompt": ["x".repeat(24 * 1024)] }
+            })
+            .to_string(),
             line("user", Some("agent"), "a follow-up OMP sent"),
             line("user", Some("user"), "fix the picker"),
             line("assistant", None, "first answer"),
@@ -444,7 +450,7 @@ mod tests {
         let saved = read(&path);
         assert_eq!(saved.first_prompt.as_deref(), Some("fix the picker"));
         assert_eq!(saved.last_reply, None);
-        std::fs::write(&path, lines[..6].join("\n") + "\n").unwrap();
+        std::fs::write(&path, lines[..lines.len() - 1].join("\n") + "\n").unwrap();
         let saved = read(&path);
         assert_eq!(saved.last_reply.as_deref(), Some("done"));
         std::fs::remove_dir_all(&folder).unwrap();

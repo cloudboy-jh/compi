@@ -1712,13 +1712,13 @@ fn plans(result: &Value) -> Vec<ChatPlan> {
         .collect()
 }
 
-/// A listing page's sessions that hold a message.
+/// OMP filters empty sessions itself. Its message count only covers the file prefix,
+/// which a large system prompt can fill before the first message.
 fn sessions(result: &Value) -> Vec<ChatSessionInfo> {
     result["sessions"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|session| session["_meta"]["messageCount"].as_u64() != Some(0))
         .filter_map(|session| {
             Some(ChatSessionInfo {
                 id: session["sessionId"].as_str()?.to_owned(),

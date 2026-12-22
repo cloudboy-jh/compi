@@ -4364,6 +4364,28 @@ mod tests {
         chat
     }
 
+    #[test]
+    fn omp_resume_keeps_an_untitled_session_with_a_zero_prefix_count() {
+        let chat = provider_chat("omp-resume");
+        let (reply, received) = mpsc::channel();
+        chat.answered(
+            &mut chat.lock(),
+            Pending::List {
+                reply,
+                listed: Vec::new(),
+                pages: 1,
+            },
+            Ok(json!({ "sessions": [
+                { "sessionId": "previous", "cwd": "/work",
+                  "_meta": { "messageCount": 0, "size": 32768 } },
+                { "sessionId": "older", "cwd": "/work" }
+            ] })),
+        );
+        let listed = received.try_recv().unwrap().unwrap();
+        let ids: Vec<_> = listed.iter().map(|session| session.id.as_str()).collect();
+        assert_eq!(ids, ["previous", "older"]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn retry_sends_the_original_image_blocks_to_the_agent_once() {
