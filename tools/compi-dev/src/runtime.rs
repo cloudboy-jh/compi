@@ -601,6 +601,10 @@ impl Effects for Dev {
                 let resources = self.layout.bin.join("../Resources");
                 std::fs::create_dir_all(&resources)
                     .map_err(|error| format!("{}: {error}", resources.display()))?;
+                install(
+                    &self.layout.workspace.join("assets/Compi-dev.icns"),
+                    &resources.join("Compi-dev.icns"),
+                )?;
                 let sounds = self.layout.workspace.join("assets/sounds");
                 for entry in std::fs::read_dir(&sounds)
                     .map_err(|error| format!("{}: {error}", sounds.display()))?

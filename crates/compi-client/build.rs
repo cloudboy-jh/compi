@@ -586,12 +586,19 @@ fn main() {
     generate_catalog();
     generate_font_catalog();
     generate_lucide_icons();
-    println!("cargo:rerun-if-changed=../../assets/Compi-desktopappicon-v4.ico");
+    println!("cargo:rerun-if-env-changed=COMPI_DEV_RUNNER");
+    let icon = if std::env::var_os("COMPI_DEV_RUNNER").is_some() {
+        "../../assets/Compi-dev.ico"
+    } else {
+        "../../assets/Compi-desktopappicon-v4.ico"
+    };
+    println!("cargo:rerun-if-changed={icon}");
+    println!("cargo:rustc-env=COMPI_APP_ICON={icon}");
 
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut resource = winresource::WindowsResource::new();
-        resource.set_icon("../../assets/Compi-desktopappicon-v4.ico");
+        resource.set_icon(icon);
         resource.set("ProductName", "Compi");
         resource.set("ProductVersion", env!("CARGO_PKG_VERSION"));
         resource.set("FileVersion", env!("CARGO_PKG_VERSION"));

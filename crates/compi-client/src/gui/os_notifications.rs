@@ -520,7 +520,11 @@ mod toast {
 
     /// Windows rejects toast tags longer than 64 characters.
     const TAG_LIMIT: usize = 64;
-    const ICON: &[u8] = include_bytes!("../../../../assets/Compi-desktopappicon-v4.ico");
+    const ICON: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/",
+        env!("COMPI_APP_ICON")
+    ));
 
     struct Shown {
         serial: u64,

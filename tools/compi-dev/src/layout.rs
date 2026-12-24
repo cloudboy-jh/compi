@@ -117,7 +117,8 @@ impl Layout {
         #[cfg(target_os = "macos")]
         {
             let plist = self.root.join("Compi Dev.app/Contents/Info.plist");
-            if !plist.exists() {
+            // Existing dev bundles also need new keys when the manifest changes.
+            if std::fs::read_to_string(&plist).ok().as_deref() != Some(INFO_PLIST) {
                 std::fs::write(&plist, INFO_PLIST).map_err(context(&plist))?;
             }
         }
@@ -259,6 +260,7 @@ const INFO_PLIST: &str = concat!(
     <key>CFBundleDisplayName</key><string>Compi Dev</string>
     <key>CFBundleName</key><string>Compi Dev</string>
     <key>CFBundleExecutable</key><string>compi</string>
+    <key>CFBundleIconFile</key><string>Compi-dev.icns</string>
     <key>CFBundleIdentifier</key><string>"#,
     bundle_identifier!(),
     r#"</string>

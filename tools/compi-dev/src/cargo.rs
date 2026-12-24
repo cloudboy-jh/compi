@@ -30,6 +30,7 @@ pub fn build(
     let started = Instant::now();
     let output = Command::new(cargo)
         .current_dir(workspace)
+        .env("COMPI_DEV_RUNNER", "1")
         .args(["build", "--locked", "--profile", "preview", "-p", package])
         .args(["--bin", binary])
         .args([

@@ -40,7 +40,8 @@ pub fn classify(path: &str) -> &'static [Component] {
         | "assets/compi-monitor.sh" => {
             return &[Daemon];
         }
-        "assets/Compi-desktopappicon-v4.ico" => return &[Client, Daemon],
+        "assets/Compi-desktopappicon-v4.ico" => return &[Daemon],
+        "assets/Compi-dev.icns" | "assets/Compi-dev.ico" => return &[Client],
         "assets/sounds/NOTICE" => return &[Client],
         path if path.starts_with("assets/sounds/") && path.ends_with(".wav") => return &[Client],
         _ => {}
@@ -96,6 +97,8 @@ mod tests {
             "crates/compi-client/build.rs",
             "crates/compi-client/themes/one/one.json",
             "crates/compi-client/fonts/catalog.json",
+            "assets/Compi-dev.icns",
+            "assets/Compi-dev.ico",
             "assets/sounds/needs-you.wav",
             "assets/sounds/finished.wav",
             "assets/sounds/finished-celebration.wav",
@@ -119,10 +122,7 @@ mod tests {
         }
         assert_eq!(classify("crates/compi-protocol/src/lib.rs"), &[Protocol]);
         assert_eq!(classify("Cargo.lock"), &[Client, Daemon]);
-        assert_eq!(
-            classify("assets/Compi-desktopappicon-v4.ico"),
-            &[Client, Daemon]
-        );
+        assert_eq!(classify("assets/Compi-desktopappicon-v4.ico"), &[Daemon]);
         assert_eq!(classify("tools/compi-dev/src/main.rs"), &[Runner]);
     }
 
