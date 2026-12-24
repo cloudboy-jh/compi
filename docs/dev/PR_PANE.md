@@ -1,14 +1,16 @@
-# PR view (design draft)
+# PR work in the Decision Inbox
 
-Status: in discussion (started 2026-12-01). Nothing here is built. Product order lives in the vault's `feat and bugs.md`. Read alongside [Review view](REVIEW_PANE.md).
+Design only. Build after [Review detail](REVIEW_PANE.md) in the [Decision Inbox](DECISION_INBOX.md). See [Next steps](NEXT_STEPS.md#next) for order.
 
 ## Problem
 
-Agents work in worktree threads, but nothing receives an incoming unit of work, hands it out to several agents at once, and shows the work rolling back up. Review covers what already landed; the PR view covers work being handed out and collected.
+One PR can involve several worktree threads. You need to see the plan, decide when to start, and inspect the combined result without following each thread separately.
 
 ## What it is
 
-A work-order board, not a dashboard. Review is the ledger — what happened. The PR view is the board — what to hand out, and what came back. Same commits, same diff view, opposite direction of flow.
+One Inbox item per PR. Open it for the proposed plan, child worktrees, checks and combined diff. The same item moves from **Needs you** (approve or revise the plan) to **Working**, back to **Needs you** for a blocker or requested sign-off, then **Done** when finished. Routine child progress stays inside it. An unrelated permission request must still be visible immediately.
+
+The head agent coordinates the work. Compi displays its plan and routes your decisions; it does not pick agents or run a scheduler.
 
 ## The tree
 
@@ -28,21 +30,21 @@ A work-order board, not a dashboard. Review is the ledger — what happened. The
 ## Rollup
 
 - The head agent merges children one at a time, rebasing the rest.
-- The head agent owns the GitHub write: push the branch, comment on the PR, merge it.
+- Only the head agent writes to GitHub. Starting the plan is not permission to merge. Show the final diff and checks for the exact head commit and require explicit merge approval; a changed head needs a new decision.
 
 ## Escalation
 
 - The head agent resolves conflicts itself.
 - It retries the same failure up to a budget (3, like a flaky-retry limit): a check that will not go green, a conflict that reappears after it was resolved.
-- Only then does it raise "hey human review this".
+- Only then does it ask you to resolve that failure, with the failed check, attempts and affected child. Permissions, questions and sign-off requests never wait for retries.
 
 ## Review
 
-Review's grouping becomes head thread → children, not project → tasks. Same rows, one level up.
+Use the same Review cards, grouped by head thread → children within this item. Open a child's evidence, diff or thread, then return to the PR. Project history remains available separately from the decision queue.
 
 ## Look
 
-Mock-ups beside this note (Compi's own icons, Dark Glass colours), rendered from `mocks/pr-view.html` by `mocks/render.sh`:
+The earlier mock-ups illustrate the contents of an expanded Inbox item, not a separate pane. Rendered from `mocks/pr-view.html` by `mocks/render.sh`:
 
 - `pr-view-mock-dispatch.png`, before work starts: the PR line waiting for you; the head's plan; its proposed children, numbered in landing order, each with areas, agent picker and dependencies, one **added by you**; **Hand the head an item…**; **Ask head to revise** and **Start 4 worktrees**.
 - `pr-view-mock-running.png`, while it runs: the PR line with worktree count, +/− and GitHub checks; the head with its last GitHub write, a merge-back bar and its next step; child rows giving the compact report (status, one-line result, last check, +/−, age); one child that needs you after 3 failed tries, with **Open thread**, **Diff** and **Drop from PR**.
@@ -67,8 +69,8 @@ Current products:
 - The head thread has its own worktree; every agent instance is isolated.
 - Split: the head agent proposes, and you can hand it items.
 - GitHub write: all — push, comment, merge.
-- Escalation only on a repeated failure (CI-style), budget 3.
-- The PR view is its own dedicated pane, separate from Review.
+- Retry budget for a repeated failure: 3.
+- PR detail and Review share the Inbox; no separate PR pane.
 
 ## Open
 

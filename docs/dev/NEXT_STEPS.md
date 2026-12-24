@@ -1,26 +1,36 @@
 # Compi next steps
 
-Open work only. Product scope and order live in the vault's `feat and bugs.md`; shipped work and its checks are in [Completed work](COMPLETED.md) and [release notes](../user/release-notes.md). Release steps: [Release flow](RELEASE-FLOW.md).
+Product backlog: the vault's `feat and bugs.md`. Shipped work and checks: [Completed work](COMPLETED.md) and [release notes](../user/release-notes.md). Release steps: [Release flow](RELEASE-FLOW.md).
 
-Latest public release: [0.10.2](https://github.com/cloudboy-jh/compi/releases/tag/v0.10.2), daemon protocol 49, workspace format 12. The local 0.10.3 candidate uses protocol 50. Updating requires consent to restart the local daemon and end its running shells and chats.
+Latest public release: [0.10.3](https://github.com/cloudboy-jh/compi/releases/tag/v0.10.3), daemon protocol 50, workspace format 12. Updating requires consent to restart the local daemon and end its running shells and chats.
 
 ## Next
 
+**Build the [Decision Inbox](DECISION_INBOX.md) first.** One place across workspaces for decisions, progress and results. This replaces the Review-first order proposed in [PR #1](https://github.com/cloudboy-jh/compi/pull/1). Activity is the list, Review and PR work are details opened from it.
+
+1. **Find what needs you.** Show **Needs you · Working · Done** from existing chat and terminal status. Open the exact thread or pane and return to the same list.
+2. **Decide in place.** Answer questions and handle approvals without leaving the list. Require a fresh, single-use request before enabling inline approvals ([safety proposal, PR #3](https://github.com/cloudboy-jh/compi/pull/3)).
+3. **[Review results](REVIEW_PANE.md).** Task cards, terminal and **you** credit, combined diffs, screenshots, logs and feedback to the writing thread. Keep project history available without a pending decision.
+4. **[Manage PR work](PR_PANE.md).** Approve a plan, follow child worktrees and resolve exceptions or sign off from the same item.
+5. **Project rules.** Per-project approval defaults and optional worktree-only runs.
+
+## Checks on existing builds
+
 - **Agent access:** sign in to Pi in WSL (`pi`, then `/login`) before `agent-smoke --agent pi --env wsl`. The 0.10.3 run reported no API key. Claude Code also needs a fresh login.
-- **Review:** verify a real chat's commit credit and open the linked thread from its agent mark. WSL, upstream and co-author fixture checks are in [Completed work](COMPLETED.md). Then step 2 per [Review view](REVIEW_PANE.md): terminal credit and **you**, task cards, the project line's one diff.
+- **Review:** verify a real chat's commit credit and open the linked thread from its agent mark. WSL, upstream and co-author fixture checks are in [Completed work](COMPLETED.md). Check that **Mark reviewed**, commit and uncommitted rows, WSL-only repositories and the upstream divider still work when moving Review into Inbox.
 - **Audit fixes on screen:** paste text containing `ESC[201~` into a shell; keep typing while the close prompt's Save runs; leave a window idle and confirm the daemon stays stopped and no `ssh` is respawned on an SSH target; resume a Claude Code session and see its history; two OMP permission asks in one turn; an OpenCode chat across a dropped event stream; macOS quit leaving no `update-gui-hosts-v1` entry.
 - **Steering:** steer Claude Code during a tool call and during its final reply (the second should run as the next turn). Change Codex reasoning mid-turn and verify the next message queues. Stop with untaken steers and verify they precede ordinary queued prompts. Ordinary paused queues, Clear and Send now were checked on Windows.
-- **Motion on screen** (see [Completed work](COMPLETED.md) and [Motion](MOTION.md)): the 144 Hz takes on 2026-12-09 ran in `cargo dev` (dependencies optimized); re-record on a release build. Check the stream fade and eased follow during a long reply, a pending message turning solid, toasts, tab-strip highlight slide and tab-menu exit, divider drag over a chat, Settings transitions, Motion Subtle and Off, light themes without pane outlines, and macOS. GPUI tooltips still redraw every cached view for one frame on show and hide.
+- **Motion on screen** (see [Completed work](COMPLETED.md) and [Motion](MOTION.md)): the 144 Hz takes on 2026-12-09 ran in `cargo dev` (dependencies optimized); re-record on a release build. Check the stream fade and eased follow during a long reply, a pending message turning solid, toasts, tab-strip highlight slide and tab-menu exit, divider drag over a chat, Settings transitions, Motion Subtle and Off, light themes without pane outlines, and macOS. Check where keys go while a close is pending. GPUI tooltips still redraw every cached view for one frame on show and hide.
 
 ## From Rex 1.0
 
-Compared on 2026-12-03 against Superlogical's Rex 1.0 launch, checked in Compi's source. Full notes and evidence: the vault's `References/Rex 1.0 takeaways.md`. In order:
+Remaining Rex backlog, in order within this list. Full notes: the vault's `References/Rex 1.0 takeaways.md`. [PR #4](https://github.com/cloudboy-jh/compi/pull/4) proposes how to restore terminal history; it is independent of Inbox.
 
 1. **Nothing lost on restart.** Save each terminal's scrollback so a daemon restart brings back the screen, not an empty shell in the last folder (`workspace_store.rs` stores no screen contents). Keep the old daemon when the protocol and workspace format didn't change (see Updates that keep shells below). Support the Program Resume Protocol (OSC 7577) so agents run in a terminal come back too.
 2. **Find in a terminal.** Find in scrollback, keyboard copy mode, and jump to previous/next prompt. OSC 133 prompt marks are parsed but not kept (`terminal/mod.rs`).
 3. **Settings with a left sidebar.** Move the 11 sections from the top icon strip into a left list, put rarely used options on their own sub-pages instead of under Advanced, and make every setting a palette command.
 4. **Fewer dialogs.** Rename tabs, threads, workspaces and groups in place instead of the 9 text-entry dialogs. Make closing a pane undoable (reopen with its programs running) instead of confirming first. Turn Diagnostics into a Settings page with Copy.
-5. **Activity view.** A sidebar filter grouping tabs by needs you, working and done; a count badge on the taskbar icon; Mark as unread; Mute tab; notification and sound choices for each status.
+5. **Inbox notification options.** Taskbar count, Mark as unread, Mute tab, notification and sound choices for each status. Use the Inbox list above, not a second Activity view.
 6. **One-click agent setup.** "Teach agents to use Compi" under Settings → Agents, installing a skill and hooks for Claude Code, Codex, OpenCode, Pi and OMP. Add `compi wait` (exit code of a pane's command), `run --label` and an event stream.
 7. **Back and forward** across panes, tabs and projects.
 8. **Windows touches:** shells in the taskbar's right-click menu, shell icons in the new-tab menu, new windows offset from existing ones, a global quick-terminal hotkey.

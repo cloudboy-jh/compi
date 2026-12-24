@@ -1,4 +1,6 @@
-# Review view (design draft)
+# Review in the Decision Inbox
+
+**Direction:** [Decision Inbox](DECISION_INBOX.md) is where you decide what needs attention. Review is the detail you open to inspect a result, whether or not anyone asked for sign-off. Build it there rather than finishing a separate Review destination first. See [Next steps](NEXT_STEPS.md#next) for order.
 
 Status: step 1 shipped in 0.9.8 (2026-12-03; protocol 47, workspace format 12): the commit list per project with merge, tag and revert icons, chat and trailer credit, Mark reviewed, the **All projects** switch, palette and Ctrl+Shift+Alt+R (Cmd+Alt+R), the project heading's menu, `compi review` and `compi review list`, and Review in a new thread's Open here list. Still to build: terminal credit and **you**, task cards (Goal · Result · Checks), the project line's one diff across commits, reflog events (branch created or switched, rewritten history), and the range picker. The rest of this note is the design. Product order lives in the vault's `feat and bugs.md`.
 
@@ -8,9 +10,9 @@ Agents commit to `main` often. Their work ends up spread across many commits, so
 
 ## What Review is
 
-Its own view: a quick list, not a dashboard. It answers "what happened where, and who did it" and hands off to the existing diff view for detail. **Changes** stays exactly as it is.
+Opening a task shows **Goal · Result · Checks**, the author, screenshots or logs when attached, and one diff across the task's commits. A line comment goes back to the writing thread. For a PR, show the head thread and its children, using the same cards. **Changes** stays as it is.
 
-One block per project; a project with nothing new folds to one line.
+Keep project history available even when **Needs you** is empty. A commit alone is not a request for review. Group history by project; fold a project with nothing new to one line.
 
 - **Project line:** project icon and name, branch, commits not yet pushed (↑), commits since review, +/−, the marks of the agents that worked there, **Mark reviewed**.
 - **Rows**, newest first:
@@ -29,10 +31,9 @@ The agent mark sits beside the icon: the icon says what happened, the mark says 
 
 ## Opening it
 
-- Palette **Review**, a shortcut, `compi review`: every project.
-- From inside a project: that project, with an **All projects** switch.
-- Terminal first: opens in place of the focused terminal, like Monitor. Chat first: opens beside the focused chat.
-- A new thread's **Open here** list gains **Review**, after Changes: Terminal, Files, Changes, Review, Browser, Monitor, Settings, one row each (decided 2026-12-02).
+- Today: keep the [existing Review commands](../user/USAGE.md), project menu, shortcut, **Open here** and saved layouts working while Inbox is built.
+- Once Inbox has project history, these entry points open that detail directly, preserving their project scope and **All projects**. `compi review list` remains a non-interactive commit query.
+- From an Inbox item, open its task rather than the whole project. Back restores the same filter and position. **Mark reviewed** records what you inspected; it never approves a tool, signs off a plan or merges a PR.
 
 ## Which agent made a commit
 
@@ -49,7 +50,7 @@ A commit from a Compi terminal with no agent running shows **you**. Anything els
 ## Diff view additions
 
 - A diff can cover a range: several commits plus uncommitted work.
-- Line comments (if they prove useful): a comment on a line goes to the thread whose commit wrote it.
+- Line comments: show the target thread and selected lines before sending. When the author is unknown, do not guess a recipient.
 
 ## References
 
@@ -84,6 +85,4 @@ A commit from a Compi terminal with no agent running shows **you**. Anything els
 - Clicks (chosen 2026-11-27): the card opens one diff of all its commits in the existing diff view; its title jumps to the thread (chat or terminal) at the turn that committed; a check opens that command's output; an area chip filters the diff to that folder; a commit row opens that commit alone; **Mark reviewed** on a card clears that card, on the project line the whole project.
 - Working threads show as soon as their first commit lands, marked **Working**; Result fills in when the turn ends, and **Mark reviewed** stays off until the thread is Done (decided 2026-11-27).
 - The "reviewed up to" point is kept per machine, in the daemon's state, like other workspace data. No cloud.
-- No new icon in the top strip: palette, shortcut, `compi review`, and the project heading's menu open it.
-
-No open questions remain; the design is ready to plan.
+- The mock-ups describe card contents, not separate navigation. For evidence, include Browser and window capture (including macOS) and test logs. Show missing evidence as missing, not a passed check.
