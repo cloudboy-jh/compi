@@ -1145,6 +1145,32 @@ impl RowFrame {
         }
     }
 
+    fn message(&self, view: &Entity<TextViewState>) -> TextView {
+        let (app, chat) = (self.app.clone(), self.chat.clone());
+        TextView::new(view)
+            .selectable(true)
+            .code_block_actions(self.code_corner())
+            .style(message_style(self.body_size, self.scale_factor))
+            .on_link_click(move |url, event, window, cx| {
+                match event {
+                    ClickEvent::Mouse(click)
+                        if matches!(click.up.button, MouseButton::Navigate(_)) =>
+                    {
+                        return;
+                    }
+                    ClickEvent::Touch(click) if click.long_press => return,
+                    _ => {}
+                }
+                app.update(cx, |app, cx| {
+                    if let Some((pane, content)) = app.chat_pane(&chat) {
+                        app.open_chat_link(&pane, content, url, event, window, cx);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+    }
+
     /// What a message's code blocks show in their corner; see [`code_block_corner`].
     fn code_corner(
         &self,
@@ -1389,10 +1415,8 @@ fn render_switch(label: &SharedString, frame: &RowFrame) -> AnyElement {
 /// A user or agent message as Markdown: selectable, links open, code highlighted with
 /// its language and a Copy button.
 fn chat_text(view: &Entity<TextViewState>, tint: u32, frame: &RowFrame) -> AnyElement {
-    TextView::new(view)
-        .selectable(true)
-        .code_block_actions(frame.code_corner())
-        .style(message_style(frame.body_size, frame.scale_factor))
+    frame
+        .message(view)
         .text_size(ui_rems(UI_BODY_TEXT_SIZE))
         // The window's chrome is medium; reading text is regular, so bold and headings
         // stand out from it.
@@ -2574,10 +2598,8 @@ fn agent_result(agent: &ChatAgent, view: &Entity<TextViewState>, frame: &RowFram
                 .child(label),
         )
         .child(
-            TextView::new(view)
-                .selectable(true)
-                .code_block_actions(frame.code_corner())
-                .style(message_style(frame.body_size, frame.scale_factor))
+            frame
+                .message(view)
                 .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(color(modal_text_color(

@@ -2993,8 +2993,31 @@ impl CompiApp {
                         .transcript
                         .clone()
                         .cached(StyleRefinement::default().size_full());
-                    pane.child(div().flex_1().min_h_0().min_w_0().child(transcript))
-                        .child(self.render_chat_footer(chat, model, false, cx))
+                    // Markdown consumes link clicks on mouse-up. Delay the pane
+                    // menu until then so it doesn't cover the link first.
+                    let menu_pane = pane_id.clone();
+                    pane.child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(
+                                MouseButton::Right,
+                                cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+                                    this.open_pane_menu(
+                                        &menu_pane,
+                                        event.position,
+                                        Anchor::TopLeft,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(transcript),
+                    )
+                    .child(self.render_chat_footer(chat, model, false, cx))
                 }
             })
             .when_some(model.sessions.as_ref(), |pane, sheet| {

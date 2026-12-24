@@ -1,6 +1,5 @@
-//! Opening files from the focused pane: the Files, Open file… and New editor commands,
-//! and file paths Ctrl/Cmd-clicked in a terminal. Each works on the pane's folder in its
-//! own environment: a terminal's current directory, or a content pane's root.
+//! File commands and clicks in terminals and chats resolve paths in the originating
+//! pane's folder and environment.
 use super::*;
 use crate::content_path;
 use crate::viewport::FileLocation;
@@ -37,6 +36,88 @@ fn environment_path(path: &str, windows: bool) -> &str {
 /// absolute path in the terminal's environment.
 fn link_target(path: &str, folder: Option<&str>, windows: bool) -> Result<String, String> {
     content_path::resolve(folder, environment_path(path, windows), windows)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ChatLink {
+    External,
+    File(FileLocation),
+}
+
+/// Markdown destinations are URL-escaped. Separate the fragment before decoding
+/// so a literal `%23` stays part of the filename.
+fn chat_link(url: &str, folder: &str, windows: bool) -> Result<ChatLink, String> {
+    use crate::viewport;
+
+    if viewport::is_allowed_hyperlink(url)
+        || (url.starts_with("mailto:") && !url.chars().any(char::is_control))
+    {
+        return Ok(ChatLink::External);
+    }
+    let (target, fragment) = url.split_once('#').unwrap_or((url, ""));
+    let target = target.split_once('?').map_or(target, |(path, _)| path);
+    let invalid = || "Cannot open this chat link".to_owned();
+    let path = if target.starts_with("file:") {
+        open_with::file_url_path(target).map(std::borrow::Cow::Owned)
+    } else {
+        open_with::decode_url_path(target)
+    }
+    .ok_or_else(invalid)?;
+    let file = environment_path(&path, windows);
+    // Never treat a network authority (including mixed Windows slashes) as a local path.
+    if file.chars().any(char::is_control)
+        || matches!(file.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
+    {
+        return Err(invalid());
+    }
+
+    // Markdown already delimits the path. Unlike a terminal token, it can contain
+    // spaces and punctuation or have no extension, e.g. `Makefile:42`.
+    let drive = windows
+        && matches!(file.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
+    let start = if drive { 2 } else { 0 };
+    let mut line = fragment
+        .strip_prefix('L')
+        .and_then(|n| n.split('-').next()?.parse::<u32>().ok())
+        .filter(|n| *n > 0);
+    let file = if let Some((name, suffix)) = file[start..].split_once(':') {
+        // Only :line and :line:column are valid here, not arbitrary URL schemes.
+        let mut parts = suffix.split(':');
+        let number = parts
+            .next()
+            .and_then(|n| n.parse::<u32>().ok())
+            .ok_or_else(invalid)?;
+        if parts.next().is_some_and(|n| n.parse::<u32>().is_err()) || parts.next().is_some() {
+            return Err(invalid());
+        }
+        line = line.or((number > 0).then_some(number));
+        &file[..start + name.len()]
+    } else {
+        file
+    };
+    if file.is_empty() {
+        return Err(invalid());
+    }
+    let path = content_path::resolve(Some(folder), file, windows)?;
+    Ok(ChatLink::File(FileLocation { path, line }))
+}
+
+/// A remote host can have the same absolute path as this computer. Never
+/// hand its file to a local application, even with the shortcut held.
+fn chat_file_app_path(
+    event: &ClickEvent,
+    remote: bool,
+    environment: &ContentEnvironment,
+    path: &str,
+) -> Option<std::path::PathBuf> {
+    if !remote
+        && let ClickEvent::Mouse(click) = event
+        && click.up.button == MouseButton::Left
+        && click.up.modifiers.secondary()
+    {
+        return open_with::native_path(environment, path);
+    }
+    None
 }
 
 impl CompiApp {
@@ -221,6 +302,58 @@ impl CompiApp {
         );
     }
 
+    pub(super) fn open_chat_link(
+        &mut self,
+        pane: &PaneId,
+        chat: compi_protocol::chat::ChatContent,
+        url: &str,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // `project_folder()` is the parent repository for a worktree thread.
+        // The agent's files live in `folder`, even when another pane has focus.
+        match chat_link(url, &chat.folder, self.windows_paths(&chat.environment)) {
+            Ok(ChatLink::External) if event.is_right_click() => {
+                self.open_pane_menu(pane, event.position(), Anchor::TopLeft, window, cx);
+            }
+            Ok(ChatLink::External) => cx.open_url(url),
+            Ok(ChatLink::File(file)) if event.is_right_click() => {
+                let mut entries = self.open_with_entries(&chat.environment, &file.path, false, cx);
+                entries.push(
+                    controls::menu_item("Copy path", move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(file.path.clone()));
+                    })
+                    .into(),
+                );
+                self.open_menu(event.position(), Anchor::TopLeft, entries, window, cx);
+            }
+            Ok(ChatLink::File(file)) => {
+                if let Some(path) = chat_file_app_path(
+                    event,
+                    self.target.is_remote(),
+                    &chat.environment,
+                    &file.path,
+                ) {
+                    self.open_natively(path, open_with::Action::Default, cx);
+                    return;
+                }
+                let root = content::root_contains(&chat.folder, &file.path).then_some(chat.folder);
+                self.open_content_file(
+                    pane,
+                    chat.environment,
+                    root,
+                    Some(file.path),
+                    file.line,
+                    false,
+                    window,
+                    cx,
+                );
+            }
+            Err(error) => self.global_error = Some(error),
+        }
+    }
+
     /// Opens a Ctrl/Cmd-clicked file of `pane_id`'s terminal in its view once the daemon
     /// has read it, at its line; a path that is not a readable file leaves only a note.
     pub(in crate::gui) fn open_terminal_file_link(
@@ -292,6 +425,113 @@ impl CompiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_documents_and_images_open_in_the_chat_checkout() {
+        let folder = "/work/checkout";
+        for (url, expected, line) in [
+            ("docs/activity.md", "/work/checkout/docs/activity.md", None),
+            (
+                "target/haste-dev/preview.png",
+                "/work/checkout/target/haste-dev/preview.png",
+                None,
+            ),
+            (
+                "docs/activity.md#L42",
+                "/work/checkout/docs/activity.md",
+                Some(42),
+            ),
+            ("Makefile:7", "/work/checkout/Makefile", Some(7)),
+            ("src/main.rs:42", "/work/checkout/src/main.rs", Some(42)),
+            (
+                "docs/caf%C3%A9%20%231.md?raw=1#L2-L5",
+                "/work/checkout/docs/café #1.md",
+                Some(2),
+            ),
+            ("spec.md#scope", "/work/checkout/spec.md", None),
+            (
+                "./renders/My%20%231.png",
+                "/work/checkout/renders/My #1.png",
+                None,
+            ),
+            ("../proof.webp", "/work/proof.webp", None),
+            ("/tmp/shot.png", "/tmp/shot.png", None),
+            ("file:///tmp/a%20b.md#L12", "/tmp/a b.md", Some(12)),
+            ("src/main.rs:42:3", "/work/checkout/src/main.rs", Some(42)),
+        ] {
+            assert_eq!(
+                chat_link(url, folder, false),
+                Ok(ChatLink::File(FileLocation {
+                    path: expected.into(),
+                    line
+                })),
+                "{url}"
+            );
+        }
+        for url in [
+            "docs/a.md",
+            "file:///C:/repo/docs/a.md",
+            "C:/repo/docs/a.md",
+        ] {
+            assert_eq!(
+                chat_link(url, r"C:\repo", true),
+                Ok(ChatLink::File(FileLocation {
+                    path: r"C:\repo\docs\a.md".into(),
+                    line: None
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn only_modified_local_left_clicks_use_the_default_file_app() {
+        let path = "/work/checkout/My #1.png";
+        let app_path = |button, modifiers, remote| {
+            let event = ClickEvent::Mouse(gpui::MouseClickEvent {
+                up: MouseUpEvent {
+                    button,
+                    modifiers,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            chat_file_app_path(&event, remote, &ContentEnvironment::Host, path)
+        };
+        let shortcut = gpui::Modifiers::secondary_key();
+        assert_eq!(
+            app_path(MouseButton::Left, shortcut, false),
+            Some(std::path::PathBuf::from(path))
+        );
+        assert_eq!(app_path(MouseButton::Left, shortcut, true), None);
+        assert_eq!(
+            app_path(MouseButton::Left, gpui::Modifiers::none(), false),
+            None
+        );
+        assert_eq!(app_path(MouseButton::Right, shortcut, false), None);
+        assert_eq!(app_path(MouseButton::Middle, shortcut, false), None);
+    }
+
+    #[test]
+    fn only_external_chat_links_are_urls() {
+        for url in [
+            "https://example.org/a.md#part",
+            "http://localhost:3000",
+            "mailto:a@example.org",
+        ] {
+            assert_eq!(chat_link(url, "/work", false), Ok(ChatLink::External));
+        }
+        for url in [
+            "#section",
+            "file://other/tmp/test",
+            "//other/share",
+            r"\\other\share",
+            "/%5Cother/share",
+            "bad%00file",
+            "javascript:alert(1)",
+        ] {
+            assert!(chat_link(url, "/work", false).is_err(), "{url}");
+        }
+    }
 
     #[test]
     fn clicked_paths_resolve_in_the_terminal_environment() {

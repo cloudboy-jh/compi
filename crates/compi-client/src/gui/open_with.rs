@@ -112,8 +112,17 @@ pub(super) fn file_url_path(url: &str) -> Option<String> {
     if !rest.starts_with('/') {
         return None;
     }
+    let mut path = decode_url_path(rest)?.into_owned();
+    path.truncate(path.trim_end_matches('/').len().max(1));
+    Some(path)
+}
+
+pub(super) fn decode_url_path(path: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if !path.contains('%') {
+        return Some(std::borrow::Cow::Borrowed(path));
+    }
     let hex = |byte: u8| (byte as char).to_digit(16);
-    let bytes = rest.as_bytes();
+    let bytes = path.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
@@ -129,13 +138,7 @@ pub(super) fn file_url_path(url: &str) -> Option<String> {
             [] => break,
         }
     }
-    let path = String::from_utf8(decoded).ok()?;
-    let trimmed = path.trim_end_matches('/');
-    Some(if trimmed.is_empty() {
-        "/".to_owned()
-    } else {
-        trimmed.to_owned()
-    })
+    String::from_utf8(decoded).ok().map(std::borrow::Cow::Owned)
 }
 
 /// Runs `action` on `path` on a thread of its own, since opening can wait on the
