@@ -62,6 +62,7 @@ Not taken: Lua config, Tailscale and phone apps, glass materials, cursor shaders
 
 ## Planned, later
 
+- **Agent safety guardrails:** exact-call state-bound approvals, observation-bound execution before tool dispatch, and reconciliation with evidence-gated completion (NOCA-aligned harness controls). Spec: [Agent safety guardrails](AGENT_SAFETY_GUARDRAILS.md).
 - **Remote:** attach to another machine's sessions over Tailscale when wanted; no cloud component or phone app.
 - **More Windows shells:** cmd. PowerShell tabs run PowerShell 7 when installed (0.9.7).
 
