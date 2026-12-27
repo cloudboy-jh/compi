@@ -825,7 +825,11 @@ fn handle_connection(
     let ClientMessage::Hello { protocol_version } = hello.message else {
         unreachable!()
     };
-    if protocol_version != PROTOCOL_VERSION {
+    // Keep compatibility specific to this pair. A 50 client can opt into the
+    // snapshot, but checked follow-ups require a 51 connection.
+    let compatible =
+        protocol_version == PROTOCOL_VERSION || (protocol_version == 50 && PROTOCOL_VERSION == 51);
+    if !compatible {
         send_error_sync(
             &sink,
             Some(hello.request_id),
@@ -839,9 +843,7 @@ fn handle_connection(
     manager.register_client(sink.id(), &stopping)?;
     sink.send_control(&ServerControl {
         request_id: Some(hello.request_id),
-        message: ServerMessage::Hello {
-            protocol_version: PROTOCOL_VERSION,
-        },
+        message: ServerMessage::Hello { protocol_version },
     })?;
 
     let mut attached: Option<Arc<Surface>> = None;
@@ -1063,6 +1065,34 @@ fn handle_connection(
                     request_id,
                     crate::chat::hub().send(&chat, text, files, images, delivery),
                 )?,
+                ClientMessage::SendThreadFollowUp {
+                    version,
+                    thread_id,
+                    session_id,
+                    reply_id,
+                    text,
+                } => {
+                    if protocol_version < 51 || version != compi_protocol::thread_metadata::VERSION
+                    {
+                        send_error(
+                            &sink,
+                            Some(request_id),
+                            ErrorCode::IncompatibleProtocol,
+                            "unsupported thread follow-up version",
+                        );
+                        continue;
+                    }
+                    answer_chat(
+                        &sink,
+                        request_id,
+                        crate::chat::hub().send_thread_follow_up(
+                            &thread_id,
+                            &session_id,
+                            &reply_id,
+                            text,
+                        ),
+                    )?;
+                }
                 ClientMessage::RetryChat {
                     chat,
                     entry,
@@ -1156,6 +1186,24 @@ fn handle_connection(
                     })?,
                     Err(error) => send_actor_error(&sink, request_id, &error),
                 },
+                ClientMessage::ReadThreadMetadata { version } => {
+                    if version != compi_protocol::thread_metadata::VERSION {
+                        send_error(
+                            &sink,
+                            Some(request_id),
+                            ErrorCode::IncompatibleProtocol,
+                            "unsupported thread metadata version",
+                        );
+                        continue;
+                    }
+                    sink.send_control(&ServerControl {
+                        request_id: Some(request_id),
+                        message: ServerMessage::ThreadMetadata {
+                            version,
+                            threads: crate::chat::hub().thread_metadata(),
+                        },
+                    })?;
+                }
                 ClientMessage::DeleteThread { chat } => match manager.snapshot() {
                     Ok(workspace) => answer_chat(
                         &sink,

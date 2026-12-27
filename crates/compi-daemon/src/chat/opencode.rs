@@ -1556,14 +1556,13 @@ fn ask_permission(
         inner.end_thought();
         inner.put_tool(tool);
     }
-    inner.next_permission += 1;
     let option = |id: &str, name: &str, kind: &str| ChatPermissionOption {
         id: id.to_owned(),
         name: name.to_owned(),
         kind: kind.to_owned(),
     };
     let shown = ChatPermission {
-        id: inner.next_permission,
+        id: super::metadata::next_id(),
         tool: card,
         title,
         options: vec![
@@ -1591,7 +1590,6 @@ fn ask_question(
     message: String,
     fields: Vec<(ChatField, String)>,
 ) {
-    inner.next_question += 1;
     let (fields, kinds): (Vec<ChatField>, Vec<(String, String)>) = fields
         .into_iter()
         .map(|(field, kind)| {
@@ -1600,7 +1598,7 @@ fn ask_question(
         })
         .unzip();
     let shown = ChatQuestion {
-        id: inner.next_question,
+        id: super::metadata::next_id(),
         message,
         fields,
     };

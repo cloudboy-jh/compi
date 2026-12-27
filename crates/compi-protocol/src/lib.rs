@@ -14,6 +14,7 @@ pub mod prompt;
 pub mod review;
 mod screen;
 pub mod system_metrics;
+pub mod thread_metadata;
 #[cfg(windows)]
 pub mod wsl;
 
@@ -126,7 +127,9 @@ use std::fmt;
 // `ChatEvent::QueueHeld`) and lets a client send it now (`SendQueuedChat`) or drop every
 // queued prompt (`ClearQueuedChat`).
 // Version 50 lets Retry resubmit the original image payload from the live chat.
-pub const PROTOCOL_VERSION: u32 = 50;
+// Version 51 adds ReadThreadMetadata and a separate checked SendThreadFollowUp.
+// Version 50 clients can still connect and opt in to the read-only snapshot.
+pub const PROTOCOL_VERSION: u32 = 51;
 pub const CONTROL_FRAME: u8 = 1;
 pub const SCREEN_FRAME: u8 = 2;
 /// A content file of `MAX_CONTENT_FILE_BYTES` stays within this even if JSON escapes every
@@ -228,7 +231,7 @@ pub struct TerminalTarget {
     pub identity: TerminalIdentity,
 }
 
-/// Versioned separately from the exact full-workspace protocol.
+/// Versioned separately from the full-workspace protocol.
 pub const LIFECYCLE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -649,6 +652,19 @@ pub enum ClientMessage {
     ListAgentInstalls,
     /// Every thread the daemon keeps, newest change first, answered by `Threads`.
     ListThreads,
+    /// One `ThreadMetadata` snapshot, without watching a chat or starting an agent.
+    ReadThreadMetadata {
+        version: u32,
+    },
+    /// Start one ordinary text turn on the exact ready session from a snapshot.
+    /// Requires Hello 51. Never opens a chat, steers, queues or answers a decision.
+    SendThreadFollowUp {
+        version: u32,
+        thread_id: String,
+        session_id: String,
+        reply_id: String,
+        text: String,
+    },
     /// Deletes thread `chat`: its transcript, and its harness if it runs. Refused while a
     /// pane or view holds it. Answered by `ChatAccepted`.
     DeleteThread {
@@ -925,6 +941,10 @@ pub enum ServerMessage {
     },
     Threads {
         threads: Vec<chat::ThreadInfo>,
+    },
+    ThreadMetadata {
+        version: u32,
+        threads: Vec<thread_metadata::ThreadMetadata>,
     },
     ThreadExported {
         export: chat::ThreadExport,
@@ -2856,6 +2876,65 @@ mod tests {
             encoded,
             serde_json::from_slice::<serde_json::Value>(legacy).unwrap()
         );
+    }
+
+    #[test]
+    fn thread_metadata_control_messages_require_a_version() {
+        let request =
+            decode_client(br#"{"type":"read_thread_metadata","request_id":7,"version":1}"#)
+                .unwrap();
+        assert_eq!(
+            request.message,
+            ClientMessage::ReadThreadMetadata {
+                version: thread_metadata::VERSION,
+            }
+        );
+        assert!(decode_client(br#"{"type":"read_thread_metadata","request_id":7}"#).is_err());
+
+        let reply = ServerControl {
+            request_id: Some(request.request_id),
+            message: ServerMessage::ThreadMetadata {
+                version: thread_metadata::VERSION,
+                threads: Vec::new(),
+            },
+        };
+        let encoded = encode_server(&reply).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&encoded).unwrap(),
+            serde_json::json!({
+                "type": "thread_metadata", "request_id": 7, "version": 1, "threads": []
+            })
+        );
+        assert!(
+            decode_server(br#"{"type":"thread_metadata","request_id":7,"threads":[]}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn thread_follow_up_requires_all_snapshot_guards() {
+        let mut wire = serde_json::json!({
+            "type":"send_thread_follow_up", "request_id":9, "version":1,
+            "thread_id":"chat-a", "session_id":"session", "reply_id":"reply", "text":"Continue"
+        });
+        let request = decode_client(&serde_json::to_vec(&wire).unwrap()).unwrap();
+        assert_eq!(
+            request.message,
+            ClientMessage::SendThreadFollowUp {
+                version: 1,
+                thread_id: "chat-a".into(),
+                session_id: "session".into(),
+                reply_id: "reply".into(),
+                text: "Continue".into(),
+            }
+        );
+        for key in ["version", "thread_id", "session_id", "reply_id", "text"] {
+            let value = wire.as_object_mut().unwrap().remove(key).unwrap();
+            assert!(
+                decode_client(&serde_json::to_vec(&wire).unwrap()).is_err(),
+                "{key}"
+            );
+            wire[key] = value;
+        }
     }
 
     #[test]

@@ -529,7 +529,7 @@ pub struct ChatState {
     /// The harness's session, once it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
-    /// The session's title, when the harness names it.
+    /// The thread's name: user rename, harness title or local suggestion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// The thread's worktree as it is now: `ChatContent::worktree` with the branch the
@@ -1207,9 +1207,12 @@ pub enum ThreadActivity {
 pub struct ThreadInfo {
     /// The chat as a pane holds it: id, agent, environment, folder and session.
     pub chat: ChatContent,
-    /// The session's title, else its first prompt's first line.
+    /// The local thread name. Older daemons may return prompt text here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Missing on legacy listings: an unconfirmed title, not a shareable name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_source: Option<crate::thread_metadata::TitleSource>,
     /// The selected model, when the harness has reported it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ChatChoice>,
@@ -1228,7 +1231,7 @@ pub struct ThreadInfo {
 /// tool call, without the model's reasoning or the tools' output.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ThreadExport {
-    /// The session's title, else its first prompt's first line.
+    /// The local thread name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// When its transcript last changed, in milliseconds since the Unix epoch.

@@ -1274,6 +1274,7 @@ dependencies = [
  "compi-client",
  "compi-protocol",
  "flate2",
+ "imara-diff",
  "libc",
  "objc2-core-foundation",
  "objc2-io-kit",

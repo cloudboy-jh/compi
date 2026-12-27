@@ -1139,8 +1139,8 @@ fn server_request(inner: &mut Inner, id: Value, method: &str, params: &Value) {
         "item/permissions/requestApproval" => permissions_approval(inner, params),
         "execCommandApproval" => legacy_command_approval(inner, params),
         "applyPatchApproval" => legacy_patch_approval(inner, params),
-        "item/tool/requestUserInput" => user_input(inner, params),
-        "mcpServer/elicitation/request" => match elicitation(inner, params) {
+        "item/tool/requestUserInput" => user_input(params),
+        "mcpServer/elicitation/request" => match elicitation(params) {
             Some(kind) => kind,
             None => {
                 respond(inner, id, json!({ "action": "decline" }));
@@ -1192,17 +1192,10 @@ fn wait_on(inner: &mut Inner, call: &str) {
     }
 }
 
-fn permission(
-    inner: &mut Inner,
-    tool: Option<String>,
-    title: String,
-    always: bool,
-    reply: Reply,
-) -> AskKind {
-    inner.next_permission += 1;
+fn permission(tool: Option<String>, title: String, always: bool, reply: Reply) -> AskKind {
     AskKind::Permission {
         shown: ChatPermission {
-            id: inner.next_permission,
+            id: super::metadata::next_id(),
             tool,
             title,
             options: permission_options(always),
@@ -1258,7 +1251,7 @@ fn command_approval(inner: &mut Inner, params: &Value) -> AskKind {
         .unwrap_or_else(|| "Run a command".to_owned());
     // A managed checkpoint takes a one-time decision only.
     let always = params["kind"] != "humanCommand";
-    permission(inner, card, title, always, Reply::Decision)
+    permission(card, title, always, Reply::Decision)
 }
 
 /// Codex asks to change files: its card shows the changes.
@@ -1282,7 +1275,7 @@ fn file_approval(inner: &mut Inner, params: &Value) -> AskKind {
             .or_else(|| params["reason"].as_str().map(str::to_owned))
             .unwrap_or_else(|| "Change files".to_owned()),
     };
-    permission(inner, card, title, true, Reply::Decision)
+    permission(card, title, true, Reply::Decision)
 }
 
 /// Codex asks for more than its sandbox allows: network access, folders to write.
@@ -1311,13 +1304,7 @@ fn permissions_approval(inner: &mut Inner, params: &Value) -> AskKind {
         }
         None => "Allow more permissions".to_owned(),
     };
-    permission(
-        inner,
-        card,
-        title,
-        true,
-        Reply::Permissions(requested.clone()),
-    )
+    permission(card, title, true, Reply::Permissions(requested.clone()))
 }
 
 /// The older approval of a command, by its call.
@@ -1340,7 +1327,7 @@ fn legacy_command_approval(inner: &mut Inner, params: &Value) -> AskKind {
     } else {
         command.join(" ")
     };
-    permission(inner, card, title, true, Reply::Review)
+    permission(card, title, true, Reply::Review)
 }
 
 /// The older approval of a patch, by its call.
@@ -1361,12 +1348,12 @@ fn legacy_patch_approval(inner: &mut Inner, params: &Value) -> AskKind {
         [] => "Change files".to_owned(),
         paths => format!("Edit {} files", paths.len()),
     };
-    permission(inner, card, title, true, Reply::Review)
+    permission(card, title, true, Reply::Review)
 }
 
 /// Codex asks the user questions (`request_user_input`): a field per question, its
 /// options as choices.
-fn user_input(inner: &mut Inner, params: &Value) -> AskKind {
+fn user_input(params: &Value) -> AskKind {
     let mut fields = Vec::new();
     let mut headers = Vec::new();
     for question in params["questions"].as_array().into_iter().flatten() {
@@ -1406,10 +1393,9 @@ fn user_input(inner: &mut Inner, params: &Value) -> AskKind {
             required: true,
         });
     }
-    inner.next_question += 1;
     AskKind::Question {
         shown: ChatQuestion {
-            id: inner.next_question,
+            id: super::metadata::next_id(),
             message: if headers.is_empty() {
                 format!("{} asks", ChatHarness::Codex.name())
             } else {
@@ -1424,7 +1410,7 @@ fn user_input(inner: &mut Inner, params: &Value) -> AskKind {
 /// An MCP server asks through Codex: a form with fields is a question, one without is
 /// a confirmation (a tool call's approval). One that sends the user to a page is
 /// declined (`None`).
-fn elicitation(inner: &mut Inner, params: &Value) -> Option<AskKind> {
+fn elicitation(params: &Value) -> Option<AskKind> {
     if params["mode"] == "url" {
         return None;
     }
@@ -1437,12 +1423,11 @@ fn elicitation(inner: &mut Inner, params: &Value) -> Option<AskKind> {
         );
     let (fields, shapes) = form_fields(&params["requestedSchema"]);
     if fields.is_empty() {
-        return Some(permission(inner, None, message, false, Reply::Confirm));
+        return Some(permission(None, message, false, Reply::Confirm));
     }
-    inner.next_question += 1;
     Some(AskKind::Question {
         shown: ChatQuestion {
-            id: inner.next_question,
+            id: super::metadata::next_id(),
             message,
             fields,
         },

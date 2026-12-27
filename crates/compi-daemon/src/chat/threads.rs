@@ -4,7 +4,9 @@
 //! (written beside it first, then renamed over it). Saves go to a writer thread, the
 //! latest per chat winning, so no chat waits on the disk. What the threads list shows of
 //! each is read from the folder once, then kept current as threads are saved.
+use super::{metadata::TurnRecord, names};
 use compi_protocol::chat::{ChatChoice, ChatContent, ChatEntry};
+use compi_protocol::thread_metadata::{Evidence, TitleSource, Turn};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -15,8 +17,6 @@ use std::thread;
 
 /// The version of a thread's file.
 const FORMAT: u32 = 1;
-/// The longest title a thread takes from its first prompt, in characters.
-const PROMPT_TITLE_CHARS: usize = 80;
 
 /// A thread as its file holds it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -31,6 +31,10 @@ pub(super) struct ThreadRecord {
     /// The user named it: the agent's own titles no longer replace `title`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub named: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnRecord>,
     pub created_ms: u64,
     /// When its transcript last changed.
     pub updated_ms: u64,
@@ -51,6 +55,8 @@ impl ThreadRecord {
             title,
             model: None,
             named: false,
+            generated: false,
+            turn: None,
             created_ms,
             updated_ms,
             entries,
@@ -62,8 +68,11 @@ impl ThreadRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ThreadSummary {
     pub chat: ChatContent,
-    /// The session's title, else its first prompt's first line.
     pub title: Option<String>,
+    pub title_source: TitleSource,
+    pub title_echo: bool,
+    pub turn: Option<Turn>,
+    pub evidence: Evidence,
     pub model: Option<ChatChoice>,
     pub created_ms: u64,
     pub updated_ms: u64,
@@ -71,9 +80,20 @@ pub(super) struct ThreadSummary {
 
 impl ThreadSummary {
     fn of(record: &ThreadRecord) -> Self {
+        let (title, title_source) = record.name();
+        let turn = record.last_turn();
         Self {
             chat: record.chat.clone(),
-            title: thread_title(record.title.as_deref(), &record.entries),
+            title_echo: title
+                .as_deref()
+                .is_some_and(|s| names::echo(s, &record.entries)),
+            title,
+            title_source,
+            evidence: turn
+                .as_ref()
+                .map(|t| t.observe(&record.entries))
+                .unwrap_or_default(),
+            turn: turn.map(|t| t.turn),
             model: record.model.clone(),
             created_ms: record.created_ms,
             updated_ms: record.updated_ms,
@@ -81,21 +101,15 @@ impl ThreadSummary {
     }
 }
 
-/// A thread's title: the session's, else its first prompt's first line, cut short.
-pub(super) fn thread_title(title: Option<&str>, entries: &[ChatEntry]) -> Option<String> {
-    if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
-        return Some(title.to_owned());
+impl ThreadRecord {
+    pub fn name(&self) -> (Option<String>, TitleSource) {
+        names::resolve(
+            self.title.as_deref(),
+            self.named,
+            self.generated,
+            &self.entries,
+        )
     }
-    entries.iter().find_map(|entry| match entry {
-        ChatEntry::User { text, .. } => {
-            let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-            Some(match line.char_indices().nth(PROMPT_TITLE_CHARS) {
-                Some((end, _)) => format!("{}…", &line[..end]),
-                None => line.to_owned(),
-            })
-        }
-        _ => None,
-    })
 }
 
 /// Whether `id` can name a thread's file: a chat ID's letters, digits and dashes.
@@ -188,9 +202,14 @@ impl ThreadStore {
                 }
             }
         }
-        match read_record(&Self::path(folder, id)) {
+        match read_record(&Self::path(folder, id), true) {
             Read::Record(record) => Some(*record).filter(|record| record.chat.id == id),
-            Read::Missing => None,
+            Read::Missing => {
+                // A previous read-only index may have held this file. It is now
+                // missing or was successfully set aside by this open.
+                self.state().held.remove(id);
+                None
+            }
             Read::Held => {
                 self.state().held.insert(id.to_owned());
                 None
@@ -361,7 +380,7 @@ enum Read {
 /// so that Compi finds it again; one this daemon can't read otherwise (damaged, or of an
 /// older format) is moved aside to `<id>.json.unreadable-<ms>` so no save replaces it,
 /// or held when it can't be moved.
-fn read_record(path: &Path) -> Read {
+fn read_record(path: &Path, recover: bool) -> Read {
     #[derive(Deserialize)]
     struct Version {
         format: u32,
@@ -391,6 +410,11 @@ fn read_record(path: &Path) -> Read {
         Ok(record) => format!("is format {}, not {FORMAT}", record.format),
         Err(error) => format!("couldn't be read: {error}"),
     };
+    // Listing metadata is observation, never recovery. Only opening the thread
+    // may move a damaged file out of the way.
+    if !recover {
+        return Read::Held;
+    }
     let aside = path.with_extension(format!("json.unreadable-{}", super::now_ms()));
     match fs::rename(path, &aside) {
         Ok(()) => {
@@ -426,7 +450,7 @@ fn read_index(folder: &Path, held: &mut HashSet<String>) -> HashMap<String, Thre
                 .strip_suffix(".json")
                 .filter(|id| valid_id(id))?
                 .to_owned();
-            let record = match read_record(&path) {
+            let record = match read_record(&path, false) {
                 Read::Record(record) => record,
                 Read::Missing => return None,
                 Read::Held => {

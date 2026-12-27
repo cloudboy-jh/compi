@@ -633,15 +633,160 @@ fn a_stale_change_goes_through_after_a_resize_but_not_after_a_tab_change() {
 #[test]
 fn incompatible_protocol_is_rejected_without_affecting_other_clients() {
     let mut daemon = DaemonGuard::start();
-    let mut incompatible = daemon.unhandshaken_client();
-    let error = incompatible
-        .request(ClientMessage::Hello {
-            protocol_version: PROTOCOL_VERSION + 1,
-        })
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("IncompatibleProtocol"), "{error}");
+    for protocol_version in [49, PROTOCOL_VERSION + 1] {
+        let error = daemon
+            .unhandshaken_client()
+            .request(ClientMessage::Hello { protocol_version })
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("IncompatibleProtocol"), "{error}");
+    }
     assert!(daemon.client().list_surfaces().unwrap().is_empty());
+    daemon.shutdown();
+}
+
+#[test]
+fn thread_metadata_is_a_read_only_opt_in_for_v50_and_current_clients() {
+    let mut daemon = DaemonGuard::start();
+    let code = |error: compi_protocol::Error| error.downcast::<DaemonError>().unwrap().code;
+    let error = daemon
+        .unhandshaken_client()
+        .read_thread_metadata()
+        .unwrap_err();
+    assert_eq!(code(error), ErrorCode::InvalidRequest);
+
+    for protocol_version in [50, PROTOCOL_VERSION] {
+        let mut client = daemon.unhandshaken_client();
+        assert_eq!(
+            client
+                .request(ClientMessage::Hello { protocol_version })
+                .unwrap(),
+            ServerMessage::Hello { protocol_version }
+        );
+        assert_eq!(
+            client.lifecycle().unwrap().protocol_version,
+            PROTOCOL_VERSION
+        );
+        let before = client.workspace().unwrap();
+        let error = client
+            .request(ClientMessage::ReadThreadMetadata {
+                version: compi_protocol::thread_metadata::VERSION + 1,
+            })
+            .unwrap_err();
+        assert_eq!(code(error), ErrorCode::IncompatibleProtocol);
+        assert!(client.read_thread_metadata().unwrap().is_empty());
+        let error = client
+            .send_thread_follow_up("missing", "session", "reply", "continue".into())
+            .unwrap_err();
+        assert_eq!(
+            code(error),
+            if protocol_version == 50 {
+                ErrorCode::IncompatibleProtocol
+            } else {
+                ErrorCode::InvalidRequest
+            }
+        );
+        let error = client
+            .request(ClientMessage::SendThreadFollowUp {
+                version: 2,
+                thread_id: "missing".into(),
+                session_id: "session".into(),
+                reply_id: "reply".into(),
+                text: "continue".into(),
+            })
+            .unwrap_err();
+        assert_eq!(code(error), ErrorCode::IncompatibleProtocol);
+        assert!(client.list_threads().unwrap().is_empty());
+        assert_eq!(client.workspace().unwrap(), before);
+    }
+    daemon.shutdown();
+}
+
+#[test]
+fn thread_metadata_redacts_saved_threads_and_never_recovers_or_writes_files() {
+    use compi_protocol::thread_metadata::{State, TitleSource};
+    use serde_json::json;
+    let mut daemon = DaemonGuard::start();
+    let folder = daemon
+        .directory
+        .join(format!("threads-{}", daemon.instance));
+    fs::create_dir_all(&folder).unwrap();
+    let root = daemon.directory.join("Garden");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(folder.join("damaged.json"), b"{").unwrap();
+    let mut thread = json!({
+        "format":1, "created_ms":10, "updated_ms":20,
+        "chat":{"id":"chat-old","harness":"omp","environment":{"type":"host"},
+                "folder":root, "session":"/PRIVATE/session"},
+        "model":{"value":"sk-PRIVATE", "name":"Bearer PRIVATE", "description":"PRIVATE"},
+        "entries":[{"type":"user","text":"Please fix the sidebar crash for PRIVATE","sent_ms":11,"ended_ms":20},
+                   {"type":"agent","text":"PRIVATE"}]
+    });
+    let old = serde_json::to_vec(&thread).unwrap();
+    fs::write(folder.join("chat-old.json"), &old).unwrap();
+    thread["chat"]["id"] = "chat-worktree".into();
+    thread["chat"]["folder"] = "/PRIVATE/ec44b4".into();
+    thread["chat"]["worktree"] =
+        json!({"repo":root, "branch":"compi/please-fix-the-sidebar-PRIVATE"});
+    thread["title"] = "Please fix the sidebar crash for PRIVATE".into();
+    fs::write(folder.join("chat-worktree.json"), thread.to_string()).unwrap();
+    thread["chat"]["id"] = "chat-private".into();
+    thread["named"] = true.into();
+    thread["title"] = "key /Users/PRIVATE".into();
+    fs::write(folder.join("chat-private.json"), thread.to_string()).unwrap();
+    thread["chat"]["id"] = "chat-bare".into();
+    thread["chat"]["harness"] = "codex".into();
+    thread["named"] = false.into();
+    thread["title"] = "ec44b4".into();
+    thread["entries"] = json!([]);
+    fs::write(folder.join("chat-bare.json"), thread.to_string()).unwrap();
+
+    let mut client = daemon.unhandshaken_client();
+    client
+        .request(ClientMessage::Hello {
+            protocol_version: 50,
+        })
+        .unwrap();
+    let rows = client.read_thread_metadata().unwrap();
+    assert_eq!(rows.len(), 4);
+    let wire = serde_json::to_string(&rows).unwrap();
+    for private in [
+        "PRIVATE",
+        "ec44b4",
+        "please-fix",
+        "Please fix",
+        "entries",
+        "description",
+    ] {
+        assert!(!wire.contains(private), "{private}");
+    }
+    for row in &rows {
+        assert_eq!(row.state, State::Closed);
+        assert!(!row.follow_up_available && row.reply_id.is_none());
+        assert_eq!(row.project.as_deref(), Some("Garden"));
+        assert_eq!(row.branch.as_deref(), (!row.worktree).then_some("main"));
+        assert!(row.model_id.is_none() && row.model_name.is_none());
+        match row.thread_id.as_str() {
+            "chat-bare" => {
+                assert_eq!(row.title_source, TitleSource::Untitled);
+                assert!(row.title.is_none() && row.turn.is_none());
+                assert_eq!(row.harness_name, "Codex");
+            }
+            "chat-private" => {
+                assert_eq!(row.title_source, TitleSource::User);
+                assert!(row.title.is_none());
+            }
+            _ => {
+                assert_eq!(row.title_source, TitleSource::Generated);
+                assert!(row.title.as_deref().unwrap().contains("sidebar"));
+            }
+        }
+    }
+    assert_eq!(client.read_thread_metadata().unwrap(), rows);
+    assert_eq!(fs::read(folder.join("chat-old.json")).unwrap(), old);
+    assert_eq!(fs::read(folder.join("damaged.json")).unwrap(), b"{");
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 5);
     daemon.shutdown();
 }
 

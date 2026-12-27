@@ -201,6 +201,7 @@ mod tests {
                 None,
             ),
             title: Some("  ".into()),
+            title_source: None,
             model: None,
             created_ms: 0,
             updated_ms: 0,

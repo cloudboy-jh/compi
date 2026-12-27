@@ -937,8 +937,7 @@ fn ask(inner: &mut Inner, request_id: &str, request: &Value) {
     let input = request["input"].clone();
     let call = request["tool_use_id"].as_str();
     let kind = if tool == "AskUserQuestion" {
-        inner.next_question += 1;
-        let (shown, questions) = question(inner.next_question, &input);
+        let (shown, questions) = question(super::metadata::next_id(), &input);
         AskKind::Question { shown, questions }
     } else {
         // The card sits on its tool call, waiting.
@@ -957,7 +956,6 @@ fn ask(inner: &mut Inner, request_id: &str, request: &Value) {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        inner.next_permission += 1;
         let title = request["title"]
             .as_str()
             .filter(|title| !title.is_empty())
@@ -970,7 +968,7 @@ fn ask(inner: &mut Inner, request_id: &str, request: &Value) {
                 }
             });
         let shown = ChatPermission {
-            id: inner.next_permission,
+            id: super::metadata::next_id(),
             tool: call.map(str::to_owned),
             title,
             options: permission_options(plan, !suggestions.is_empty()),

@@ -22,6 +22,7 @@ use compi_protocol::chat::{
     MAX_CHAT_PROMPT_BYTES, MAX_CHAT_QUEUED, ThreadActivity, ThreadExport, ThreadInfo,
 };
 use compi_protocol::program_status::{BlockedKind, ProgramState, ProgramStatusRecord};
+use compi_protocol::thread_metadata::{Outcome, TitleSource};
 use compi_protocol::{ContentEnvironment, LayoutNode, Project, SurfaceId, WorkspaceSnapshot};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
@@ -36,10 +37,13 @@ mod acp;
 mod claude;
 mod codex;
 mod commits;
+mod evidence;
 mod export;
 mod handoff;
 mod launch;
 mod login;
+mod metadata;
+mod names;
 mod opencode;
 mod pi;
 mod saved;
@@ -209,6 +213,32 @@ impl ChatHub {
         self.get(id)?.send(prompt, delivery)
     }
 
+    pub(crate) fn send_thread_follow_up(
+        &self,
+        thread_id: &str,
+        session_id: &str,
+        reply_id: &str,
+        text: String,
+    ) -> Result<(), String> {
+        const STALE: &str =
+            "The thread is no longer ready for this follow-up. Refresh and confirm again.";
+        let prompt = Prompt {
+            text,
+            files: Vec::new(),
+            images: Vec::new(),
+        };
+        prompt.check()?;
+        let chat = self.chat_by_metadata_id(thread_id).ok_or(STALE)?;
+        let mut inner = chat.lock();
+        if !inner.matches_follow_up(session_id, reply_id) {
+            return Err(STALE.into());
+        }
+        // The same guard covers validation and the transition to Working. Do
+        // not use send_locked: it can convert a prompt to a queued delivery.
+        inner.start_prompt(prompt);
+        Ok(())
+    }
+
     pub fn retry(&self, id: &str, entry: usize, sent_ms: Option<u64>) -> Result<(), String> {
         let chat = self.get(id)?;
         let mut inner = chat.lock();
@@ -351,11 +381,12 @@ impl ChatHub {
         }
         let chat = self.get(id)?;
         let mut inner = chat.lock();
-        inner.named = false;
-        inner.emit(ChatEvent::Title {
+        inner.named = true;
+        inner.generated = false;
+        inner.publish(ChatEvent::Title {
             title: Some(title.to_owned()),
         });
-        inner.named = true;
+        inner.name_branch(false);
         inner.save_thread(false);
         Ok(())
     }
@@ -481,8 +512,7 @@ impl ChatHub {
                     let inner = lock(&chat.inner);
                     activity = inner.activity();
                     stored.chat.session = inner.state.session.clone();
-                    stored.title =
-                        threads::thread_title(inner.state.title.as_deref(), &inner.state.entries);
+                    (stored.title, stored.title_source) = inner.thread_name();
                     stored.model.clone_from(&inner.model);
                     stored.chat.worktree.clone_from(&inner.state.worktree);
                     if let Some(times) = inner.thread {
@@ -498,6 +528,7 @@ impl ChatHub {
                     open: held.contains_key(&id),
                     chat: stored.chat,
                     title: stored.title,
+                    title_source: Some(stored.title_source),
                     model: stored.model,
                     created_ms: stored.created_ms,
                     updated_ms: stored.updated_ms,
@@ -589,7 +620,7 @@ impl ChatHub {
         let running = lock(&self.chats).get(id).cloned();
         if let Some(chat) = running {
             let inner = lock(&chat.inner);
-            let title = threads::thread_title(inner.state.title.as_deref(), &inner.state.entries);
+            let (title, _) = inner.thread_name();
             // A draft has no thread until its first prompt.
             let (created_ms, updated_ms) = inner
                 .thread
@@ -614,7 +645,7 @@ impl ChatHub {
             .threads
             .load(id)
             .ok_or_else(|| format!("there is no thread {id}"))?;
-        let title = threads::thread_title(record.title.as_deref(), &record.entries);
+        let (title, _) = record.name();
         Ok(ThreadExport {
             markdown: export::markdown(
                 title.as_deref(),
@@ -1041,8 +1072,7 @@ struct Inner {
     agents_offset: u64,
     /// The harness generation and transcript revision watched by the file reader.
     agents_watched: Option<(u64, u64)>,
-    next_permission: u64,
-    next_question: u64,
+    progress: metadata::Progress,
     /// When the transcript last moved (a prompt, a reply chunk, a tool report): a thought
     /// that follows began then, since the harness sends its text only once it is done.
     activity_ms: u64,
@@ -1079,6 +1109,7 @@ struct Inner {
     providers_due: bool,
     /// The user named the thread (`rename`), so the agent's own titles leave its title.
     named: bool,
+    generated: bool,
 }
 
 /// A sign-in running for the chat.
@@ -1543,11 +1574,12 @@ impl Chat {
 
     fn answer(&self, permission: u64, option: Option<String>) -> Result<(), String> {
         let mut inner = self.lock();
-        if inner
-            .state
-            .permission
-            .as_ref()
-            .is_none_or(|shown| shown.id != permission)
+        if inner.closed
+            || inner
+                .state
+                .permission
+                .as_ref()
+                .is_none_or(|shown| shown.id != permission)
         {
             return Err("that permission was already answered".into());
         }
@@ -1557,11 +1589,12 @@ impl Chat {
 
     fn answer_question(&self, question: u64, answers: Option<ChatAnswers>) -> Result<(), String> {
         let mut inner = self.lock();
-        if inner
-            .state
-            .question
-            .as_ref()
-            .is_none_or(|shown| shown.id != question)
+        if inner.closed
+            || inner
+                .state
+                .question
+                .as_ref()
+                .is_none_or(|shown| shown.id != question)
         {
             return Err("that question was already answered".into());
         }
@@ -2005,6 +2038,9 @@ impl Inner {
     /// change. The session's replay is left out when it loads.
     fn seed(&mut self, thread: ThreadRecord) {
         let ended = thread.updated_ms;
+        self.progress.turn = thread.last_turn();
+        let (title, source) = thread.name();
+        self.generated = source == TitleSource::Generated;
         let mut entries = thread.entries;
         for entry in &mut entries {
             settle_saved(entry, ended);
@@ -2019,7 +2055,7 @@ impl Inner {
             .collect();
         self.retry_images.clear();
         self.state.entries = entries;
-        self.state.title = thread.title;
+        self.state.title = title;
         self.named = thread.named;
         self.model = thread.model;
         if thread.chat.session.is_some() {
@@ -2036,6 +2072,28 @@ impl Inner {
         self.skip_replay = true;
     }
 
+    fn thread_name(&self) -> (Option<String>, TitleSource) {
+        names::resolve(
+            self.state.title.as_deref(),
+            self.named,
+            self.generated,
+            &self.state.entries,
+        )
+    }
+
+    /// Wait until the first prompt is complete, including on a harness replay.
+    fn name_if_missing(&mut self) {
+        if self.named || self.generated {
+            return;
+        }
+        let (title, source) = self.thread_name();
+        if source == TitleSource::Generated {
+            self.generated = true;
+            self.publish(ChatEvent::Title { title });
+            self.save_thread(false);
+        }
+    }
+
     /// Gives the chat its thread when it has none, its transcript changed.
     fn start_thread(&mut self) {
         if self.thread.is_none() {
@@ -2046,6 +2104,7 @@ impl Inner {
             });
             self.state.thread = true;
         }
+        self.name_if_missing();
         self.save_thread(true);
     }
 
@@ -2079,6 +2138,8 @@ impl Inner {
             self.state.entries.clone(),
         );
         record.named = self.named;
+        record.generated = self.generated;
+        record.turn.clone_from(&self.progress.turn);
         record.model.clone_from(&self.model);
         Some(record)
     }
@@ -2099,6 +2160,12 @@ impl Inner {
         }
     }
 
+    fn publish(&mut self, event: ChatEvent) {
+        self.watchers
+            .retain(|watcher| watcher.send(event.clone()).is_ok());
+        self.state.apply(event);
+    }
+
     /// Applies `event` and sends it to every watcher still listening.
     fn emit(&mut self, mut event: ChatEvent) {
         // A thread the user named keeps its name: the agent's titles leave it.
@@ -2109,12 +2176,25 @@ impl Inner {
                 _ => {}
             }
         }
+        if let ChatEvent::Title { title } = &event {
+            // An empty session_info_update is not a rename.
+            if !title
+                .as_deref()
+                .is_some_and(|s| names::harness_title(s, &self.state.entries))
+            {
+                return;
+            }
+            self.generated = false;
+            self.save_thread(false);
+        }
+        self.progress.event(&self.state, &event);
         // The worktree is the thread's, whatever the harness starts on.
         if let ChatEvent::Reset { state } = &mut event {
             state.worktree.clone_from(&self.state.worktree);
         }
         match &event {
             ChatEvent::Reset { .. } => {
+                self.generated = false;
                 self.retry_images.clear();
                 self.tools.clear();
                 self.agent_wave.clear();
@@ -2143,9 +2223,16 @@ impl Inner {
         }
         let options_changed = matches!(&event, ChatEvent::Options { .. } | ChatEvent::Reset { .. });
         let titled = matches!(&event, ChatEvent::Title { title: Some(_) });
-        self.watchers
-            .retain(|watcher| watcher.send(event.clone()).is_ok());
-        self.state.apply(event);
+        let ready = matches!(
+            &event,
+            ChatEvent::Status {
+                status: ChatStatus::Ready
+            }
+        );
+        self.publish(event);
+        if ready && self.thread.is_some() {
+            self.name_if_missing();
+        }
         if titled {
             self.name_branch(false);
         }
@@ -2355,6 +2442,11 @@ impl Inner {
                 .to_owned(),
             Err(_) => "error".to_owned(),
         };
+        self.progress.finish(match stop.as_str() {
+            "end_turn" => Outcome::Ended,
+            "cancelled" => Outcome::Cancelled,
+            _ => Outcome::Failed,
+        });
         self.end_turn();
         let unseen = match (stop.as_str(), result) {
             ("end_turn", _) => Some(Unseen::Done),
@@ -2600,6 +2692,8 @@ impl Inner {
     /// started still run (they outlive the turn), and nobody needs to answer its
     /// permission or question any more.
     fn end_turn(&mut self) {
+        // A shutdown, pane close or lost harness can end a turn without a result.
+        self.progress.finish(Outcome::Interrupted);
         self.end_thought();
         if let Some((environment, folder)) = &self.folder {
             crate::project::files_changed(environment, folder);
@@ -3205,6 +3299,8 @@ fn linux_home(distribution: &str, home: &str) -> compi_protocol::Result<String> 
 
 #[cfg(test)]
 mod tests {
+    mod metadata;
+
     use super::*;
     use acp::{Pending, activity, file_uri, form_content, form_fields, path_of_uri, task_output};
     use compi_protocol::chat::{ChatAnswer, ChatDiff};
@@ -4864,7 +4960,7 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_round_trips_through_its_file_and_lists_by_its_first_prompt() {
+    fn a_legacy_thread_round_trips_and_lists_with_a_local_name() {
         let folder = std::env::temp_dir().join(format!("compi-threads-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         let store = Arc::new(ThreadStore::at(folder.clone()));
@@ -4909,7 +5005,8 @@ mod tests {
         assert_eq!(reopened.load("chat-1"), Some(record.clone()));
         let listed = reopened.list();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].title.as_deref(), Some("Fix the build"));
+        assert_eq!(listed[0].title.as_deref(), Some("Fix build tests"));
+        assert_eq!(listed[0].title_source, TitleSource::Generated);
         assert_eq!((listed[0].created_ms, listed[0].updated_ms), (10, 20));
         assert_eq!(listed[0].chat.session.as_deref(), Some("s1"));
         assert_eq!(listed[0].model, record.model);
@@ -5261,7 +5358,7 @@ mod tests {
         let listed = hub.threads(&holding(&[]));
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].chat.id, "chat-sent");
-        assert_eq!(listed[0].title.as_deref(), Some("go"));
+        assert_eq!(listed[0].title.as_deref(), Some("Agent request"));
         let _ = std::fs::remove_dir_all(&folder);
     }
 

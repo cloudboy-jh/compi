@@ -1100,6 +1100,43 @@ impl DaemonClient {
         }
     }
 
+    /// Reads a snapshot without starting an agent or subscribing to chat events.
+    pub fn read_thread_metadata(&mut self) -> Result<Vec<crate::thread_metadata::ThreadMetadata>> {
+        match self.request_bounded(
+            ClientMessage::ReadThreadMetadata {
+                version: crate::thread_metadata::VERSION,
+            },
+            Duration::from_secs(10),
+        )? {
+            ServerMessage::ThreadMetadata {
+                version: crate::thread_metadata::VERSION,
+                threads,
+            } => Ok(threads),
+            ServerMessage::ThreadMetadata { version, .. } => {
+                Err(format!("unsupported thread metadata version {version}").into())
+            }
+            message => Err(unexpected_response(message)),
+        }
+    }
+
+    /// Submit a confirmed follow-up using the three IDs from the same ready row.
+    /// On error refresh the snapshot; never retry as an unguarded SendChat.
+    pub fn send_thread_follow_up(
+        &mut self,
+        thread_id: &str,
+        session_id: &str,
+        reply_id: &str,
+        text: String,
+    ) -> Result<()> {
+        self.chat_request(ClientMessage::SendThreadFollowUp {
+            version: crate::thread_metadata::VERSION,
+            thread_id: thread_id.to_owned(),
+            session_id: session_id.to_owned(),
+            reply_id: reply_id.to_owned(),
+            text,
+        })
+    }
+
     /// Deletes thread `chat`; refused while a pane or view holds it.
     pub fn delete_thread(&mut self, chat: &str) -> Result<()> {
         self.chat_request(ClientMessage::DeleteThread {
@@ -2193,6 +2230,39 @@ mod tests {
             ConnectionFailureKind::Transport
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn read_thread_metadata_accepts_sparse_records_and_rejects_a_newer_version() {
+        let (client, mut daemon) = UnixStream::pair().unwrap();
+        let mut client = DaemonClient::from_parts(File::from(OwnedFd::from(client)), 1);
+        frame::write(
+            &mut daemon,
+            CONTROL_FRAME,
+            br#"{"request_id":1,"type":"thread_metadata","version":1,"threads":[{
+                "thread_id":"chat-7","title_source":"untitled","worktree":false,
+                "harness":"codex","harness_name":"Codex","created_ms":42,"updated_ms":45,
+                "state":"waiting","decision":"question","follow_up_available":false,"evidence":{}
+            }]}"#,
+        )
+        .unwrap();
+        let threads = client.read_thread_metadata().unwrap();
+        let thread = &threads[0];
+        assert_eq!(thread.thread_id, "chat-7");
+        assert_eq!(
+            thread.decision,
+            Some(crate::thread_metadata::Decision::Question)
+        );
+        assert!(thread.title.is_none() && thread.evidence.tests.is_none());
+
+        frame::write(
+            &mut daemon,
+            CONTROL_FRAME,
+            br#"{"request_id":2,"type":"thread_metadata","version":2,"threads":[]}"#,
+        )
+        .unwrap();
+        let error = client.read_thread_metadata().unwrap_err().to_string();
+        assert!(error.contains("thread metadata version 2"), "{error}");
     }
 
     #[test]

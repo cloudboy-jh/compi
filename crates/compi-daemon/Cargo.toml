@@ -9,6 +9,7 @@ publish.workspace = true
 compi-protocol = { path = "../compi-protocol" }
 base64.workspace = true
 flate2.workspace = true
+imara-diff = "0.2"
 serde.workspace = true
 # Forms' fields keep the order the harness lists them in.
 serde_json = { workspace = true, features = ["preserve_order"] }

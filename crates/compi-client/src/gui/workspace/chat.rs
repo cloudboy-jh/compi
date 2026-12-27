@@ -603,23 +603,14 @@ fn duration_label(ms: u64) -> String {
     }
 }
 
-/// What the header calls the chat: the session's title, else its first prompt's line.
+/// The daemon names threads. Never flash a prompt between Entry and Title.
 fn chat_title(state: &ChatState) -> Option<String> {
-    if let Some(title) = state.title.as_deref().map(str::trim)
-        && !title.is_empty()
-    {
-        return Some(title.to_owned());
-    }
-    state.entries.iter().find_map(|entry| match entry {
-        ChatEntry::User { text, .. } => {
-            let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-            Some(match line.char_indices().nth(80) {
-                Some((end, _)) => format!("{}…", &line[..end]),
-                None => line.to_owned(),
-            })
-        }
-        _ => None,
-    })
+    state
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 /// What Esc in a chat does once its completion list, pickers and menus are closed: it
@@ -3343,6 +3334,19 @@ mod tests {
             sent_ms: None,
             ended_ms: None,
         }
+    }
+
+    #[test]
+    fn chat_title_never_uses_prompt_text_while_a_name_is_pending() {
+        let mut state = ChatState {
+            entries: vec![prompt("A private customer name")],
+            ..ChatState::default()
+        };
+        assert_eq!(chat_title(&state), None);
+        state.apply(ChatEvent::Title {
+            title: Some("Fix sign-in".into()),
+        });
+        assert_eq!(chat_title(&state).as_deref(), Some("Fix sign-in"));
     }
 
     fn pending(text: &str, send: u64, after: usize) -> Pending {

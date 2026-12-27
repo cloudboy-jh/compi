@@ -1328,6 +1328,7 @@ mod tests {
         ThreadInfo {
             chat,
             title: Some(format!("{id} title")),
+            title_source: None,
             model: None,
             created_ms: 0,
             updated_ms: 1_000_000,

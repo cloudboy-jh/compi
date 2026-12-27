@@ -1051,9 +1051,8 @@ fn dialog(inner: &mut Inner, request: &Value) {
         Some(message) => format!("{title}\n\n{message}"),
         None => title.clone(),
     };
-    inner.next_question += 1;
     let shown = ChatQuestion {
-        id: inner.next_question,
+        id: super::metadata::next_id(),
         message,
         fields: vec![ChatField {
             key: "value".into(),

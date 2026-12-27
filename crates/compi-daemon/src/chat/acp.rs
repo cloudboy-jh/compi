@@ -42,6 +42,9 @@ pub(super) struct Acp {
     /// under every name of it (a link and its target) but loads one only under the name
     /// it was saved with.
     session_folders: HashMap<String, String>,
+    /// Titles from listings Compi already needed. Loading doesn't necessarily
+    /// repeat the session's name in session_info_update.
+    session_titles: HashMap<String, String>,
     /// The harness takes prompts into a running turn (`_session/steering`).
     can_steer: bool,
     /// A plans request is out; another waits for it.
@@ -646,6 +649,11 @@ impl Chat {
     }
 
     fn load_session(&self, inner: &mut Inner, session: String, folder: &str) {
+        if (inner.generated || inner.state.title.is_none())
+            && let Some(title) = inner.acp_state().session_titles.get(&session).cloned()
+        {
+            inner.emit(ChatEvent::Title { title: Some(title) });
+        }
         inner.request(
             "session/load",
             json!({ "sessionId": session, "cwd": folder, "mcpServers": [] }),
@@ -937,6 +945,11 @@ impl Inner {
                 session: Some(session.to_owned()),
             });
         }
+        if let Some(title) = result["title"].as_str() {
+            self.emit(ChatEvent::Title {
+                title: Some(title.to_owned()),
+            });
+        }
         let options = &result["configOptions"];
         if options.is_array() {
             self.options(options);
@@ -1019,6 +1032,13 @@ impl Inner {
                 self.acp()
                     .session_folders
                     .insert(id.to_owned(), folder.to_owned());
+                if let Some(title) = session["title"].as_str().filter(|s| !s.trim().is_empty()) {
+                    self.acp()
+                        .session_titles
+                        .insert(id.to_owned(), title.to_owned());
+                } else {
+                    self.acp().session_titles.remove(id);
+                }
             }
         }
     }
@@ -1072,9 +1092,8 @@ impl Inner {
                 })
             })
             .collect();
-        self.next_permission += 1;
         let permission = ChatPermission {
-            id: self.next_permission,
+            id: super::metadata::next_id(),
             tool: call["toolCallId"].as_str().map(str::to_owned),
             title,
             options,
@@ -1088,9 +1107,8 @@ impl Inner {
 
     pub(super) fn question(&mut self, id: Value, params: &Value) {
         let (fields, shapes) = form_fields(&params["requestedSchema"]);
-        self.next_question += 1;
         let question = ChatQuestion {
-            id: self.next_question,
+            id: super::metadata::next_id(),
             message: params["message"].as_str().unwrap_or_default().to_owned(),
             fields,
         };

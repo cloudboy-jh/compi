@@ -156,6 +156,7 @@ mod tests {
         let threads = [ThreadInfo {
             chat,
             title: Some("Fix the build".into()),
+            title_source: Some(compi_protocol::thread_metadata::TitleSource::Generated),
             model: None,
             created_ms: 0,
             updated_ms: now - 3 * 3_600_000,
@@ -232,7 +233,8 @@ mod tests {
         }];
         let saved = [ThreadInfo {
             chat: chat("thread"),
-            title: Some("First prompt".into()),
+            title: Some("Release notes".into()),
+            title_source: Some(compi_protocol::thread_metadata::TitleSource::User),
             model: None,
             created_ms: 1,
             updated_ms: 2,
@@ -245,7 +247,8 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0]["chat"]["id"], "thread");
         assert_eq!(rows[0]["draft"], false);
-        assert_eq!(rows[0]["title"], "First prompt");
+        assert_eq!(rows[0]["title"], "Release notes");
+        assert_eq!(rows[0]["title_source"], "user");
         for (row, id) in rows[1..].iter().zip(["draft", "hidden"]) {
             assert_eq!(row["chat"]["id"], id);
             assert_eq!(row["open"], true);
