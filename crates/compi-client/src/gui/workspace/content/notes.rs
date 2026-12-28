@@ -12,6 +12,7 @@ use std::fmt::Write as _;
 
 #[path = "note_render.rs"]
 mod note_render;
+pub(in crate::gui::workspace) use note_render::{Asset, MAX_RESOURCES, render_mermaid};
 use note_render::{Assets, Kind};
 
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);

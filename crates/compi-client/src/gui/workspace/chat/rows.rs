@@ -15,6 +15,8 @@ use gpui_component::text::TextViewStyle;
 use gpui_component::theme::Theme;
 use std::cell::RefCell;
 
+mod mermaid;
+
 /// An edit is unfolded at first while it changes at most this many lines.
 const SMALL_EDIT_LINES: u32 = 30;
 /// Diff lines a card draws at most; Open in diff shows the rest.
@@ -52,7 +54,10 @@ pub(super) enum ChatRow {
         files: Rc<[SharedString]>,
         images: Rc<[SharedString]>,
     },
-    Agent(Entity<TextViewState>),
+    Agent {
+        text: Entity<TextViewState>,
+        diagrams: mermaid::Diagrams,
+    },
     Thought {
         text: Entity<TextViewState>,
         started_ms: u64,
@@ -78,7 +83,9 @@ impl ChatRow {
     /// The Markdown view streamed text goes to.
     pub(super) fn text_view(&self) -> Option<&Entity<TextViewState>> {
         match self {
-            Self::User { text, .. } | Self::Agent(text) | Self::Thought { text, .. } => Some(text),
+            Self::User { text, .. } | Self::Agent { text, .. } | Self::Thought { text, .. } => {
+                Some(text)
+            }
             Self::Tool { .. }
             | Self::AgentsFinished
             | Self::Error(_)
@@ -117,7 +124,7 @@ impl ChatRow {
                 next
             }
             Self::User { .. }
-            | Self::Agent(_)
+            | Self::Agent { .. }
             | Self::AgentsFinished
             | Self::Error(_)
             | Self::Cancelled
@@ -940,7 +947,10 @@ pub(super) fn chat_row(entry: &ChatEntry, folder: &str, cx: &mut App) -> ChatRow
                 .map(|name| SharedString::from(name.clone()))
                 .collect(),
         },
-        ChatEntry::Agent { text } => ChatRow::Agent(markdown(text, cx)),
+        ChatEntry::Agent { text } => ChatRow::Agent {
+            text: markdown(text, cx),
+            diagrams: Default::default(),
+        },
         ChatEntry::Thought {
             text,
             started_ms,
@@ -1059,7 +1069,11 @@ pub(super) fn update_row(
                 .map(|name| SharedString::from(name.clone()))
                 .collect();
         }
-        (ChatRow::Agent(_), ChatEntry::Agent { .. }) => {}
+        (ChatRow::Agent { diagrams, .. }, ChatEntry::Agent { .. }) => {
+            if !continues(was, now) {
+                *diagrams = Default::default();
+            }
+        }
         _ => {
             *row = chat_row(now, folder, cx);
             return;
@@ -1232,7 +1246,9 @@ pub(super) fn render_row(
                 files,
                 images,
             } => render_user(text, files, images, frame),
-            ChatRow::Agent(text) => chat_text(text, frame.colors.foreground, frame),
+            ChatRow::Agent { text, diagrams } => chat_text(text, frame.colors.foreground, frame)
+                .markdown_extensions(diagrams.extensions(index, frame))
+                .into_any_element(),
             ChatRow::Thought {
                 text,
                 started_ms,
@@ -1414,7 +1430,7 @@ fn render_switch(label: &SharedString, frame: &RowFrame) -> AnyElement {
 
 /// A user or agent message as Markdown: selectable, links open, code highlighted with
 /// its language and a Copy button.
-fn chat_text(view: &Entity<TextViewState>, tint: u32, frame: &RowFrame) -> AnyElement {
+fn chat_text(view: &Entity<TextViewState>, tint: u32, frame: &RowFrame) -> TextView {
     frame
         .message(view)
         .text_size(ui_rems(UI_BODY_TEXT_SIZE))
@@ -1422,7 +1438,6 @@ fn chat_text(view: &Entity<TextViewState>, tint: u32, frame: &RowFrame) -> AnyEl
         // stand out from it.
         .font_weight(FontWeight::NORMAL)
         .text_color(color(modal_text_color(tint, &frame.colors)))
-        .into_any_element()
 }
 
 /// Messages' Markdown: headings a clear step above the body, and code that scales with
@@ -1466,8 +1481,11 @@ fn copy_code_button(
     window: &mut Window,
     cx: &mut App,
 ) -> controls::Control {
+    copy_source_button(block.code(), window, cx)
+}
+
+fn copy_source_button(code: SharedString, window: &mut Window, cx: &mut App) -> controls::Control {
     use std::hash::{Hash as _, Hasher as _};
-    let code = block.code();
     // Keyed by the code, so two blocks of one message keep their own state.
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     code.hash(&mut hasher);
@@ -3133,6 +3151,8 @@ mod tests {
         let mut read = tool("1", "read", None);
         read.locations = vec!["/work/src/main.rs".into()];
         assert_eq!(tool_language(&read, "/work"), Some(LanguageIcon::Rust));
+        read.locations = vec!["/work/App/ContentView.swift".into()];
+        assert_eq!(tool_language(&read, "/work"), Some(LanguageIcon::Swift));
         let edit = tool("2", "edit", Some(r#"{ "path": "/work/web/app.ts" }"#));
         assert_eq!(
             tool_language(&edit, "/work"),

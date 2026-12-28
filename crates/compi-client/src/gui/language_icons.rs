@@ -20,10 +20,10 @@ pub(super) const ATTRIBUTION: &str = concat!(
     include_str!("../../assets/languages/LICENSE"),
 );
 
-/// Declares the icons: each one's file name in both flavours' folders and the name a
-/// code block shows beside it.
+/// Each icon's asset in both flavours, its display name, then extra fence tags and
+/// suffixes not already covered by the highlighter.
 macro_rules! language_icons {
-    ($($icon:ident = $file:literal, $name:literal;)*) => {
+    ($($icon:ident = $file:literal, $name:literal $(, $alias:literal)*;)*) => {
         /// A language Compi bundles an icon for.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub(super) enum LanguageIcon {
@@ -36,6 +36,18 @@ macro_rules! language_icons {
                 match self {
                     $(Self::$icon => $name,)*
                 }
+            }
+
+            pub(super) fn of(tag: &str) -> Option<Self> {
+                const TAGS: &[(&str, LanguageIcon)] = &[
+                    $(
+                        ($name, LanguageIcon::$icon),
+                        $(($alias, LanguageIcon::$icon),)*
+                    )*
+                ];
+                TAGS.iter()
+                    .find(|(known, _)| known.eq_ignore_ascii_case(tag))
+                    .map(|(_, icon)| *icon)
             }
 
             /// The icon's path in the application's assets, for a dark or a light theme.
@@ -68,23 +80,60 @@ macro_rules! language_icons {
 }
 
 language_icons! {
-    Bash = "bash", "Shell";
+    Bash = "bash", "Shell", "bash";
+    Batch = "batch", "Batch", "bat", "cmd";
     C = "c", "C";
-    Cpp = "cpp", "C++";
+    Clojure = "clojure", "Clojure", "clj", "cljs", "cljc";
+    Cpp = "cpp", "C++", "cpp";
+    CSharp = "csharp", "C#", "csharp", "cs", "csx";
     Css = "css", "CSS";
+    Csv = "csv", "CSV", "tsv";
+    Dart = "dart", "Dart";
+    Diff = "diff", "Diff", "patch";
+    Docker = "docker", "Docker", "dockerfile", "containerfile", "docker-compose";
+    Elixir = "elixir", "Elixir", "ex", "exs", "eex", "heex";
+    Env = "env", ".env", "env", "dotenv";
+    Erlang = "erlang", "Erlang", "erl", "hrl";
     Go = "go", "Go";
+    Gradle = "gradle", "Gradle";
+    Graphql = "graphql", "GraphQL", "gql";
+    Haskell = "haskell", "Haskell", "hs", "lhs";
     Html = "html", "HTML";
+    Java = "java", "Java", "jsp";
     JavaScript = "javascript", "JavaScript";
     Jsx = "javascript-react", "JSX";
-    Json = "json", "JSON";
+    Json = "json", "JSON", "json5";
+    Julia = "julia", "Julia", "jl";
+    Kotlin = "kotlin", "Kotlin", "kt", "kts";
+    Less = "less", "Less";
+    Lua = "lua", "Lua";
+    Makefile = "makefile", "Makefile", "make", "mk", "gnumakefile";
     Markdown = "markdown", "Markdown";
-    PowerShell = "powershell", "PowerShell";
+    Mdx = "markdown-mdx", "MDX";
+    Mermaid = "mermaid", "Mermaid", "mmd";
+    Nix = "nix", "Nix";
+    OCaml = "ocaml", "OCaml", "ml", "mli";
+    Php = "php", "PHP";
+    PowerShell = "powershell", "PowerShell", "pwsh", "ps1", "psm1", "psd1";
+    Protobuf = "proto", "Protobuf", "proto", "proto3";
     Python = "python", "Python";
+    R = "r", "R";
+    Ruby = "ruby", "Ruby", "rb", "erb", "rbs";
     Rust = "rust", "Rust";
+    Sass = "sass", "Sass", "scss";
+    Sql = "database", "SQL", "pgsql", "postgres", "postgresql", "mysql", "sqlite", "plsql";
+    Svelte = "svelte", "Svelte";
+    Swift = "swift", "Swift", "swiftui";
+    SwiftFormat = "swiftformat", "SwiftFormat", ".swiftformat";
+    Terraform = "terraform", "Terraform", "tf", "tfvars", "tfstate", "tfbackend";
     Toml = "toml", "TOML";
     TypeScript = "typescript", "TypeScript";
     Tsx = "typescript-react", "TSX";
+    Vue = "vue", "Vue";
+    Xcode = "xcode", "Xcode", "xcodeproj", "xcworkspace", "xcconfig", "xcscheme", "xcsettings", "xcworkspacedata", "pbxproj";
+    Xml = "xml", "XML", "xsd", "xsl", "xslt", "plist";
     Yaml = "yaml", "YAML";
+    Zig = "zig", "Zig", "zon";
 }
 
 /// The icon file at `path`, for the application's assets.
@@ -96,36 +145,40 @@ pub(super) fn file(path: &str) -> Option<&'static [u8]> {
 }
 
 impl LanguageIcon {
-    /// The icon of `language`, in any case: a highlighter language (`rust`, `tsx`),
-    /// one Compi has only the icon for (`jsx`, `powershell`), or another name code
-    /// blocks give one of them (`c++`, `shell`, `pwsh`).
-    pub(super) fn of(language: &str) -> Option<Self> {
-        const LANGUAGES: &[(&str, LanguageIcon)] = &[
-            ("bash", LanguageIcon::Bash),
-            ("shell", LanguageIcon::Bash),
-            ("c", LanguageIcon::C),
-            ("cpp", LanguageIcon::Cpp),
-            ("c++", LanguageIcon::Cpp),
-            ("css", LanguageIcon::Css),
-            ("go", LanguageIcon::Go),
-            ("html", LanguageIcon::Html),
-            ("javascript", LanguageIcon::JavaScript),
-            ("jsx", LanguageIcon::Jsx),
-            ("json", LanguageIcon::Json),
-            ("markdown", LanguageIcon::Markdown),
-            ("powershell", LanguageIcon::PowerShell),
-            ("pwsh", LanguageIcon::PowerShell),
-            ("python", LanguageIcon::Python),
-            ("rust", LanguageIcon::Rust),
-            ("toml", LanguageIcon::Toml),
-            ("typescript", LanguageIcon::TypeScript),
-            ("tsx", LanguageIcon::Tsx),
-            ("yaml", LanguageIcon::Yaml),
-        ];
-        LANGUAGES
-            .iter()
-            .find(|(known, _)| known.eq_ignore_ascii_case(language))
-            .map(|(_, icon)| *icon)
+    /// Names that take precedence over the last suffix, including extensionless files.
+    pub(super) fn named_file(name: &str) -> Option<Self> {
+        let (stem, suffix) = name.split_once('.').unwrap_or((name, ""));
+        if stem.eq_ignore_ascii_case("dockerfile") || stem.eq_ignore_ascii_case("containerfile") {
+            return Some(Self::Docker);
+        }
+        if stem.is_empty() && suffix.split('.').next()?.eq_ignore_ascii_case("env") {
+            return Some(Self::Env);
+        }
+        if stem.eq_ignore_ascii_case("makefile") || stem.eq_ignore_ascii_case("gnumakefile") {
+            return Some(Self::Makefile);
+        }
+        if name.eq_ignore_ascii_case("gradlew")
+            || name.eq_ignore_ascii_case("gradle.properties")
+            || name.eq_ignore_ascii_case("gradle-wrapper.properties")
+        {
+            return Some(Self::Gradle);
+        }
+        let (base, extension) = name.rsplit_once('.')?;
+        if (stem.eq_ignore_ascii_case("docker-compose") || stem.eq_ignore_ascii_case("compose"))
+            && (extension.eq_ignore_ascii_case("yml") || extension.eq_ignore_ascii_case("yaml"))
+        {
+            return Some(Self::Docker);
+        }
+        let (_, kind) = base.rsplit_once('.')?;
+        if extension.eq_ignore_ascii_case("kts") && kind.eq_ignore_ascii_case("gradle") {
+            return Some(Self::Gradle);
+        }
+        if extension.eq_ignore_ascii_case("json")
+            && (kind.eq_ignore_ascii_case("tf") || kind.eq_ignore_ascii_case("tfvars"))
+        {
+            return Some(Self::Terraform);
+        }
+        None
     }
 
     /// The icon at 16 px in its own colours, for a dark or a light theme.

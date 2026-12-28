@@ -847,32 +847,28 @@ pub(super) enum LanguageHint<'a> {
 
 /// The bundled icon of the language `hint` names, so a file shows the same icon in the
 /// Files tree, on its tab and in a chat. A fence tag is a language's name (`rust`,
-/// `c++`) or what its files end in (`rs`, `yml`). JSX and PowerShell files have icons
-/// of their own, though the highlighter reads JSX as JavaScript and has no PowerShell
-/// grammar.
+/// `c++`) or what its files end in (`rs`, `yml`). Icons never change the grammar.
 pub(super) fn language_icon(hint: LanguageHint<'_>) -> Option<LanguageIcon> {
-    const ICON_ONLY: &[(&str, &str)] = &[
-        ("jsx", "jsx"),
-        ("ps1", "powershell"),
-        ("psm1", "powershell"),
-    ];
-    let icon_only = |extension: &str| {
-        ICON_ONLY
-            .iter()
-            .find(|(known, _)| known.eq_ignore_ascii_case(extension))
-            .map(|(_, language)| *language)
-    };
-    let language = match hint {
-        LanguageHint::Path(path) => file_name(path)
-            .rsplit_once('.')
-            .and_then(|(_, extension)| icon_only(extension))
-            .unwrap_or_else(|| language_for(path)),
-        LanguageHint::Fence(tag) => match LanguageIcon::of(tag) {
-            Some(icon) => return Some(icon),
-            None => icon_only(tag).or_else(|| extension_language(tag))?,
-        },
-    };
-    LanguageIcon::of(language)
+    match hint {
+        LanguageHint::Path(path) => {
+            let name = file_name(path);
+            if let Some(icon) = LanguageIcon::named_file(name) {
+                return Some(icon);
+            }
+            let extension = name.rsplit_once('.')?.1;
+            // JSX and SCSS have their own icons but share JavaScript and CSS grammars.
+            let language = match language_for(path) {
+                "javascript" if extension.eq_ignore_ascii_case("jsx") => extension,
+                "css" if extension.eq_ignore_ascii_case("scss") => extension,
+                "text" => extension,
+                language => language,
+            };
+            LanguageIcon::of(language)
+        }
+        LanguageHint::Fence(tag) => {
+            LanguageIcon::of(tag).or_else(|| extension_language(tag).and_then(LanguageIcon::of))
+        }
+    }
 }
 
 fn is_save_key(key: &Keystroke) -> bool {
@@ -5008,6 +5004,19 @@ mod tests {
             // No grammar, still an icon.
             (r"C:\work\Build.PS1", LanguageIcon::PowerShell),
             ("/work/tools/Compi.psm1", LanguageIcon::PowerShell),
+            (r"C:\work\App\ContentView.SWIFT", LanguageIcon::Swift),
+            ("/work/Package.swift", LanguageIcon::Swift),
+            ("/work/Makefile", LanguageIcon::Makefile),
+            ("/work/Dockerfile.dev", LanguageIcon::Docker),
+            ("/work/docker-compose.override.yml", LanguageIcon::Docker),
+            (r"C:\work\.env.production.local", LanguageIcon::Env),
+            ("/work/build.gradle.kts", LanguageIcon::Gradle),
+            ("/work/app.release.gradle.kts", LanguageIcon::Gradle),
+            ("/work/Main.kts", LanguageIcon::Kotlin),
+            ("/work/main.tf.json", LanguageIcon::Terraform),
+            ("/work/config.json5", LanguageIcon::Json),
+            ("/work/App.xcodeproj/project.pbxproj", LanguageIcon::Xcode),
+            ("/work/.swiftformat", LanguageIcon::SwiftFormat),
         ] {
             assert_eq!(language_icon(Path(path)), Some(icon), "{path}");
         }
@@ -5032,19 +5041,71 @@ mod tests {
             ("pwsh", LanguageIcon::PowerShell),
             ("ps1", LanguageIcon::PowerShell),
             ("psm1", LanguageIcon::PowerShell),
+            ("swift", LanguageIcon::Swift),
+            ("SwiftUI", LanguageIcon::Swift),
+            ("C#", LanguageIcon::CSharp),
+            ("dockerfile", LanguageIcon::Docker),
+            ("dotenv", LanguageIcon::Env),
+            ("proto3", LanguageIcon::Protobuf),
+            ("scss", LanguageIcon::Sass),
+            ("json5", LanguageIcon::Json),
         ] {
+            assert_eq!(language_icon(Fence(tag)), Some(icon), "{tag}");
+        }
+        // A short file suffix and a full language tag should agree even without a grammar.
+        for (suffix, tag, icon) in [
+            ("java", "java", LanguageIcon::Java),
+            ("kt", "kotlin", LanguageIcon::Kotlin),
+            ("cs", "csharp", LanguageIcon::CSharp),
+            ("rb", "ruby", LanguageIcon::Ruby),
+            ("php", "php", LanguageIcon::Php),
+            ("lua", "lua", LanguageIcon::Lua),
+            ("sql", "SQL", LanguageIcon::Sql),
+            ("dart", "dart", LanguageIcon::Dart),
+            ("vue", "vue", LanguageIcon::Vue),
+            ("svelte", "svelte", LanguageIcon::Svelte),
+            ("gql", "graphql", LanguageIcon::Graphql),
+            ("xml", "xml", LanguageIcon::Xml),
+            ("scss", "sass", LanguageIcon::Sass),
+            ("less", "less", LanguageIcon::Less),
+            ("mdx", "mdx", LanguageIcon::Mdx),
+            ("dockerfile", "docker", LanguageIcon::Docker),
+            ("tf", "terraform", LanguageIcon::Terraform),
+            ("nix", "nix", LanguageIcon::Nix),
+            ("mk", "makefile", LanguageIcon::Makefile),
+            ("gradle", "gradle", LanguageIcon::Gradle),
+            ("env", ".env", LanguageIcon::Env),
+            ("zig", "zig", LanguageIcon::Zig),
+            ("exs", "elixir", LanguageIcon::Elixir),
+            ("erl", "erlang", LanguageIcon::Erlang),
+            ("hs", "haskell", LanguageIcon::Haskell),
+            ("ml", "ocaml", LanguageIcon::OCaml),
+            ("clj", "clojure", LanguageIcon::Clojure),
+            ("R", "r", LanguageIcon::R),
+            ("jl", "julia", LanguageIcon::Julia),
+            ("csv", "csv", LanguageIcon::Csv),
+            ("proto", "protobuf", LanguageIcon::Protobuf),
+            ("xcconfig", "xcode", LanguageIcon::Xcode),
+            ("swiftformat", "swiftformat", LanguageIcon::SwiftFormat),
+            ("mmd", "mermaid", LanguageIcon::Mermaid),
+            ("patch", "diff", LanguageIcon::Diff),
+            ("cmd", "batch", LanguageIcon::Batch),
+        ] {
+            let path = format!("src/example.{suffix}");
+            assert_eq!(language_icon(Path(&path)), Some(icon), "{path}");
             assert_eq!(language_icon(Fence(tag)), Some(icon), "{tag}");
         }
         // A file named like a language is not a file in it, and a tag is not a path.
         for path in [
             "/work/notes.txt",
-            "/work/Makefile",
+            "/work/Dockerfiles",
+            "/work/.environment",
             "/work/bin/go",
             "/work/c++",
         ] {
             assert_eq!(language_icon(Path(path)), None, "{path}");
         }
-        for tag in ["", "text", "diff", "mermaid", "main.rs"] {
+        for tag in ["", "text", "main.rs", "App.java"] {
             assert_eq!(language_icon(Fence(tag)), None, "{tag}");
         }
     }

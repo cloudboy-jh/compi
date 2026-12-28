@@ -20,6 +20,12 @@ pub(in crate::gui) struct Asset {
 
 pub(super) type Assets = HashMap<(Kind, String), Result<Asset, String>>;
 
+pub(in crate::gui::workspace) const MAX_RESOURCES: usize = 128;
+
+pub(in crate::gui::workspace) fn render_mermaid(value: &str, dark: bool) -> Result<Asset, String> {
+    render(Kind::Mermaid, value, dark, 0)
+}
+
 /// The constructs Kit's Markdown view parses with: GFM and math, no frontmatter. Its
 /// top-level blocks are this parse's root children, one for one.
 fn parse_options() -> markdown::ParseOptions {
@@ -68,8 +74,10 @@ fn collect(node: &Node, dark: bool, foreground: u32, known: &Assets, assets: &mu
         if !assets.contains_key(&key) {
             let result = if let Some(asset) = known.get(&key) {
                 asset.clone()
-            } else if assets.len() >= 128 {
-                Err("Only the first 128 distinct diagrams and equations are rendered".into())
+            } else if assets.len() >= MAX_RESOURCES {
+                Err(format!(
+                    "Only the first {MAX_RESOURCES} distinct diagrams and equations are rendered"
+                ))
             } else {
                 render(kind, value, dark, foreground)
             };
