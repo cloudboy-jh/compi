@@ -994,7 +994,10 @@ mod platform {
 /// Shares of all CPU time spent by programs and by the kernel, as percentages.
 pub(super) fn cpu_share(user: u64, system: u64, idle: u64) -> Option<CpuTotals> {
     let total = user + system + idle;
-    (total > 0).then(|| CpuTotals {
+    if total == 0 {
+        return None;
+    }
+    Some(CpuTotals {
         user: (user as f64 * 100.0 / total as f64) as f32,
         system: (system as f64 * 100.0 / total as f64) as f32,
     })

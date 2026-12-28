@@ -203,7 +203,10 @@ pub fn cpu_used(sample: &TotalsSample) -> Option<f64> {
 
 /// Memory in use, as a percentage of all memory.
 pub fn memory_used_percent(memory: &MemoryTotals) -> Option<f64> {
-    (memory.total_bytes > 0).then(|| memory.used_bytes as f64 / memory.total_bytes as f64 * 100.0)
+    if memory.total_bytes == 0 {
+        return None;
+    }
+    Some(memory.used_bytes as f64 / memory.total_bytes as f64 * 100.0)
 }
 
 /// The GPU's busy share, 0 to 100.
