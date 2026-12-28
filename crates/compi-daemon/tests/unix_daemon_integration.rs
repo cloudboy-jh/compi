@@ -655,7 +655,7 @@ fn thread_metadata_is_a_read_only_opt_in_for_v50_and_current_clients() {
         .unwrap_err();
     assert_eq!(code(error), ErrorCode::InvalidRequest);
 
-    for protocol_version in [50, PROTOCOL_VERSION] {
+    for protocol_version in [50, 51, PROTOCOL_VERSION] {
         let mut client = daemon.unhandshaken_client();
         assert_eq!(
             client
@@ -675,6 +675,15 @@ fn thread_metadata_is_a_read_only_opt_in_for_v50_and_current_clients() {
             .unwrap_err();
         assert_eq!(code(error), ErrorCode::IncompatibleProtocol);
         assert!(client.read_thread_metadata().unwrap().is_empty());
+        let error = client.thread_status("missing".into()).unwrap_err();
+        assert_eq!(
+            code(error),
+            if protocol_version < 52 {
+                ErrorCode::IncompatibleProtocol
+            } else {
+                ErrorCode::InvalidRequest
+            }
+        );
         let error = client
             .send_thread_follow_up("missing", "session", "reply", "continue".into())
             .unwrap_err();

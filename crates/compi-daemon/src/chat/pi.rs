@@ -108,6 +108,14 @@ pub(super) struct Pi {
 }
 
 impl Pi {
+    pub(super) fn current_level(&self) -> Option<&str> {
+        self.level.as_deref()
+    }
+
+    pub(super) fn confirmed_level(&self, value: &str) -> bool {
+        self.current_level() == Some(value) && self.levels.iter().any(|level| level == value)
+    }
+
     /// The transcript was replaced: its entries are no longer where the driver saw them.
     fn forget_transcript(&mut self) {
         self.streamed.clear();
@@ -142,6 +150,8 @@ enum Pending {
     Replay(Opening),
     /// The user's model for a new session.
     PickModel(String),
+    /// Pi can clamp the previous model's effort when switching.
+    AfterModel,
     /// The model's thinking levels; while the session opens, how.
     Levels(Option<Opening>),
     /// The user's thinking level for a new session.
@@ -305,11 +315,12 @@ fn response(inner: &mut Inner, message: &Value) {
             };
             request(inner, "get_state", json!({}), Pending::State(Some(opening)));
         }
-        (Pending::Models | Pending::State(Some(_)), Err(error)) => inner.emit(ChatEvent::Status {
-            status: ChatStatus::Failed {
-                message: format!("{harness} didn't start: {error}"),
-            },
-        }),
+        (Pending::Models | Pending::State(Some(_)) | Pending::AfterModel, Err(error)) => inner
+            .emit(ChatEvent::Status {
+                status: ChatStatus::Failed {
+                    message: format!("{harness} didn't start: {error}"),
+                },
+            }),
         (Pending::Commands, Ok(data)) => {
             let commands = commands(&data["commands"]);
             if commands != inner.state.commands {
@@ -328,18 +339,20 @@ fn response(inner: &mut Inner, message: &Value) {
             opened(inner, opening);
         }
         (Pending::PickModel(model), result) => {
-            match result {
-                Ok(_) => inner.pi().model = Some(model),
-                Err(error) => eprintln!(
+            if let Err(error) = result {
+                eprintln!(
                     "compi-daemon: chat {} kept its model, not {model}: {error}",
                     inner.chat_id
-                ),
+                );
             }
-            let fields = json!({});
+            request(inner, "get_state", json!({}), Pending::AfterModel);
+        }
+        (Pending::AfterModel, Ok(data)) => {
+            state(inner, data, None);
             request(
                 inner,
                 "get_available_thinking_levels",
-                fields,
+                json!({}),
                 Pending::Levels(Some(Opening::New)),
             );
         }

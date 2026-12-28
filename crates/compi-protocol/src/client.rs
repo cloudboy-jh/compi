@@ -1092,6 +1092,29 @@ impl DaemonClient {
         }
     }
 
+    /// A checkout may run Git hooks. As with HandoffChat, wait for its result.
+    pub fn launch_chat(
+        &mut self,
+        launch: crate::chat::ChatLaunch,
+    ) -> Result<crate::chat::ThreadStatus> {
+        match self.request(ClientMessage::LaunchChat {
+            launch: Box::new(launch),
+        })? {
+            ServerMessage::ThreadStatus { status } => Ok(*status),
+            message => Err(unexpected_response(message)),
+        }
+    }
+
+    pub fn thread_status(&mut self, chat: String) -> Result<crate::chat::ThreadStatus> {
+        match self.request_bounded(
+            ClientMessage::ReadThreadStatus { chat },
+            Duration::from_secs(10),
+        )? {
+            ServerMessage::ThreadStatus { status } => Ok(*status),
+            message => Err(unexpected_response(message)),
+        }
+    }
+
     /// Every thread the daemon keeps, newest change first.
     pub fn list_threads(&mut self) -> Result<Vec<crate::chat::ThreadInfo>> {
         match self.request_bounded(ClientMessage::ListThreads, Duration::from_secs(10))? {

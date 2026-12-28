@@ -4,10 +4,13 @@ use super::content::{self, Placed};
 use super::{CliError, Options, Output, submit, targets, threads};
 use crate::config::{ChatOpen, ChatWorktreeMode, LoadedConfig};
 use crate::{DaemonClient, cli_window::Action, connection::ConnectionTarget};
-use compi_protocol::chat::{ChatContent, ChatHarness, MAX_CHAT_PROMPT_BYTES};
+use compi_protocol::chat::{
+    ChatContent, ChatHarness, ChatLaunch, ChatPicks, DraftLocation, MAX_CHAT_PROMPT_BYTES,
+    ThreadStatus, validate_thread_title,
+};
 use compi_protocol::{
-    ClientMessage, ContentEnvironment, LayoutNode, PaneContent, Project, SplitAxis, SplitGeometry,
-    WorkspaceMutation, WorkspaceSnapshot,
+    ClientMessage, ContentEnvironment, LayoutNode, PaneContent, Project, SessionId, SplitAxis,
+    SplitGeometry, WorkspaceMutation, WorkspaceSnapshot,
 };
 use serde_json::json;
 
@@ -19,6 +22,16 @@ pub(super) fn unknown_agent() -> CliError {
     ))
 }
 
+const LAUNCH_VALUES: [&str; 4] = ["--title", "--model", "--thinking", "--parent"];
+
+// Both switches accepted by `chat` are launch-only.
+fn has_launch_options(options: &Options) -> bool {
+    !options.switches.is_empty()
+        || LAUNCH_VALUES
+            .iter()
+            .any(|key| options.values.contains_key(*key))
+}
+
 pub(super) fn validate_handoff(options: &Options) -> Result<(), CliError> {
     let prompt = if options.args.get(1).is_some_and(|action| action == "send") {
         if options.args[2].trim().is_empty() {
@@ -26,12 +39,25 @@ pub(super) fn validate_handoff(options: &Options) -> Result<(), CliError> {
         }
         &options.args[3]
     } else {
+        for key in LAUNCH_VALUES {
+            if let Some(value) = options.values.get(key)
+                && (value.trim().is_empty() || value.starts_with("--"))
+            {
+                return Err(CliError::usage(format!("{key} requires a value")));
+            }
+        }
+        if let Some(title) = options.values.get("--title") {
+            validate_thread_title(title).map_err(CliError::usage)?;
+        }
+        if let Some(parent) = options.values.get("--parent") {
+            threads::validate_id(parent)?;
+        }
         match (
             options.values.get("--folder"),
             options.values.get("--prompt"),
         ) {
-            (None, None) => return Ok(()),
-            (Some(folder), Some(prompt)) if !folder.is_empty() => prompt,
+            (None, None) if !has_launch_options(options) => return Ok(()),
+            (Some(folder), Some(prompt)) if !folder.trim().is_empty() => prompt,
             _ => {
                 return Err(CliError::usage(
                     "supply both --folder PATH and --prompt TEXT",
@@ -89,6 +115,14 @@ pub(super) fn run(
             None => config.new_thread_agent(Some(&project)),
         };
         let chat = crate::chat::new_chat(agent, environment, folder, config.chat_prefer(agent));
+        if options.json || has_launch_options(options) {
+            // The daemon opens the tab without requesting focus, including for
+            // --background. Never submit a second handoff if launch fails.
+            let session = targets::workspace(state, options)?;
+            let request = launch_request(&session.id, chat, options, config, &project);
+            let status = client.launch_chat(request)?;
+            return Ok(launch_report(status, options));
+        }
         open_thread(client, state, options, &chat)?;
         return send(client, config, &chat, &project, &options.values["--prompt"]).map_err(
             |mut error| {
@@ -193,6 +227,48 @@ pub(super) fn run(
     Ok(Output::Report { text, value })
 }
 
+fn launch_request(
+    session_id: &SessionId,
+    mut chat: ChatContent,
+    options: &Options,
+    config: &LoadedConfig,
+    project: &Project,
+) -> ChatLaunch {
+    if options.switches.contains("--worktree") {
+        chat.draft_location = Some(DraftLocation::Worktree { base: None });
+    }
+    ChatLaunch {
+        session_id: session_id.clone(),
+        text: options.values["--prompt"].clone(),
+        title: options.values.get("--title").map(|s| s.trim().to_owned()),
+        parent: options.values.get("--parent").cloned(),
+        worktree: config.new_thread_worktree(Some(project)) == ChatWorktreeMode::Worktree,
+        approval: config.chat_approval,
+        picks: config.new_session_picks(chat.harness, Some(project)),
+        required: ChatPicks {
+            model: options.values.get("--model").cloned(),
+            thought_level: options.values.get("--thinking").cloned(),
+        },
+        chat,
+    }
+}
+
+fn launch_report(status: ThreadStatus, options: &Options) -> Output {
+    if options.json {
+        let mut value = json!(status);
+        value["background"] = json!(options.switches.contains("--background"));
+        Output::Report {
+            text: String::new(),
+            value,
+        }
+    } else {
+        Output::Report {
+            text: format!("{}\n", status.chat),
+            value: serde_json::Value::Null,
+        }
+    }
+}
+
 fn open_thread(
     client: &mut DaemonClient,
     state: &WorkspaceSnapshot,
@@ -269,4 +345,91 @@ fn handoff_folder(
     let current = std::env::current_dir().map_err(|err| CliError::usage(err.to_string()))?;
     let folder = content::resolve_path(current.to_str(), path, cfg!(windows))?;
     Ok((ContentEnvironment::Host, folder))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use compi_protocol::chat::ThreadProgress;
+
+    #[test]
+    fn explicit_choices_are_required_and_do_not_replace_the_project_defaults() {
+        let project = Project {
+            environment: ContentEnvironment::Host,
+            root: "/work".into(),
+        };
+        let agent = ChatHarness::Omp;
+        let mut config = LoadedConfig::default();
+        config.chat_models.entry(agent).or_default().picks.model = Some("saved/model".into());
+        let options = super::super::parse(
+            &[
+                "chat",
+                "--folder",
+                ".",
+                "--prompt",
+                "  go  ",
+                "--model",
+                "provider/model",
+                "--thinking",
+                "high",
+                "--worktree",
+                "--title",
+                "Build",
+                "--parent",
+                "chat-1",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let chat = crate::chat::new_chat(agent, project.environment.clone(), "/work".into(), None);
+        let launch = launch_request(&SessionId::new("ws"), chat, &options, &config, &project);
+        assert_eq!(launch.text, "  go  ");
+        assert_eq!(launch.title.as_deref(), Some("Build"));
+        assert_eq!(launch.parent.as_deref(), Some("chat-1"));
+        assert_eq!(launch.picks.model.as_deref(), Some("saved/model"));
+        assert_eq!(launch.required.model.as_deref(), Some("provider/model"));
+        assert_eq!(launch.required.thought_level.as_deref(), Some("high"));
+        assert_eq!(
+            launch.chat.draft_location,
+            Some(DraftLocation::Worktree { base: None })
+        );
+    }
+
+    #[test]
+    fn launch_json_reports_the_daemons_resolved_choices_and_checkout() {
+        let options = super::super::parse(
+            &[
+                "--json",
+                "chat",
+                "--folder",
+                ".",
+                "--prompt",
+                "go",
+                "--background",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let status = ThreadStatus {
+            chat: "chat-2".into(),
+            agent: ChatHarness::Omp,
+            title: None,
+            parent: None,
+            folder: "/worktrees/build".into(),
+            worktree: Some("/worktrees/build".into()),
+            model: Some("provider/resolved".into()),
+            thinking: Some("medium".into()),
+            status: "working".into(),
+            usage: None,
+            progress: ThreadProgress::default(),
+        };
+        let Output::Report { value, .. } = launch_report(status, &options) else {
+            panic!("expected a launch receipt");
+        };
+        assert_eq!(value["chat"], "chat-2");
+        assert_eq!(value["background"], true);
+        assert_eq!(value["model"], "provider/resolved");
+        assert_eq!(value["thinking"], "medium");
+        assert_eq!(value["worktree"], "/worktrees/build");
+    }
 }

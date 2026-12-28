@@ -117,6 +117,13 @@ pub(super) struct Codex {
 }
 
 impl Codex {
+    /// A configured effort can be displayed even if this model doesn't list it.
+    pub(super) fn confirmed_effort(&self, value: &str) -> bool {
+        self.effort.as_deref() == Some(value)
+            && current_model(self)
+                .is_some_and(|model| model.efforts.iter().any(|(level, _)| level == value))
+    }
+
     /// The transcript was replaced: its entries are no longer where the driver saw them.
     fn forget_transcript(&mut self) {
         self.streams.clear();

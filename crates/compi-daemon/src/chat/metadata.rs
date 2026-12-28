@@ -34,11 +34,52 @@ pub(super) struct TurnRecord {
     pub turn: Turn,
     /// The transcript boundary stays put when a steer adds another user entry.
     first: usize,
+    /// Native turns, not prompts: a steer adds a prompt to the same turn.
+    #[serde(default)]
+    pub turns: usize,
+    #[serde(default)]
+    pub completed_turns: usize,
 }
 
 impl TurnRecord {
+    pub fn entries<'a>(&self, entries: &'a [ChatEntry]) -> &'a [ChatEntry] {
+        entries.get(self.first..).unwrap_or_default()
+    }
+
     pub fn observe(&self, entries: &[ChatEntry]) -> Evidence {
-        evidence::observe(entries.get(self.first..).unwrap_or_default())
+        evidence::observe(self.entries(entries))
+    }
+
+    /// Older records lack counters. Only Compi sends have times, and steers
+    /// in the same turn share an end time. The last turn has its own boundary.
+    fn with_counts(mut self, entries: &[ChatEntry]) -> Self {
+        if self.turns != 0 {
+            return self;
+        }
+        self.turns = 1;
+        self.completed_turns = usize::from(
+            self.turn.ended_ms.is_some()
+                && matches!(self.turn.outcome, Some(Outcome::Ended) | None),
+        );
+        let mut ended = None;
+        let mut failed = false;
+        for entry in entries.iter().take(self.first).rev() {
+            match entry {
+                ChatEntry::Error { .. } | ChatEntry::Cancelled => failed = true,
+                ChatEntry::User {
+                    sent_ms: Some(_),
+                    ended_ms,
+                    ..
+                } if ended_ms.is_none() || *ended_ms != ended => {
+                    self.turns += 1;
+                    self.completed_turns += usize::from(!failed && ended_ms.is_some());
+                    ended = *ended_ms;
+                    failed = false;
+                }
+                _ => {}
+            }
+        }
+        self
     }
 }
 
@@ -50,7 +91,7 @@ impl ThreadRecord {
             if record.turn.outcome.is_none() && record.turn.ended_ms.is_none() {
                 record.turn.outcome = Some(Outcome::Interrupted);
             }
-            return Some(record);
+            return Some(record.with_counts(&self.entries));
         }
         // Legacy files only time Compi sends. Don't invent a turn for an import.
         let (first, started_ms, ended_ms) =
@@ -72,15 +113,18 @@ impl ThreadRecord {
             _ if ended_ms.is_none() => Some(Outcome::Interrupted),
             _ => None,
         };
-        Some(TurnRecord {
+        let record = TurnRecord {
             first,
+            turns: 0,
+            completed_turns: 0,
             turn: Turn {
                 id: format!("legacy-{started_ms}-{first}"),
                 started_ms,
                 ended_ms,
                 outcome,
             },
-        })
+        };
+        Some(record.with_counts(&self.entries))
     }
 }
 
@@ -111,8 +155,11 @@ impl Progress {
                 ) {
                     first -= 1;
                 }
+                let previous = self.turn.as_ref();
                 self.turn = Some(TurnRecord {
                     first,
+                    turns: previous.map_or(1, |record| record.turns + 1),
+                    completed_turns: previous.map_or(0, |record| record.completed_turns),
                     turn: Turn {
                         id: opaque(&next_id().to_string()),
                         started_ms: *since_ms,
@@ -156,7 +203,9 @@ impl Progress {
     pub fn finish(&mut self, outcome: Outcome) {
         if let Some(record) = &mut self.turn
             && record.turn.outcome.is_none()
+            && record.turn.ended_ms.is_none()
         {
+            record.completed_turns += usize::from(outcome == Outcome::Ended);
             record.turn.ended_ms = Some(now_ms());
             record.turn.outcome = Some(outcome);
         }
@@ -333,7 +382,7 @@ fn login_target(login: Option<&ChatLogin>) -> Option<(&str, Option<&str>, Option
     Some((&login.provider, login.url.as_deref(), prompt))
 }
 
-fn decision(inner: &Inner) -> Option<(Decision, u64)> {
+pub(super) fn decision(inner: &Inner) -> Option<(Decision, u64)> {
     if let Some(ask) = &inner.state.permission {
         Some((Decision::Permission, ask.id))
     } else if let Some(ask) = &inner.state.question {

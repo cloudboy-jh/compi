@@ -252,6 +252,10 @@ fn wants_json(raw: &[String]) -> bool {
                 | "--agent"
                 | "--folder"
                 | "--prompt"
+                | "--title"
+                | "--model"
+                | "--thinking"
+                | "--parent"
         ) {
             args.next();
         }
@@ -465,7 +469,8 @@ fn parse(raw: &[String]) -> std::result::Result<Options, CliError> {
             }
             "--cwd" | "--name" | "--panes" | "--layout" | "--index" | "--cols" | "--rows"
             | "--text" | "--key" | "--scope" | "--format" | "--history" | "--search"
-            | "--source" | "--color" | "--into" | "--agent" | "--folder" | "--prompt" => {
+            | "--source" | "--color" | "--into" | "--agent" | "--folder" | "--prompt"
+            | "--title" | "--model" | "--thinking" | "--parent" => {
                 let value = iterator
                     .next()
                     .ok_or_else(|| CliError::usage(format!("{arg} requires a value")))?
@@ -488,7 +493,8 @@ fn parse(raw: &[String]) -> std::result::Result<Options, CliError> {
                     options.with.push(iterator.next().unwrap().clone());
                 }
             }
-            "--right" | "--down" | "--check" | "--group" | "--force" | "--edit" => {
+            "--right" | "--down" | "--check" | "--group" | "--force" | "--edit"
+            | "--background" | "--worktree" => {
                 if !options.switches.insert(arg.clone()) {
                     return Err(CliError::usage(format!("duplicate {arg}")));
                 }
@@ -1821,10 +1827,24 @@ fn validate(
         ("review", _) => (1, 2, &[], &[]),
         ("files" | "edit" | "settings", _) => (1, 2, &[], &[]),
         ("browse", _) => (1, 2, &[], &["--down"]),
-        ("chat", None) => (1, 1, &["--agent", "--folder", "--prompt"], &[]),
+        ("chat", None) => (
+            1,
+            1,
+            &[
+                "--agent",
+                "--folder",
+                "--prompt",
+                "--title",
+                "--model",
+                "--thinking",
+                "--parent",
+            ],
+            &["--background", "--worktree"],
+        ),
         ("chat", Some("send")) => (4, 4, &[], &[]),
         ("threads", None) => (1, 1, &[], &[]),
-        ("threads", Some("delete")) => (3, 3, &[], &[]),
+        ("threads", Some("rename")) => (4, 4, &[], &[]),
+        ("threads", Some("status" | "stop" | "delete")) => (3, 3, &[], &[]),
         ("threads", Some("export")) => (3, 4, &[], &[]),
         ("notes", Some("search" | "backlinks")) => (3, 4, &[], &[]),
         ("notes", _) => (1, 2, &[], &["--edit"]),
@@ -1893,6 +1913,13 @@ fn validate(
     }
     if command == "chat" {
         chat::validate_handoff(options)?;
+    }
+    if command == "threads" && matches!(action, Some("rename" | "status" | "stop")) {
+        threads::validate_id(&options.args[2])?;
+        if action == Some("rename") {
+            compi_protocol::chat::validate_thread_title(&options.args[3])
+                .map_err(CliError::usage)?;
+        }
     }
     if command == "pane" && action == Some("capture") {
         if options
@@ -2140,6 +2167,10 @@ mod tests {
         let args = ["chat", "--folder", ".", "--prompt", "--json"].map(str::to_owned);
         assert!(!wants_json(&args));
         assert_eq!(parse(&args).unwrap().values["--prompt"], "--json");
+        for option in ["--title", "--model", "--thinking", "--parent"] {
+            let args = ["chat", option, "--json"].map(str::to_owned);
+            assert!(!wants_json(&args));
+        }
     }
     #[test]
     fn conflicting_explicit_target_flags_are_rejected() {
@@ -2301,6 +2332,58 @@ mod tests {
             assert_eq!(validated(rejected).unwrap_err().exit, 2, "{rejected:?}");
         }
     }
+    #[test]
+    fn launch_options_are_only_for_new_threads_with_a_first_message() {
+        for option in [
+            &["--title", "Check the build"][..],
+            &["--model", "provider/model"],
+            &["--thinking", "high"],
+            &["--parent", "chat-123"],
+            &["--worktree"],
+            &["--background"],
+        ] {
+            let launch = &["chat", "--folder", ".", "--prompt", "go"][..];
+            assert!(validated(&[launch, option].concat()).is_ok(), "{option:?}");
+            for args in [
+                [&["chat"][..], option].concat(),
+                [&["chat", "send", "chat-123", "go"][..], option].concat(),
+                [launch, option, option].concat(),
+            ] {
+                assert_eq!(validated(&args).unwrap_err().exit, 2, "{args:?}");
+            }
+            if option.len() == 2 {
+                for bad in [" ", "--background"] {
+                    let args = [launch, &[option[0], bad]].concat();
+                    assert_eq!(validated(&args).unwrap_err().exit, 2, "{args:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn thread_actions_take_one_id_and_only_rename_takes_a_title() {
+        for action in ["status", "stop", "rename"] {
+            let mut args = vec!["--json", "threads", action];
+            assert_eq!(validated(&args).unwrap_err().exit, 2);
+            args.push("chat-123");
+            if action == "rename" {
+                assert_eq!(validated(&args).unwrap_err().exit, 2);
+                args.push("Build checks");
+            }
+            assert!(validated(&args).is_ok());
+            args.push("extra");
+            assert_eq!(validated(&args).unwrap_err().exit, 2);
+        }
+        for args in [
+            &["threads", "stop", " "][..],
+            &["threads", "status", "../other"],
+            &["threads", "rename", "chat-123", "  "],
+            &["threads", "rename", "chat-123", &"a".repeat(201)],
+        ] {
+            assert_eq!(validated(args).unwrap_err().exit, 2, "{args:?}");
+        }
+    }
+
     #[test]
     fn tab_groups_take_only_their_arguments() {
         for accepted in [

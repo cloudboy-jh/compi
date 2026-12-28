@@ -124,6 +124,13 @@ fn a_new_session_lists_models_reads_the_state_and_takes_the_picks() {
         "set_model",
         json!({ "type": "response", "command": "set_model", "success": true, "data": {} }),
     );
+    answer(
+        &mut inner,
+        "get_state",
+        json!({"type":"response","success":true,"data":{
+            "model":{"provider":"openai-codex","id":"gpt-6-luna"}, "thinkingLevel":"low"
+        }}),
+    );
     answer(&mut inner, "get_available_thinking_levels", levels);
     let level = sent(&mut inner).pop().unwrap();
     assert_eq!(level["type"], "set_thinking_level");

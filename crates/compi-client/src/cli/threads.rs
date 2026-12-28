@@ -1,14 +1,24 @@
-//! `compi threads`: the chats the daemon keeps, open in a pane or ended, newest first;
-//! `compi threads delete ID`, which deletes an ended one; and `compi threads export ID
-//! [FILE]`, which prints one as Markdown or saves it to FILE.
+//! `compi threads`: list the daemon's chats and inspect or manage a thread by ID.
 use super::human::{self, Fit};
 use super::{CliError, Options, Output, shell_path};
 use crate::DaemonClient;
 use crate::chat::{age_label, now_ms, thread_status, thread_title};
-use compi_protocol::chat::{ChatContent, ThreadInfo};
-use compi_protocol::{LayoutNode, PaneContent, Project, WorkspaceSession};
+use compi_protocol::chat::{ChatContent, MAX_CHAT_ID_BYTES, ThreadInfo, ThreadStatus};
+use compi_protocol::{ClientMessage, LayoutNode, PaneContent, Project, WorkspaceSession};
 use serde_json::{Value, json};
 use std::collections::HashSet;
+
+pub(super) fn validate_id(id: &str) -> Result<(), CliError> {
+    if id.is_empty()
+        || id.len() > MAX_CHAT_ID_BYTES
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(CliError::usage(format!(
+            "a thread ID must be 1–{MAX_CHAT_ID_BYTES} letters, digits or '-'"
+        )));
+    }
+    Ok(())
+}
 
 pub(super) fn run(client: &mut DaemonClient, options: &Options) -> Result<Output, CliError> {
     match options.args.get(1).map(String::as_str) {
@@ -24,6 +34,39 @@ pub(super) fn run(client: &mut DaemonClient, options: &Options) -> Result<Output
             Ok(Output::Readable {
                 text: table(&threads, now_ms(), human::width()),
                 value: Value::Null,
+            })
+        }
+        Some("rename") => {
+            let chat = &options.args[2];
+            let title = options.args[3].trim();
+            client.chat_request(ClientMessage::RenameThread {
+                chat: chat.clone(),
+                title: title.to_owned(),
+            })?;
+            Ok(Output::Report {
+                text: format!("Renamed thread {chat}\n"),
+                value: json!({"chat": chat, "title": title}),
+            })
+        }
+        Some("status") => {
+            let status = client.thread_status(options.args[2].clone())?;
+            if options.json || !human::wanted() {
+                return Ok(Output::Readable {
+                    text: String::new(),
+                    value: json!(status),
+                });
+            }
+            Ok(Output::Readable {
+                text: status_text(status),
+                value: Value::Null,
+            })
+        }
+        Some("stop") => {
+            let chat = &options.args[2];
+            client.chat_request(ClientMessage::CancelChat { chat: chat.clone() })?;
+            Ok(Output::Report {
+                text: format!("Requested stop for thread {chat}\n"),
+                value: json!({"chat": chat, "stop_requested": true}),
             })
         }
         Some("delete") => {
@@ -58,6 +101,48 @@ pub(super) fn run(client: &mut DaemonClient, options: &Options) -> Result<Output
         }
         Some(_) => unreachable!(),
     }
+}
+
+fn status_text(status: ThreadStatus) -> String {
+    let progress = status.progress;
+    let usage = match status.usage {
+        None => "not reported".to_owned(),
+        Some(usage) => {
+            let mut text = format!("{}/{} context tokens", usage.used, usage.size);
+            if let Some(cost) = usage.cost {
+                text.push_str(&format!(", cost {cost}"));
+                if let Some(currency) = usage.currency {
+                    text.push(' ');
+                    text.push_str(&currency);
+                }
+            }
+            text
+        }
+    };
+    human::fields(&[
+        ("ID", status.chat),
+        ("Title", status.title.unwrap_or_default()),
+        ("Parent", status.parent.unwrap_or_default()),
+        ("Status", status.status),
+        ("Waiting for", progress.waiting_for.unwrap_or_default()),
+        ("Agent", status.agent.name().to_owned()),
+        ("Model", status.model.unwrap_or_default()),
+        ("Thinking", status.thinking.unwrap_or_default()),
+        ("Folder", status.folder),
+        ("Worktree", status.worktree.unwrap_or_default()),
+        (
+            "Progress",
+            format!(
+                "{}/{} turns completed, {}/{} tools completed, {} queued",
+                progress.completed_turns,
+                progress.turns,
+                progress.completed_tools,
+                progress.tools,
+                progress.queued
+            ),
+        ),
+        ("Usage", usage),
+    ])
 }
 
 /// Visit live content panes and terminal views (including hidden views), stopping at a match.
@@ -142,6 +227,44 @@ mod tests {
     use super::*;
     use compi_protocol::ContentEnvironment;
     use compi_protocol::chat::{ChatHarness, ThreadActivity};
+
+    #[test]
+    fn status_shows_partial_progress_waiting_reason_and_reported_usage() {
+        use compi_protocol::chat::{ChatUsage, ThreadProgress};
+
+        let status = ThreadStatus {
+            chat: "chat-2".into(),
+            agent: ChatHarness::Omp,
+            title: Some("Check changes".into()),
+            parent: Some("chat-1".into()),
+            folder: "/work".into(),
+            worktree: None,
+            model: Some("provider/model".into()),
+            thinking: Some("high".into()),
+            status: "waiting".into(),
+            usage: Some(ChatUsage {
+                used: 320,
+                size: 4096,
+                cost: Some(0.25),
+                currency: Some("USD".into()),
+            }),
+            progress: ThreadProgress {
+                turns: 2,
+                completed_turns: 1,
+                tools: 5,
+                completed_tools: 3,
+                queued: 4,
+                waiting_for: Some("permission".into()),
+            },
+        };
+        let text = status_text(status);
+        assert!(text.contains("permission"));
+        assert!(text.contains("1/2 turns completed, 3/5 tools completed, 4 queued"));
+        assert!(text.contains("320/4096 context tokens, cost 0.25 USD"));
+        assert!(text.contains("chat-1"));
+        assert!(text.contains("provider/model"));
+        assert!(!text.contains("Worktree:"));
+    }
 
     #[test]
     fn the_table_names_each_thread_with_its_id() {

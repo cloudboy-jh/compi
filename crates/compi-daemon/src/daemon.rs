@@ -825,10 +825,10 @@ fn handle_connection(
     let ClientMessage::Hello { protocol_version } = hello.message else {
         unreachable!()
     };
-    // Keep compatibility specific to this pair. A 50 client can opt into the
-    // snapshot, but checked follow-ups require a 51 connection.
-    let compatible =
-        protocol_version == PROTOCOL_VERSION || (protocol_version == 50 && PROTOCOL_VERSION == 51);
+    // 50 can read metadata; 51 adds checked follow-ups. Neither can launch
+    // configured threads or use the new status response.
+    let compatible = protocol_version == PROTOCOL_VERSION
+        || (matches!(protocol_version, 50 | 51) && PROTOCOL_VERSION == 52);
     if !compatible {
         send_error_sync(
             &sink,
@@ -1039,6 +1039,38 @@ fn handle_connection(
                         send_error(&sink, Some(request_id), ErrorCode::InvalidRequest, &message)
                     }
                 },
+                request @ (ClientMessage::LaunchChat { .. }
+                | ClientMessage::ReadThreadStatus { .. }) => {
+                    if protocol_version < 52 {
+                        send_error(
+                            &sink,
+                            Some(request_id),
+                            ErrorCode::IncompatibleProtocol,
+                            "thread orchestration requires protocol 52",
+                        );
+                        continue;
+                    }
+                    let result = match request {
+                        ClientMessage::LaunchChat { launch } => {
+                            crate::chat::hub().launch_chat(&manager, *launch)
+                        }
+                        ClientMessage::ReadThreadStatus { chat } => {
+                            crate::chat::hub().thread_status(&chat)
+                        }
+                        _ => unreachable!(),
+                    };
+                    match result {
+                        Ok(status) => sink.send_control(&ServerControl {
+                            request_id: Some(request_id),
+                            message: ServerMessage::ThreadStatus {
+                                status: Box::new(status),
+                            },
+                        })?,
+                        Err(message) => {
+                            send_error(&sink, Some(request_id), ErrorCode::InvalidRequest, &message)
+                        }
+                    }
+                }
                 ClientMessage::HandoffChat {
                     chat,
                     text,

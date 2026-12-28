@@ -474,10 +474,10 @@ const CATALOGUE: &[Entry] = &[
     Entry {
         command: "chat",
         action: None,
-        usage: "chat [--agent {programs}] [--folder PATH --prompt TEXT]",
+        usage: "chat [--agent {programs}]\nchat --folder PATH --prompt TEXT [--agent AGENT] [--title NAME] [--model ID] [--thinking LEVEL] [--background] [--worktree] [--parent ID]",
         summary: "Start an agent chat at the terminal or in a folder",
-        detail: "Without --folder, start a chat in the selected terminal's pane, in place of its shell. The shell keeps running; Cmd/Ctrl+Shift+E or Show terminal returns to it. With [chat] open = \"beside\", open beside the terminal instead. With --folder and --prompt, open a new thread tab in the selected workspace and submit TEXT as its first message. PATH is in the calling shell's environment, relative to its directory; --pane selects a terminal or Files pane as the base instead. The chat's agent is --agent, {agents}, else the project's agent, else the default. A folder handoff honors the project's Local/Worktree default and prints the thread ID (--json: result.chat).",
-        example: "compi chat --agent claude",
+        detail: "Without --folder, start a chat in the selected terminal's pane, in place of its shell. The shell keeps running; Cmd/Ctrl+Shift+E or Show terminal returns to it. With [chat] open = \"beside\", open beside the terminal instead. The chat's agent is --agent, {agents}, else the project's agent, else the default.\nWith --folder and --prompt, open a new thread tab in the selected workspace and submit TEXT as its first message. PATH is relative to the calling shell's directory; --pane selects a terminal or Files pane as the base instead. --title names the thread, --parent links it to another thread ID, --background leaves focus alone and --worktree requests a new isolated Git checkout instead of the project default. Use the agent's model ID (such as provider/model) and thinking level. If it cannot apply the requested settings together, the first prompt is not sent. Prints the thread ID. --json returns result.chat, the resolved settings, worktree path or null, background flag and thread status.",
+        example: "compi --json chat --folder . --prompt \"Review the tests\" --title Tests --background --worktree",
     },
     Entry {
         command: "chat",
@@ -494,6 +494,30 @@ const CATALOGUE: &[Entry] = &[
         summary: "List chats with agents, open or ended",
         detail: "List saved threads, newest first, with title, folder, age, status and ID. An ended thread can be reopened from Threads in the palette or with compi chat send. JSON (also used when piped) includes open unsent drafts after the saved threads: draft is true for these, and chat.id is the ID for compi chat send.",
         example: "compi threads",
+    },
+    Entry {
+        command: "threads",
+        action: Some("rename"),
+        usage: "threads rename ID TITLE",
+        summary: "Name an open or saved thread",
+        detail: "Set a lasting name for the thread. The agent's titles no longer replace it. Use an ID from compi threads and quote a title containing spaces.",
+        example: "compi threads rename chat-18c2f0a91b2-1f40-0 \"Review tests\"",
+    },
+    Entry {
+        command: "threads",
+        action: Some("status"),
+        usage: "threads status ID",
+        summary: "Show a thread's settings, progress and token usage",
+        detail: "Show the thread's status, parent, agent, model, thinking level, folder and worktree. Progress includes completed and total turns and tool calls, queued prompts and what the agent is waiting for. Usage is context tokens and cost when reported, not a lifetime total. --json returns these fields under result, with the ID in result.chat.",
+        example: "compi --json threads status chat-18c2f0a91b2-1f40-0",
+    },
+    Entry {
+        command: "threads",
+        action: Some("stop"),
+        usage: "threads stop ID",
+        summary: "Ask the agent to stop its current turn",
+        detail: "Send the same cancellation as Stop in the chat. This does not close the tab or delete the thread. Check threads status ID for the outcome.",
+        example: "compi threads stop chat-18c2f0a91b2-1f40-0",
     },
     Entry {
         command: "threads",
@@ -888,10 +912,7 @@ mod tests {
     #[test]
     fn chat_help_names_every_agent() {
         let chat = find("chat", None).unwrap();
-        assert_eq!(
-            usage(chat),
-            "compi chat [--agent omp|claude|codex|opencode|pi] [--folder PATH --prompt TEXT]"
-        );
+        assert!(usage(chat).contains("[--agent omp|claude|codex|opencode|pi]"));
         assert!(
             chat.detail.contains(
                 "--agent, omp (OMP), claude (Claude Code), codex (Codex), opencode (OpenCode) or pi (Pi), else"

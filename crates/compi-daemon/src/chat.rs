@@ -45,8 +45,10 @@ mod login;
 mod metadata;
 mod names;
 mod opencode;
+mod orchestration;
 mod pi;
 mod saved;
+mod status;
 mod threads;
 mod update;
 
@@ -73,8 +75,6 @@ const MODEL_SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
 const WATCH_STATE_BYTES: usize = 6 * 1024 * 1024;
 /// The longest line a sub-agent's activity keeps, in characters.
 const AGENT_ACTIVITY_CHARS: usize = 160;
-/// The longest name a user gives a thread, in characters.
-const MAX_THREAD_TITLE_CHARS: usize = 200;
 #[cfg(windows)]
 pub(crate) const WSL_EXE: &str = r"C:\Windows\System32\wsl.exe";
 
@@ -86,6 +86,8 @@ type SavedCommits = HashMap<String, (u64, Arc<[CommitSpan]>)>;
 #[derive(Default)]
 pub struct ChatHub {
     chats: Mutex<HashMap<String, Arc<Chat>>>,
+    /// Private until their first prompt is validated. Lock after `chats`.
+    launching: Mutex<HashMap<String, Arc<Chat>>>,
     /// Set under `chats` so a request still resolving a draft cannot start an agent
     /// after the last chat has ended.
     stopping: OnceLock<()>,
@@ -125,6 +127,9 @@ impl ChatHub {
     pub(crate) fn shutdown(&self) {
         let mut chats = lock(&self.chats);
         let _ = self.stopping.set(());
+        for (_, chat) in lock(&self.launching).drain() {
+            chat.close();
+        }
         for (_, chat) in chats.drain() {
             if let Some(record) = chat.end(EndReason::Shutdown) {
                 self.threads.save(record);
@@ -373,21 +378,20 @@ impl ChatHub {
 
     /// Names thread `id` `title`, for good: the agent's own titles no longer replace it.
     pub fn rename_thread(&self, id: &str, title: String) -> Result<(), String> {
-        let title = title.trim();
-        if title.is_empty() || title.chars().count() > MAX_THREAD_TITLE_CHARS {
-            return Err(format!(
-                "a thread's name is 1–{MAX_THREAD_TITLE_CHARS} characters"
-            ));
+        let title = compi_protocol::chat::validate_thread_title(&title)?;
+        let chats = self.accepting_chats()?;
+        if let Some(chat) = chats.get(id) {
+            chat.lock().set_title(title);
+        } else {
+            let mut record = self
+                .threads
+                .load(id)
+                .ok_or_else(|| format!("there is no thread {id}"))?;
+            record.title = Some(title.to_owned());
+            record.named = true;
+            record.generated = false;
+            self.threads.save(record);
         }
-        let chat = self.get(id)?;
-        let mut inner = chat.lock();
-        inner.named = true;
-        inner.generated = false;
-        inner.publish(ChatEvent::Title {
-            title: Some(title.to_owned()),
-        });
-        inner.name_branch(false);
-        inner.save_thread(false);
         Ok(())
     }
 
@@ -479,6 +483,9 @@ impl ChatHub {
         for (id, chat) in chats {
             match held.remove(&id) {
                 Some(surface) => chat.lock().show_on(surface),
+                // The snapshot can predate a concurrent launch that has just
+                // committed its tab and published the chat under the hub lock.
+                None if workspace.revision < lock(&chat.inner).opened_revision => {}
                 None => ended.push((id, chat)),
             }
         }
@@ -1031,6 +1038,7 @@ type CanSteerFn = fn(&Inner) -> bool;
 struct Inner {
     /// The chat's ID, which its program status goes under.
     chat_id: String,
+    opened_revision: u64,
     state: ChatState,
     /// How the harness asks before running tools, from its next start.
     approval: ChatApproval,
@@ -1081,8 +1089,11 @@ struct Inner {
     /// The chat's thread, once it has one: when it began and when its transcript last
     /// changed.
     thread: Option<ThreadTimes>,
-    /// Last selected model, including the saved selection while a session starts.
+    /// The orchestrating thread, when launched as its child.
+    parent: Option<String>,
+    /// Last selected settings, including saved selections while a session starts.
     model: Option<ChatChoice>,
+    thinking: Option<String>,
     /// The thread changed since it was last saved.
     save_due: bool,
     /// The transcript is Compi's own, so the session's replay while it loads is left out.
@@ -1445,6 +1456,7 @@ impl Chat {
         };
         inner.fail_pending();
         inner.stop_agents();
+        inner.progress.finish(Outcome::Failed);
         inner.end_turn();
         inner.emit(ChatEvent::Status {
             status: ChatStatus::Failed { message },
@@ -2058,6 +2070,9 @@ impl Inner {
         self.state.title = title;
         self.named = thread.named;
         self.model = thread.model;
+        self.thinking = thread.thinking;
+        self.parent = thread.parent;
+        self.state.usage = thread.usage;
         if thread.chat.session.is_some() {
             self.state.session = thread.chat.session;
         }
@@ -2070,6 +2085,16 @@ impl Inner {
         });
         self.state.thread = true;
         self.skip_replay = true;
+    }
+
+    fn set_title(&mut self, title: &str) {
+        self.named = true;
+        self.generated = false;
+        self.publish(ChatEvent::Title {
+            title: Some(title.to_owned()),
+        });
+        self.name_branch(false);
+        self.save_thread(false);
     }
 
     fn thread_name(&self) -> (Option<String>, TitleSource) {
@@ -2141,7 +2166,28 @@ impl Inner {
         record.generated = self.generated;
         record.turn.clone_from(&self.progress.turn);
         record.model.clone_from(&self.model);
+        record.thinking = self.thread_thinking();
+        record.parent.clone_from(&self.parent);
+        record.usage.clone_from(&self.state.usage);
         Some(record)
+    }
+
+    fn selected_thinking(&self) -> Option<&str> {
+        match &self.driver {
+            // Pi hides the picker when the model only supports `off`.
+            Driver::Pi(pi) => pi.current_level(),
+            _ => self
+                .state
+                .option("thought_level")
+                .map(|option| option.current.as_str()),
+        }
+        .filter(|level| !level.is_empty())
+    }
+
+    fn thread_thinking(&self) -> Option<String> {
+        self.selected_thinking()
+            .or(self.thinking.as_deref())
+            .map(str::to_owned)
     }
 
     /// Notes `surface`, the terminal whose view shows the chat now, if one does.
@@ -2212,6 +2258,10 @@ impl Inner {
             ChatEvent::Status {
                 status: ChatStatus::Failed { message },
             } => self.unseen = Some(Unseen::Error(message.clone())),
+            ChatEvent::Usage { usage } if *usage != self.state.usage && !self.state.working() => {
+                // Some harnesses report the final context after the turn was saved.
+                self.save_thread(false);
+            }
             ChatEvent::Entry {
                 entry: ChatEntry::User { .. },
             } => self.retry_images.clear(),
@@ -2255,7 +2305,9 @@ impl Inner {
                         }),
                 )
             });
-            if self.model != model {
+            let thinking = self.selected_thinking();
+            if self.model != model || self.thinking.as_deref() != thinking {
+                self.thinking = thinking.map(str::to_owned);
                 self.model = model;
                 self.save_thread(false);
             }
@@ -5003,6 +5055,11 @@ mod tests {
 
         let reopened = Arc::new(ThreadStore::at(folder.clone()));
         assert_eq!(reopened.load("chat-1"), Some(record.clone()));
+        let status = reopened.status("chat-1").unwrap();
+        assert_eq!(status.status, "completed");
+        assert_eq!(status.progress.turns, 1);
+        assert_eq!(status.progress.completed_turns, 1);
+        assert!(status.usage.is_none());
         let listed = reopened.list();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].title.as_deref(), Some("Fix build tests"));
@@ -5056,6 +5113,8 @@ mod tests {
         std::fs::write(folder.join("chat-2.json"), &newer).unwrap();
 
         let store = Arc::new(ThreadStore::at(folder.clone()));
+        assert!(store.status("chat-1").is_none());
+        assert_eq!(std::fs::read(folder.join("chat-1.json")).unwrap(), damaged);
         // One is found as the chat opens, the other as the list is read.
         assert_eq!(store.load("chat-1"), None);
         assert!(!store.contains("chat-2"));
@@ -5089,6 +5148,102 @@ mod tests {
     }
 
     #[test]
+    fn thread_status_keeps_the_turn_outcome_and_settings_when_closed() {
+        let folder =
+            std::env::temp_dir().join(format!("compi-status-{}", crate::chat::metadata::next_id()));
+        let open = || ChatHub {
+            threads: Arc::new(ThreadStore::at(folder.clone())),
+            ..ChatHub::default()
+        };
+        let hub = open();
+        for (id, result) in [
+            ("completed", Ok(json!({"stopReason":"end_turn"}))),
+            ("cancelled", Ok(json!({"stopReason":"cancelled"}))),
+            ("failed", Err("turn error".into())),
+        ] {
+            let chat = provider_chat(id);
+            {
+                let mut inner = lock(&chat.inner);
+                inner.parent = Some("parent".into());
+                inner.options(&config_options("opus", "high"));
+                inner.start_prompt(text_prompt("Fix the build"));
+                inner.prompt_ended(result);
+                inner.update(&json!({"sessionUpdate":"usage_update", "used":42, "size":1024}));
+                inner.unseen = None;
+            }
+            lock(&hub.chats).insert(id.into(), chat);
+        }
+        let live = ["completed", "cancelled", "failed"].map(|id| hub.thread_status(id).unwrap());
+        hub.shutdown();
+
+        let reopened = open();
+        for status in live {
+            assert_eq!(status.status, status.chat);
+            assert_eq!(status.parent.as_deref(), Some("parent"));
+            assert_eq!(status.model.as_deref(), Some("opus"));
+            assert_eq!(status.thinking.as_deref(), Some("high"));
+            assert_eq!(status.usage.as_ref().unwrap().used, 42);
+            assert_eq!(status.progress.turns, 1);
+            assert_eq!(
+                status.progress.completed_turns,
+                usize::from(status.chat == "completed")
+            );
+            assert_eq!(reopened.thread_status(&status.chat).unwrap(), status);
+
+            let record = reopened.threads.load(&status.chat).unwrap();
+            let content = record.chat.clone();
+            let mut restored = Inner::default();
+            restored.seed(record);
+            restored.emit(ChatEvent::Status {
+                status: ChatStatus::Ready,
+            });
+            assert_eq!(restored.thread_status(&content), status);
+        }
+        assert!(lock(&reopened.chats).is_empty());
+        assert!(reopened.thread_status("missing").is_err());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn thread_status_counts_turns_not_steers_and_only_the_latest_tools() {
+        let chat = provider_chat("chat-progress");
+        let mut inner = lock(&chat.inner);
+        inner.start_prompt(text_prompt("Check the build"));
+        inner.state.entries.push(running_tool("old"));
+        inner.prompt_ended(Ok(json!({"stopReason":"end_turn"})));
+        inner.start_prompt(text_prompt("Fix it"));
+        inner.update(&json!({
+            "sessionUpdate":"tool_call", "toolCallId":"done", "title":"$ ls", "status":"completed"
+        }));
+        inner.push_prompt(&text_prompt("Also check tests"));
+        inner.state.entries.push(running_tool("open"));
+        inner.enqueue(text_prompt("Review changes"), false);
+        let status = inner.thread_status(&chat.content);
+        assert_eq!(status.status, "working");
+        assert!(status.usage.is_none());
+        assert_eq!(status.progress.turns, 2);
+        assert_eq!(status.progress.completed_turns, 1);
+        assert_eq!(status.progress.tools, 2);
+        assert_eq!(status.progress.completed_tools, 1);
+        assert_eq!(status.progress.queued, 1);
+
+        inner.question(json!(1), &json!({"message":"What next?"}));
+        let waiting = inner.thread_status(&chat.content);
+        assert_eq!(waiting.status, "waiting");
+        assert_eq!(waiting.progress.waiting_for.as_deref(), Some("question"));
+        inner.prompt_ended(Ok(json!({"stopReason":"cancelled"})));
+        let saved = inner.thread_to_save(&chat.content).unwrap();
+        let status = saved.thread_status();
+        assert_eq!(status.status, "cancelled");
+        assert_eq!(status.progress.tools, 2);
+        assert_eq!(status.progress.completed_tools, 1);
+        assert_eq!(status.progress.turns, 2);
+        assert_eq!(status.progress.completed_turns, 1);
+        assert_eq!(status.progress.queued, 0);
+        assert!(status.progress.waiting_for.is_none());
+    }
+
+    #[test]
     fn selected_model_changes_are_saved_without_changing_transcript_time() {
         let chat = thread_chat("chat-model");
         let mut inner = Inner::default();
@@ -5098,6 +5253,11 @@ mod tests {
         assert_eq!(first.model.as_ref().unwrap().name, "Claude Sonnet 5");
         assert_eq!(first.updated_ms, 20);
 
+        inner.options(&config_options("sonnet", "high"));
+        let thinking = inner.thread_to_save(&chat).unwrap();
+        assert_eq!(thinking.thinking.as_deref(), Some("high"));
+        assert_eq!(thinking.updated_ms, 20);
+
         inner.options(&config_options("opus", "high"));
         let second = inner.thread_to_save(&chat).unwrap();
         assert_eq!(second.model.as_ref().unwrap().value, "opus");
@@ -5105,6 +5265,12 @@ mod tests {
         let mut resumed = Inner::default();
         resumed.seed(second);
         assert_eq!(resumed.model, inner.model);
+
+        // The final usage can arrive after the turn's transcript has been saved.
+        inner.update(&json!({"sessionUpdate":"usage_update", "used":0, "size":1024}));
+        let latest = inner.thread_to_save(&chat).unwrap();
+        assert_eq!(latest.updated_ms, 20);
+        assert_eq!(latest.thread_status().usage.unwrap().size, 1024);
 
         inner.options(&config_options("unknown", "high"));
         assert_eq!(
@@ -5267,6 +5433,10 @@ mod tests {
             }
         ));
         assert_eq!(saved.chat.session.as_deref(), Some("s1"));
+        assert_eq!(
+            hub.thread_status("chat-closed").unwrap().status,
+            "interrupted"
+        );
         let _ = std::fs::remove_dir_all(&folder);
     }
 

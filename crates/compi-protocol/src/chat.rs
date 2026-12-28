@@ -388,6 +388,56 @@ pub struct ChatPicks {
     pub thought_level: Option<String>,
 }
 
+pub fn validate_thread_title(title: &str) -> Result<&str, String> {
+    const MAX_CHARS: usize = 200;
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > MAX_CHARS {
+        return Err(format!("a thread's name is 1–{MAX_CHARS} characters"));
+    }
+    Ok(title)
+}
+
+/// A new thread with a first prompt. Unlike remembered `picks`, `required` values
+/// must be offered and active together before the daemon can submit the prompt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatLaunch {
+    pub session_id: crate::SessionId,
+    pub chat: ChatContent,
+    pub text: String,
+    pub title: Option<String>,
+    pub parent: Option<String>,
+    pub worktree: bool,
+    pub approval: ChatApproval,
+    pub picks: ChatPicks,
+    pub required: ChatPicks,
+}
+
+/// Actual session choices and progress, without the transcript or tool output.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThreadStatus {
+    pub chat: String,
+    pub agent: ChatHarness,
+    pub title: Option<String>,
+    pub parent: Option<String>,
+    pub folder: String,
+    pub worktree: Option<String>,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub status: String,
+    pub usage: Option<ChatUsage>,
+    pub progress: ThreadProgress,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThreadProgress {
+    pub turns: usize,
+    pub completed_turns: usize,
+    pub tools: usize,
+    pub completed_tools: usize,
+    pub queued: usize,
+    pub waiting_for: Option<String>,
+}
+
 /// One setting's change between two prompts, by its choices' names.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatChange {

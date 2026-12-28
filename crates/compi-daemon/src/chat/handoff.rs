@@ -11,7 +11,7 @@ use compi_protocol::{
 };
 use std::sync::Arc;
 
-fn open_chat<'a>(
+pub(super) fn open_chat<'a>(
     workspace: &'a WorkspaceSnapshot,
     id: &str,
 ) -> Option<(&'a PaneId, &'a ChatContent, Option<&'a SurfaceId>)> {
@@ -30,6 +30,57 @@ fn open_chat<'a>(
         .iter()
         .flat_map(|session| &session.tabs)
         .find_map(|tab| find(&tab.layout, id))
+}
+
+/// Git runs outside workspace and hub locks. Roll back only the checkout we
+/// created, without forcing removal if a hook or another process changed it.
+pub(super) fn with_checkout<T>(
+    content: &ChatContent,
+    base: Option<&str>,
+    launch: impl FnOnce(&ChatContent) -> Result<T, String>,
+) -> Result<T, String> {
+    let Some(top) = git::repository(&content.environment, &content.folder).map_err(|(_, e)| e)?
+    else {
+        return if content.draft_location.is_some() {
+            Err("The selected worktree needs a Git repository.".into())
+        } else {
+            launch(content)
+        };
+    };
+    let GitWriteResult::WorktreeCreated { repo, path, branch } = git::write(
+        &content.environment,
+        &top,
+        GitAction::CreateWorktree {
+            base: base.map(str::to_owned),
+        },
+    )
+    .map_err(|(_, e)| e)?
+    else {
+        return Err("Git did not return a worktree.".into());
+    };
+    let next = ChatContent {
+        folder: path,
+        session: None,
+        worktree: Some(ChatWorktree { repo, branch }),
+        draft_location: None,
+        ..content.clone()
+    };
+    launch(&next).map_err(|error| {
+        let cleanup = git::write(
+            &next.environment,
+            &top,
+            GitAction::RemoveWorktree {
+                path: next.folder.clone(),
+                branch: next.worktree.map(|tree| tree.branch),
+                force: false,
+            },
+        );
+        if matches!(cleanup, Ok(GitWriteResult::Done)) {
+            error
+        } else {
+            format!("{error} The unused worktree was left at {}.", next.folder)
+        }
+    })
 }
 
 fn unused(inner: &Inner) -> bool {
@@ -118,54 +169,20 @@ impl ChatHub {
                 !self.threads.contains(id)
             };
             if draft {
-                match git::repository(&content.environment, &content.folder).map_err(|(_, e)| e)? {
-                    Some(top) => {
-                        let GitWriteResult::WorktreeCreated { repo, path, branch } = git::write(
-                            &content.environment,
-                            &top,
-                            GitAction::CreateWorktree {
-                                base: base.map(str::to_owned),
-                            },
-                        )
-                        .map_err(|(_, e)| e)?
-                        else {
-                            return Err("Git did not return a worktree.".into());
-                        };
-                        let next = ChatContent {
-                            folder: path,
-                            session: None,
-                            worktree: Some(ChatWorktree { repo, branch }),
-                            draft_location: None,
-                            ..content.clone()
-                        };
-                        return match self.move_draft(manager, content, &next, approval, picks) {
-                            Ok(chat) => Ok(chat),
-                            Err(error) => {
-                                let cleanup = git::write(
-                                    &next.environment,
-                                    &top,
-                                    GitAction::RemoveWorktree {
-                                        path: next.folder.clone(),
-                                        branch: next.worktree.map(|tree| tree.branch),
-                                        force: false,
-                                    },
-                                );
-                                if matches!(cleanup, Ok(GitWriteResult::Done)) {
-                                    Err(error)
-                                } else {
-                                    Err(format!(
-                                        "{error} The unused worktree was left at {}.",
-                                        next.folder
-                                    ))
-                                }
-                            }
-                        };
+                return with_checkout(content, base, |next| {
+                    if next.worktree.is_some() {
+                        self.move_draft(manager, content, next, approval, picks)
+                    } else {
+                        let mut chats = self.accepting_chats()?;
+                        Ok(self.get_or_start(
+                            &mut chats,
+                            content,
+                            approval,
+                            &picks,
+                            surface.cloned(),
+                        ))
                     }
-                    None if content.draft_location.is_some() => {
-                        return Err("The selected worktree needs a Git repository.".into());
-                    }
-                    None => {} // The default only applies to Git folders.
-                }
+                });
             }
         }
         let mut chats = self.accepting_chats()?;

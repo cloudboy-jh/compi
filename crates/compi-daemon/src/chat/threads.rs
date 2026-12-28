@@ -5,9 +5,10 @@
 //! latest per chat winning, so no chat waits on the disk. What the threads list shows of
 //! each is read from the folder once, then kept current as threads are saved.
 use super::{metadata::TurnRecord, names};
-use compi_protocol::chat::{ChatChoice, ChatContent, ChatEntry};
+use compi_protocol::chat::{ChatChoice, ChatContent, ChatEntry, ChatUsage, ThreadStatus};
 use compi_protocol::thread_metadata::{Evidence, TitleSource, Turn};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
@@ -28,6 +29,12 @@ pub(super) struct ThreadRecord {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ChatChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ChatUsage>,
     /// The user named it: the agent's own titles no longer replace `title`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub named: bool,
@@ -54,6 +61,9 @@ impl ThreadRecord {
             chat,
             title,
             model: None,
+            thinking: None,
+            parent: None,
+            usage: None,
             named: false,
             generated: false,
             turn: None,
@@ -181,6 +191,20 @@ impl ThreadStore {
 
     /// The thread of chat `id`, as last saved.
     pub fn load(&self, id: &str) -> Option<ThreadRecord> {
+        self.read(id, true, |record| record.into_owned())
+    }
+
+    /// Observe without recovering a damaged file or copying a pending transcript.
+    pub fn status(&self, id: &str) -> Option<ThreadStatus> {
+        self.read(id, false, |record| record.thread_status())
+    }
+
+    fn read<T>(
+        &self,
+        id: &str,
+        recover: bool,
+        project: impl FnOnce(Cow<'_, ThreadRecord>) -> T,
+    ) -> Option<T> {
         let folder = self.folder.get()?;
         if !valid_id(id) {
             return None;
@@ -189,7 +213,7 @@ impl ThreadStore {
             let mut state = self.state();
             loop {
                 match state.pending.get(id) {
-                    Some(Job::Save(record)) => return Some((**record).clone()),
+                    Some(Job::Save(record)) => return Some(project(Cow::Borrowed(record))),
                     Some(Job::Delete) => return None,
                     // A write under way may be of this thread.
                     None if state.writing => {
@@ -202,8 +226,8 @@ impl ThreadStore {
                 }
             }
         }
-        match read_record(&Self::path(folder, id), true) {
-            Read::Record(record) => Some(*record).filter(|record| record.chat.id == id),
+        match read_record(&Self::path(folder, id), recover) {
+            Read::Record(record) => (record.chat.id == id).then(|| project(Cow::Owned(*record))),
             Read::Missing => {
                 // A previous read-only index may have held this file. It is now
                 // missing or was successfully set aside by this open.

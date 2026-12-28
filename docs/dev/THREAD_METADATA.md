@@ -4,7 +4,7 @@ Use `DaemonClient::read_thread_metadata()` on an existing local daemon connectio
 
 ## Wire example
 
-Compi control frames: four-byte little-endian JSON byte length (excluding the header), one byte `1`, then UTF-8 JSON (at most 8 MiB). First send `{"type":"hello","request_id":1,"protocol_version":50}`. Daemon 51 accepts 50 and 51 and echoes the selected version. Match replies by `request_id`; unrelated workspace revision notices can interleave. Send:
+Compi control frames: four-byte little-endian JSON byte length (excluding the header), one byte `1`, then UTF-8 JSON (at most 8 MiB). First send `{"type":"hello","request_id":1,"protocol_version":50}`. Daemon 52 accepts 50, 51 and 52 and echoes the selected version. Match replies by `request_id`; unrelated workspace revision notices can interleave. Send:
 
 ```json
 {"type":"read_thread_metadata","request_id":2,"version":1}
@@ -46,7 +46,7 @@ After this turn the same row might have `state: "idle"`, no `decision`, and thes
 
 Render this as **Turn ended · 2 files +12 −3 · 1 test failed**, not “Success”.
 
-**Compatibility:** `version` is required, independent of Hello. A different metadata version returns `error` / `incompatible_protocol`. A v50 Hello alone doesn't prove support. For a v50 client, send `{"type":"get_lifecycle_status","request_id":3,"lifecycle_version":1}` and check `lifecycle_status` → `status.protocol_version` for 51 before requesting version 1. Do not forward the lifecycle response to a display. An old v50 daemon doesn't know this request. On an unsupported daemon or unknown response version, disable the feed. Never fall back to watching chats or parsing status messages. No daemon restart or upgrade is needed to probe.
+**Compatibility:** `version` is required, independent of Hello. A different metadata version returns `error` / `incompatible_protocol`. A v50 Hello alone doesn't prove support. For a v50 client, send `{"type":"get_lifecycle_status","request_id":3,"lifecycle_version":1}` and check `lifecycle_status` → `status.protocol_version` for 51 or 52 before requesting version 1. Do not forward the lifecycle response to a display. An old v50 daemon doesn't know this request. On an unsupported daemon or unknown response version, disable the feed. Never fall back to watching chats or parsing status messages. No daemon restart or upgrade is needed to probe.
 
 ## Record contract
 
@@ -71,7 +71,7 @@ Render this as **Turn ended · 2 files +12 −3 · 1 test failed**, not “Succe
 
 Use a trusted local reader, not a network proxy for the daemon socket. The request doesn't start or resume a harness, subscribe to its events, change approvals or acknowledge alerts. It returns no chat text, reasoning, filenames, command arguments/output or error details. Labels are length- and character-limited and screened for credential patterns, paths, identifiers and prompt echoes. Human-chosen names can still carry private meaning; respect the user's notification and lock-screen privacy settings.
 
-## Confirmed follow-up · Hello 51 only
+## Confirmed follow-up · Hello 51 or 52
 
 The snapshot stays read-only. Use a connection with `{"type":"hello","request_id":1,"protocol_version":51}` for a follow-up. A v50 connection can still read metadata but cannot send this new request. No new access rights or remote listener are provided.
 

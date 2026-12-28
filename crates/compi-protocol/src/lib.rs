@@ -129,7 +129,8 @@ use std::fmt;
 // Version 50 lets Retry resubmit the original image payload from the live chat.
 // Version 51 adds ReadThreadMetadata and a separate checked SendThreadFollowUp.
 // Version 50 clients can still connect and opt in to the read-only snapshot.
-pub const PROTOCOL_VERSION: u32 = 51;
+// Version 52 adds configured first prompts and individual thread status.
+pub const PROTOCOL_VERSION: u32 = 52;
 pub const CONTROL_FRAME: u8 = 1;
 pub const SCREEN_FRAME: u8 = 2;
 /// A content file of `MAX_CONTENT_FILE_BYTES` stays within this even if JSON escapes every
@@ -568,6 +569,14 @@ pub enum ClientMessage {
         #[serde(default)]
         picks: chat::ChatPicks,
     },
+    /// Open a new thread without focusing it. Answered by `ThreadStatus`.
+    LaunchChat {
+        launch: Box<chat::ChatLaunch>,
+    },
+    /// Inspect a live or saved thread without starting its agent.
+    ReadThreadStatus {
+        chat: String,
+    },
     /// Submit by workspace chat ID, starting the agent if needed. A draft's explicit
     /// location takes precedence over the supplied project default.
     HandoffChat {
@@ -941,6 +950,9 @@ pub enum ServerMessage {
     },
     Threads {
         threads: Vec<chat::ThreadInfo>,
+    },
+    ThreadStatus {
+        status: Box<chat::ThreadStatus>,
     },
     ThreadMetadata {
         version: u32,
