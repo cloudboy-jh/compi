@@ -49,6 +49,7 @@ mod export;
 mod models;
 mod plan_strip;
 mod rows;
+mod run_review;
 mod scroller;
 mod sessions;
 mod sign_in;
@@ -464,6 +465,8 @@ struct ChatModel {
     picker: Option<ModelPicker>,
     /// The session picker over the pane, while open.
     sessions: Option<SessionSheet>,
+    /// Multi-file diff review modal opened from a folded turn or work run.
+    run_review: Option<run_review::RunReviewModal>,
     repo: Repo,
     /// The answers being given to the open question.
     question: Option<QuestionForm>,
@@ -1678,6 +1681,7 @@ impl CompiApp {
             menu: None,
             picker: None,
             sessions: None,
+            run_review: None,
             repo: Repo::Reading,
             question: None,
             requests: 0,
@@ -2768,6 +2772,10 @@ impl CompiApp {
         else {
             return false;
         };
+        if self.chat_run_review_key(&chat, key) {
+            cx.notify();
+            return true;
+        }
         let modifiers = &key.modifiers;
         if let Some(inline) = chat_paste_key(key) {
             if inline {
@@ -2891,14 +2899,24 @@ impl CompiApp {
         let Some(chat) = self.pane_chat_content(pane_id).map(|chat| chat.id.clone()) else {
             return;
         };
-        let Some(model) = self.chat.chats.get(&chat) else {
-            return;
-        };
-        if model.composer.focus_handle(cx).is_focused(window) {
+        let composer_focused = self
+            .chat
+            .chats
+            .get(&chat)
+            .is_some_and(|model| model.composer.focus_handle(cx).is_focused(window));
+        if composer_focused {
             // Text belongs to the composer; its keys were taken before it.
             return;
         }
         let key = &event.keystroke;
+        if self.chat_run_review_key(&chat, key) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        let Some(model) = self.chat.chats.get(&chat) else {
+            return;
+        };
         if let Some(sheet) = &model.sessions {
             // Its search took its keys before it, and types the rest.
             if !sheet.search_focus(cx).is_focused(window) {
@@ -3070,6 +3088,9 @@ impl CompiApp {
             })
             .when_some(model.sessions.as_ref(), |pane, sheet| {
                 pane.child(self.render_chat_sessions(chat, model, sheet, cx))
+            })
+            .when_some(model.run_review.as_ref(), |pane, modal| {
+                pane.child(self.render_chat_run_review(chat, model, modal, cx))
             });
         WithRemSize {
             rem: px(

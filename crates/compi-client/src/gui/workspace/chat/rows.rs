@@ -262,14 +262,14 @@ pub(super) enum AgentPart {
 
 /// A tool call as its card draws it.
 pub(super) struct ToolRow {
-    tool: ChatTool,
+    pub(super) tool: ChatTool,
     verb: &'static str,
     icon: IconName,
     /// The language icon of the file it reads or edits, drawn in place of `icon`.
     language: Option<LanguageIcon>,
     /// What it works on: a path (relative to the chat's folder), a command, a query.
     target: Option<SharedString>,
-    diffs: Vec<DiffBlock>,
+    pub(super) diffs: Vec<DiffBlock>,
     /// Lines its edits add and remove.
     added: u32,
     removed: u32,
@@ -298,11 +298,11 @@ struct AgentRow {
 
 /// One file an edit changed, as the card draws it.
 #[derive(Clone)]
-struct DiffBlock {
+pub(super) struct DiffBlock {
     /// As the harness named it.
-    path: String,
+    pub(super) path: String,
     /// Relative to the chat's folder when inside it.
-    label: SharedString,
+    pub(super) label: SharedString,
     /// The file's language icon, when Compi has one.
     language: Option<LanguageIcon>,
     /// `None` when a side was too large to keep.
@@ -311,8 +311,8 @@ struct DiffBlock {
     syntax: Rc<RefCell<Option<DiffSyntax>>>,
     /// Lines past `MAX_DIFF_LINES`.
     more: usize,
-    added: u32,
-    removed: u32,
+    pub(super) added: u32,
+    pub(super) removed: u32,
 }
 
 enum DiffText {
@@ -460,7 +460,7 @@ impl ToolRow {
 }
 
 impl DiffBlock {
-    fn new(edit: &ChatDiff, folder: &str) -> Self {
+    pub(super) fn new(edit: &ChatDiff, folder: &str) -> Self {
         let label = relative_to(&edit.path, folder).into();
         let Some(new) = &edit.new_text else {
             return Self {
@@ -1380,18 +1380,99 @@ pub(super) fn render_row(
         .flex_col()
         .gap(ui_rems(PACKED_GAP))
         .when_some(shown.fold.as_ref(), |row, fold| {
-            row.child(render_fold_line(index, fold, frame))
+            row.child(render_fold_line(index, fold, rows, frame))
         })
         .when_some(shown.group.as_ref(), |row, group| {
-            row.child(fade(render_group_line(index, group, frame), turn_alpha))
+            row.child(fade(render_group_line(index, group, rows, frame), turn_alpha))
         })
         .children(body.map(|body| fade(body, body_alpha)))
         .into_any_element()
 }
 
-/// A folded turn's line: "Worked · 2m 10s", unfolding the work under it.
-fn render_fold_line(index: usize, fold: &timeline::FoldLine, frame: &RowFrame) -> AnyElement {
+/// Clickable `+added −removed · N files` pill beside a folded turn or work run that
+/// previews touched files on hover and opens the multi-file diff modal on click.
+fn render_run_diff_pill(
+    id: (&'static str, usize),
+    title: String,
+    range: std::ops::Range<usize>,
+    stats: run_review::RunDiffStats,
+    frame: &RowFrame,
+) -> AnyElement {
     let muted = frame.muted();
+    let file_count = match stats.files.len() {
+        1 => "1 file".to_owned(),
+        n => format!("{n} files"),
+    };
+    let preview = stats
+        .files
+        .iter()
+        .take(6)
+        .map(SharedString::as_ref)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let preview = if stats.files.len() > 6 {
+        format!("{preview}\n…and {} more", stats.files.len() - 6)
+    } else {
+        preview
+    };
+    div()
+        .id(id)
+        .flex_none()
+        .ml_2()
+        .px_1p5()
+        .h(ui_rems(18.0))
+        .rounded(ui_rems(4.0))
+        .bg(color(frame.colors.surface_hover))
+        .border_1()
+        .border_color(color(frame.colors.line_subtle()))
+        .hover(|style| style.border_color(color(frame.colors.border)))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap_1()
+        .font_family(frame.mono.clone())
+        .text_size(ui_rems(UI_MICRO_TEXT_SIZE - 1.0))
+        .child(
+            div()
+                .text_color(color(frame.colors.added))
+                .child(format!("+{}", stats.added)),
+        )
+        .child(
+            div()
+                .text_color(color(frame.colors.removed))
+                .child(format!("−{}", stats.removed)),
+        )
+        .child(div().text_color(muted).child(format!("· {file_count}")))
+        .tooltip_show_delay(controls::tooltip_delay())
+        .tooltip(controls::tooltip(
+            format!("Review changes ({file_count})"),
+            Some(preview.into()),
+            None,
+        ))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(frame.act(move |this, chat, _, cx| {
+            this.open_chat_run_review(chat, title.clone(), range.clone(), cx);
+        }))
+        .into_any_element()
+}
+
+/// A folded turn's line: "Worked · 2m 10s", unfolding the work under it.
+fn render_fold_line(
+    index: usize,
+    fold: &timeline::FoldLine,
+    rows: &[ChatRow],
+    frame: &RowFrame,
+) -> AnyElement {
+    let muted = frame.muted();
+    let diff_pill = run_review::summarize_range_diffs(rows, fold.range.clone()).map(|stats| {
+        render_run_diff_pill(
+            ("chat-fold-review", index),
+            fold.label.clone(),
+            fold.range.clone(),
+            stats,
+            frame,
+        )
+    });
     div()
         .id(("chat-fold", index))
         .relative()
@@ -1414,6 +1495,7 @@ fn render_fold_line(index: usize, fold: &timeline::FoldLine, frame: &RowFrame) -
             fold.label.clone(),
             muted,
         ))
+        .children(diff_pill)
         .on_click(frame.act(move |this, chat, _, _| this.toggle_chat_turn(chat, index)))
         .into_any_element()
 }
@@ -1440,8 +1522,22 @@ pub(super) fn status_line(
 
 /// A run of calls' line: what they did ("Ran 2 commands, edited 3 files"), marked when
 /// the latest failed, unfolding the calls under it.
-fn render_group_line(index: usize, group: &timeline::GroupLine, frame: &RowFrame) -> AnyElement {
+fn render_group_line(
+    index: usize,
+    group: &timeline::GroupLine,
+    rows: &[ChatRow],
+    frame: &RowFrame,
+) -> AnyElement {
     let muted = frame.muted();
+    let diff_pill = run_review::summarize_range_diffs(rows, group.range.clone()).map(|stats| {
+        render_run_diff_pill(
+            ("chat-run-review", index),
+            group.label.clone(),
+            group.range.clone(),
+            stats,
+            frame,
+        )
+    });
     let icon = match group.verb {
         "Run" => IconName::Terminal,
         "Edit" => IconName::FilePen,
@@ -1481,6 +1577,7 @@ fn render_group_line(index: usize, group: &timeline::GroupLine, frame: &RowFrame
                 .font_weight(FontWeight::MEDIUM)
                 .child(group.label.clone()),
         )
+        .children(diff_pill)
         .when(group.failed, |line| {
             line.child(controls::glyph(IconName::Close, color(frame.colors.error)))
         })
@@ -3228,7 +3325,7 @@ fn tool_output(
 /// One edited file: its language, path and changes with Open in diff, then its lines
 /// in the diff view's colours: syntax by the file's language, `+` and `−` as added and
 /// removed. `edit` holds the texts `diff` was made from.
-fn render_diff(
+pub(super) fn render_diff(
     index: usize,
     block: usize,
     diff: &DiffBlock,
@@ -3338,6 +3435,46 @@ fn render_diff(
                 }),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+pub(super) fn test_tool_row_with_diffs(diffs: Vec<DiffBlock>, raw_diffs: Vec<ChatDiff>) -> ChatRow {
+    ChatRow::Tool {
+        tool: Rc::new(ToolRow {
+            tool: ChatTool {
+                id: "t".into(),
+                name: Some("edit".into()),
+                title: "Edit".into(),
+                kind: "edit".into(),
+                status: ChatToolStatus::Completed,
+                input: None,
+                output: None,
+                locations: Vec::new(),
+                diffs: raw_diffs,
+                agents: Vec::new(),
+                waits_on_agents: false,
+                started_ms: 0,
+                ended_ms: Some(1),
+            },
+            verb: "Edit",
+            icon: IconName::FilePen,
+            language: None,
+            target: None,
+            diffs,
+            added: 0,
+            removed: 0,
+            command: None,
+            failure: None,
+            input: None,
+            output: None,
+            open_diff: None,
+            all_output: false,
+            output_lines: 0,
+            agents: Vec::new(),
+        }),
+        open: None,
+        open_agents: Vec::new(),
+    }
 }
 
 #[cfg(test)]

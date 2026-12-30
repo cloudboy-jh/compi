@@ -43,6 +43,8 @@ pub(super) enum Body {
 pub(super) struct FoldLine {
     pub(super) label: String,
     pub(super) open: bool,
+    /// Transcript entry range covered by this folded turn's work.
+    pub(super) range: Range<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -53,6 +55,8 @@ pub(super) struct GroupLine {
     pub(super) open: bool,
     /// Its latest call failed.
     pub(super) failed: bool,
+    /// Transcript entry range covered by this run of calls.
+    pub(super) range: Range<usize>,
 }
 
 /// A turn's sub-agents as one card: the calls that started them, and whether it shows
@@ -170,6 +174,7 @@ fn plan_turn(
             shown[work.start].fold = Some(FoldLine {
                 label: fold_label(stopped, prompt_span(entries, &turn)),
                 open,
+                range: work.clone(),
             });
             if !open {
                 for index in work {
@@ -232,6 +237,7 @@ fn plan_turn(
             failed: calls
                 .last()
                 .is_some_and(|tool| tool.status == ChatToolStatus::Failed),
+            range: run.clone(),
         });
         // A running turn shows its run's latest call under the line.
         let latest = run
@@ -528,7 +534,8 @@ mod tests {
             plan[1].fold,
             Some(FoldLine {
                 label: "Worked".into(),
-                open: false
+                open: false,
+                range: 1..5,
             })
         );
         // Unfolded, the edits in a row fold under their own line.
