@@ -220,13 +220,7 @@ impl Tween {
     fn retarget_at(&mut self, to: f32, now: Instant, snap: bool) {
         self.start_at(self.value_at(now), to, now, snap);
     }
-}
 
-#[expect(
-    dead_code,
-    reason = "the shared tween API views adopt as their motion lands"
-)]
-impl Tween {
     /// Moves from `from` to `to`, starting now.
     pub(in crate::gui) fn start(&mut self, from: f32, to: f32) {
         self.start_at(from, to, Instant::now(), reduced());
@@ -240,16 +234,6 @@ impl Tween {
     /// It has reached its target by `now`.
     pub(in crate::gui) fn finished(&self, now: Instant) -> bool {
         self.value_at(now) == self.to
-    }
-
-    /// The value for the frame being drawn. While it is still moving this asks for
-    /// another frame of the view being drawn, so call it while rendering that view.
-    pub(in crate::gui) fn value(&self, window: &Window) -> f32 {
-        let value = self.value_at(Instant::now());
-        if value != self.to {
-            window.request_animation_frame();
-        }
-        value
     }
 }
 

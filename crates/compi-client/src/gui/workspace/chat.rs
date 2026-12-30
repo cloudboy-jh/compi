@@ -54,6 +54,8 @@ mod scroller;
 mod search;
 mod sessions;
 mod sign_in;
+mod status;
+mod svg;
 mod timeline;
 mod transcript;
 
@@ -494,12 +496,10 @@ struct ChatModel {
     start: Arc<Mutex<ChatPicks>>,
     /// The providers list (`/providers`) shows above the message box.
     providers_open: bool,
-    /// The status line's running sub-agents are listed under it.
     agents_open: bool,
-    /// The docked plan checklist above the composer is expanded.
-    plan_open: bool,
-    /// Signature of a finished plan the reader explicitly hid.
-    plan_dismissed: Option<u64>,
+    plan_strip: plan_strip::PlanStrip,
+    status_bounds: Rc<status::Geometry>,
+    figure_preview: Option<rows::mermaid::FigurePreview>,
     /// The update the user dismissed; its card stays hidden while the daemon shows it.
     update_seen: Option<compi_protocol::chat::ChatAgentUpdate>,
     /// A draft's column width, from its pane's width as last drawn; zero until then.
@@ -524,6 +524,8 @@ pub(in crate::gui) struct ChatUi {
     carried_approvals: HashMap<String, ChatApproval>,
     /// A draft with typed text that a close on its way to the daemon throws away.
     discarding: Option<(MutationId, Discarded)>,
+    /// Git removal waits for the daemon to acknowledge this chat's close.
+    removing_worktree: Option<Box<(MutationId, ChatContent, bool)>>,
     /// "Draft discarded · Undo", while it shows.
     discarded: Option<DiscardNotice>,
     /// Panes an "Open here" pick put in a draft's place, each with that draft: an arrow
@@ -578,6 +580,31 @@ fn chat_leaves<'a>(node: &'a LayoutNode, output: &mut Vec<(&'a PaneId, &'a ChatC
             }
         }
     }
+}
+
+/// A terminal keeps its shell, a split keeps its siblings, and a lone content
+/// pane must close its tab: the daemon only accepts RemovePane for a split.
+fn worktree_close(
+    layout: &LayoutNode,
+    tab: Option<&TabId>,
+    chat: &str,
+) -> Option<WorkspaceMutation> {
+    if let LayoutNode::Split { first, second, .. } = layout {
+        return worktree_close(first, None, chat).or_else(|| worktree_close(second, None, chat));
+    }
+    if !matches!(layout.content(), Some(PaneContent::Chat(content)) if content.id == chat) {
+        return None;
+    }
+    let pane_id = layout.leaf_pane()?.clone();
+    Some(if layout.surface_id().is_some() {
+        WorkspaceMutation::CloseView { pane_id }
+    } else if let Some(tab) = tab {
+        WorkspaceMutation::RemoveTab {
+            tab_id: tab.clone(),
+        }
+    } else {
+        WorkspaceMutation::RemovePane { pane_id }
+    })
 }
 
 /// The agent's own mark, in its colours (`controls::agent_mark_path`).
@@ -801,6 +828,9 @@ impl ChatModel {
                 .collect();
             self.scroller.reset(rows.len() + pending.len());
             self.unfolded = timeline::Unfolded::default();
+            self.figure_preview = None;
+            self.agents_open = false;
+            self.plan_strip.close();
             self.disclosures = Rc::default();
         }
         rows.extend(pending);
@@ -819,6 +849,27 @@ impl ChatModel {
             .permission
             .as_ref()
             .and_then(|permission| permission.tool.as_deref());
+        self.unfolded.decision = state.question.is_some() || state.permission.is_some();
+        if self.unfolded.decision || matches!(state.status, ChatStatus::Failed { .. }) {
+            self.plan_strip.close();
+            self.agents_open = false;
+            self.figure_preview = None;
+        }
+        if self.agents_open && !state.entries.iter().any(|entry|
+            matches!(entry, ChatEntry::Tool(t) if t.agents.iter().any(|a| a.status.is_open()))
+        ) {
+            self.agents_open = false;
+        }
+        if self.find.is_none()
+            && let Some(index) = self.unfolded.revealed
+            && !matches!(
+                state.entries.get(index),
+                Some(ChatEntry::Thought { ended_ms: None, .. })
+            )
+            && !matches!(state.entries.get(index), Some(ChatEntry::Tool(t)) if t.status.is_open())
+        {
+            self.unfolded.revealed = None;
+        }
         let plan = timeline::plan(&state.entries, state.working(), permission, &self.unfolded);
         for (index, (was, now)) in self.plan.iter().zip(&plan).enumerate() {
             if was != now {
@@ -833,28 +884,7 @@ impl ChatModel {
 
     /// Unfolds the turn, run of calls and sub-agent card that fold entry `index` away.
     fn reveal(&mut self, index: usize) {
-        let holders = timeline::holders(&self.plan, index);
-        if let Some(turn) = holders.turn
-            && self.unfolded.turns.insert(turn)
-        {
-            Rc::make_mut(&mut self.disclosures).open(Disclosure::Turn(turn));
-        }
-        if let Some(run) = holders.run
-            && self.unfolded.runs.insert(run)
-        {
-            Rc::make_mut(&mut self.disclosures).open(Disclosure::Run(run));
-        }
-        if let Some(card) = holders.card {
-            let was_open = self
-                .plan
-                .get(card)
-                .and_then(|shown| shown.card.as_ref())
-                .is_some_and(|card| card.open);
-            self.unfolded.cards.insert(card, true);
-            if !was_open {
-                Rc::make_mut(&mut self.disclosures).open(Disclosure::AgentCard(card));
-            }
-        }
+        self.unfolded.revealed = Some(index);
         self.replan();
     }
 
@@ -967,6 +997,8 @@ impl ChatModel {
         window: &mut Window,
         cx: &mut App,
     ) -> u64 {
+        self.plan_strip.close();
+        self.agents_open = false;
         self.sends += 1;
         let send = self.sends;
         self.unsent = Some(Unsent {
@@ -1700,8 +1732,9 @@ impl CompiApp {
             start: Arc::default(),
             providers_open: false,
             agents_open: false,
-            plan_open: false,
-            plan_dismissed: None,
+            plan_strip: Default::default(),
+            status_bounds: Rc::default(),
+            figure_preview: None,
             update_seen: None,
             draft_width: Rc::default(),
             draft_branches_loading: false,
@@ -1780,6 +1813,7 @@ impl CompiApp {
         if !model.slot.is_current(update.generation) {
             return;
         }
+        let refresh_plan = plan_strip::changes_plan(&update.event, model.state.as_ref());
         let lists_models = match &update.event {
             ChatWatchEvent::Watching(_) => true,
             ChatWatchEvent::Changed(event) => matches!(
@@ -1795,6 +1829,9 @@ impl CompiApp {
             }
             ChatWatchEvent::Changed(event) => model.apply(event, cx),
             ChatWatchEvent::Failed(error) => model.link = Link::Reconnecting(error),
+        }
+        if refresh_plan && let Some(state) = &model.state {
+            model.plan_strip.refresh(&state.entries, &update.chat, cx);
         }
         if lists_models {
             self.keep_listed_models(&update.chat, cx);
@@ -1952,6 +1989,21 @@ impl CompiApp {
         );
     }
 
+    fn worktree_close_operation(&self, chat: &str) -> Option<WorkspaceMutation> {
+        self.workspace
+            .as_ref()?
+            .sessions
+            .iter()
+            .flat_map(|session| &session.tabs)
+            .find_map(|tab| worktree_close(&tab.layout, Some(&tab.id), chat))
+    }
+
+    pub(super) fn remove_open_worktree(&mut self, chat: ChatContent, cx: &mut Context<Self>) {
+        if let Some(close) = self.worktree_close_operation(&chat.id) {
+            self.remove_worktree_flow(chat, Some(close), false, cx);
+        }
+    }
+
     /// Starts removing `chat`'s worktree (and its branch and saved thread). When `force`
     /// is false and `close` is `Some`, checks uncommitted changes before closing the open
     /// pane/tab; otherwise closes the pane/tab first (so the agent releases the directory
@@ -2007,10 +2059,6 @@ impl CompiApp {
         self.execute_remove_worktree(chat, close, force, cx);
     }
 
-    /// Closes `close` (if open) so the daemon stops the agent process, waits briefly for
-    /// directory handles to close, then removes the worktree and its branch, as the
-    /// daemon's thread names it now (the branch is renamed once the thread has a name),
-    /// and deletes the saved thread.
     fn execute_remove_worktree(
         &mut self,
         chat: ChatContent,
@@ -2018,13 +2066,43 @@ impl CompiApp {
         force: bool,
         cx: &mut Context<Self>,
     ) {
+        if let Some(op) = close {
+            // The tab may have split or changed contents during the dirty check.
+            if self.worktree_close_operation(&chat.id).as_ref() != Some(&op) {
+                self.global_error = Some("The chat layout changed. Try removing it again.".into());
+                return;
+            }
+            if let Some(id) = self.mutate_in(op, true, None) {
+                self.chat.removing_worktree = Some(Box::new((id, chat, force)));
+            }
+        } else {
+            self.remove_closed_worktree(chat, force, false, cx);
+        }
+    }
+
+    pub(super) fn worktree_close_finished(
+        &mut self,
+        receipt: Option<&MutationId>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pending) = self.chat.removing_worktree.take() {
+            let (id, chat, force) = *pending;
+            if receipt == Some(&id) {
+                self.remove_closed_worktree(chat, force, true, cx);
+            }
+        }
+    }
+
+    fn remove_closed_worktree(
+        &mut self,
+        chat: ChatContent,
+        force: bool,
+        had_close: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(worktree) = chat.worktree.clone() else {
             return;
         };
-        let had_close = close.is_some();
-        if let Some(op) = close {
-            self.mutate(op, true);
-        }
         let target = self.target.clone();
         let env = chat.environment.clone();
         let repo = worktree.repo.clone();
@@ -2041,15 +2119,20 @@ impl CompiApp {
                 .background_executor()
                 .spawn(async move {
                     let mut client = target.connect().map_err(|error| error.to_string())?;
-                    if let Some(listed) = client
-                        .list_threads()
-                        .ok()
-                        .and_then(|threads| {
-                            threads.into_iter().find(|thread| thread.chat.id == chat_id)
-                        })
-                        .and_then(|thread| thread.chat.worktree)
-                    {
-                        branch = listed.branch;
+                    let threads = client.list_threads().map_err(|error| error.to_string())?;
+                    for thread in threads {
+                        if thread.open
+                            && thread.chat.folder == path
+                            && thread.chat.environment == env
+                        {
+                            return Err("Close the open threads in this worktree first.".into());
+                        }
+                        // The daemon can rename the branch once the thread has a name.
+                        if thread.chat.id == chat_id
+                            && let Some(listed) = thread.chat.worktree
+                        {
+                            branch = listed.branch;
+                        }
                     }
                     let result = client
                         .git_write(
@@ -2536,6 +2619,10 @@ impl CompiApp {
                 Rc::make_mut(&mut model.disclosures).open(Disclosure::RowBody(index));
             } else {
                 Rc::make_mut(&mut model.disclosures).close(&Disclosure::RowBody(index));
+                if model.unfolded.revealed == Some(index) {
+                    model.unfolded.revealed = None;
+                    model.replan();
+                }
             }
             model.scroller.remeasure_row(index);
             model.touch_transcript();
@@ -2547,10 +2634,17 @@ impl CompiApp {
         let Some(model) = self.chat.chats.get_mut(chat) else {
             return;
         };
-        if !model.unfolded.turns.remove(&index) {
+        let open = model
+            .plan
+            .get(index)
+            .and_then(|s| s.fold.as_ref())
+            .is_some_and(|line| line.open);
+        model.unfolded.revealed = None;
+        if !open {
             model.unfolded.turns.insert(index);
             Rc::make_mut(&mut model.disclosures).open(Disclosure::Turn(index));
         } else {
+            model.unfolded.turns.remove(&index);
             Rc::make_mut(&mut model.disclosures).close(&Disclosure::Turn(index));
         }
         model.replan();
@@ -2561,10 +2655,17 @@ impl CompiApp {
         let Some(model) = self.chat.chats.get_mut(chat) else {
             return;
         };
-        if !model.unfolded.runs.remove(&index) {
+        let open = model
+            .plan
+            .get(index)
+            .and_then(|s| s.group.as_ref())
+            .is_some_and(|line| line.open);
+        model.unfolded.revealed = None;
+        if !open {
             model.unfolded.runs.insert(index);
             Rc::make_mut(&mut model.disclosures).open(Disclosure::Run(index));
         } else {
+            model.unfolded.runs.remove(&index);
             Rc::make_mut(&mut model.disclosures).close(&Disclosure::Run(index));
         }
         model.replan();
@@ -2581,6 +2682,7 @@ impl CompiApp {
             .and_then(|shown| shown.card.as_ref())
             .is_some_and(|card| card.open);
         let next = !open;
+        model.unfolded.revealed = None;
         model.unfolded.cards.insert(index, next);
         if next {
             Rc::make_mut(&mut model.disclosures).open(Disclosure::AgentCard(index));
@@ -2629,6 +2731,7 @@ impl CompiApp {
         let Some(model) = self.chat.chats.get_mut(chat) else {
             return;
         };
+        model.agents_open = false;
         model.reveal(index);
         if let Some(row) = Rc::make_mut(&mut model.rows).get_mut(index) {
             let (opened_body, opened_agents) = row.unfold(agent);
@@ -2779,7 +2882,7 @@ impl CompiApp {
         else {
             return false;
         };
-        if self.chat_run_review_key(&chat, key) {
+        if self.dismiss_chat_overlay(&chat, key) || self.chat_run_review_key(&chat, key) {
             cx.notify();
             return true;
         }
@@ -2926,7 +3029,7 @@ impl CompiApp {
             return;
         }
         let key = &event.keystroke;
-        if self.chat_run_review_key(&chat, key) {
+        if self.dismiss_chat_overlay(&chat, key) || self.chat_run_review_key(&chat, key) {
             cx.stop_propagation();
             cx.notify();
             return;
@@ -3112,12 +3215,24 @@ impl CompiApp {
                                 }),
                             )
                             .child(transcript)
+                            .child({
+                                let geometry = model.status_bounds.clone();
+                                gpui::canvas(
+                                    move |bounds, _, _| geometry.top.set(bounds.top()),
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0()
+                            })
                             .when_some(model.find.as_ref(), |area, find| {
                                 area.child(self.render_chat_find(chat, find, cx))
                             }),
                     )
                     .child(self.render_chat_footer(chat, model, false, cx))
                 }
+            })
+            .when_some(model.figure_preview.as_ref(), |pane, preview| {
+                pane.child(preview.render(&chat.id, cx))
             })
             .when_some(model.sessions.as_ref(), |pane, sheet| {
                 pane.child(self.render_chat_sessions(chat, model, sheet, cx))
@@ -3176,8 +3291,9 @@ impl CompiApp {
         let meta = |id: &'static str| {
             div()
                 .id(id)
-                .flex_none()
+                .min_w_0()
                 .max_w(ui_rems(200.0))
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap_1()
@@ -3195,8 +3311,7 @@ impl CompiApp {
         div()
             .flex_none()
             .h(ui_rems(HEIGHT_TOOLBAR))
-            .pl_3()
-            .pr_1()
+            .px_3()
             .flex()
             .items_center()
             .gap_2()
@@ -3273,7 +3388,8 @@ impl CompiApp {
                 header.child(
                     div()
                         .id("chat-reconnecting")
-                        .flex_none()
+                        .min_w_0()
+                        .truncate()
                         .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                         .text_color(muted)
                         .child("Reconnecting…")
@@ -3281,7 +3397,11 @@ impl CompiApp {
                         .tooltip(controls::tooltip(error, None, None)),
                 )
             })
-            .child(self.render_chat_menu(chat, model, cx))
+            .child(
+                div()
+                    .flex_none()
+                    .child(self.render_chat_menu(chat, model, cx)),
+            )
             .into_any_element()
     }
 
@@ -3544,6 +3664,58 @@ mod tests {
         assert!(settled_pending(&sent, &state).is_empty());
         state.entries.push(prompt("first"));
         assert_eq!(settled_pending(&sent, &state), [0]);
+    }
+
+    #[test]
+    fn worktree_removal_closes_only_the_chat_in_its_current_layout() {
+        let chat = crate::chat::new_chat(
+            ChatHarness::Omp,
+            ContentEnvironment::Host,
+            "/repo".into(),
+            None,
+        );
+        let id = chat.id.clone();
+        let tab = TabId::new("tab");
+        let pane = PaneId::new("chat");
+        let content = PaneContent::Chat(chat);
+        let single = LayoutNode::Content {
+            pane_id: pane.clone(),
+            content: content.clone(),
+        };
+        assert_eq!(worktree_close(&single, Some(&tab), "other"), None);
+        assert_eq!(
+            worktree_close(&single, Some(&tab), &id),
+            Some(WorkspaceMutation::RemoveTab {
+                tab_id: tab.clone()
+            })
+        );
+        let split = LayoutNode::Split {
+            axis: compi_protocol::SplitAxis::Horizontal,
+            ratio: 0.5,
+            first: Box::new(LayoutNode::terminal(
+                PaneId::new("shell"),
+                SurfaceId::new("s"),
+            )),
+            second: Box::new(single),
+        };
+        assert_eq!(
+            worktree_close(&split, Some(&tab), &id),
+            Some(WorkspaceMutation::RemovePane {
+                pane_id: pane.clone()
+            })
+        );
+        let view = LayoutNode::Pane {
+            pane_id: pane.clone(),
+            surface_id: SurfaceId::new("s"),
+            view: Some(compi_protocol::PaneView {
+                content,
+                side: compi_protocol::PaneSide::View,
+            }),
+        };
+        assert_eq!(
+            worktree_close(&view, Some(&tab), &id),
+            Some(WorkspaceMutation::CloseView { pane_id: pane })
+        );
     }
 
     #[test]

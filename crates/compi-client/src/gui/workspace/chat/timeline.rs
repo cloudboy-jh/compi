@@ -1,10 +1,9 @@
 //! How the transcript folds, after T3 Code's timeline (behaviour only; the rows keep
 //! Compi's look). A settled turn's work before its last reply folds into one "Worked ·
 //! 2m" line; two or more calls in a row fold under one line naming what they did
-//! ("Ran 2 commands, edited 3 files"). While a turn runs, its runs of calls show only
-//! their latest. A turn's calls that started sub-agents show as one card, unfolded
-//! while any agent runs. Nothing that failed, waits on the reader or has sub-agents
-//! running folds away. The reader's choices are kept by the entry each line sits on.
+//! ("Ran 2 commands, edited 3 files"). The status line owns live activity and parsed
+//! plan updates until the reader asks for details. Failures, decisions and sub-agent
+//! cards stay visible. All indices refer to the original, searchable transcript.
 use super::*;
 use compi_protocol::chat::{ChatTool, ChatToolStatus};
 use std::collections::{HashMap, HashSet};
@@ -53,7 +52,7 @@ pub(super) struct GroupLine {
     /// The verb of what the run did most of, for its icon.
     pub(super) verb: &'static str,
     pub(super) open: bool,
-    /// Its latest call failed.
+    /// At least one call failed.
     pub(super) failed: bool,
     /// Transcript entry range covered by this run of calls.
     pub(super) range: Range<usize>,
@@ -84,11 +83,29 @@ pub(super) struct Unfolded {
     pub(super) turns: HashSet<usize>,
     pub(super) runs: HashSet<usize>,
     pub(super) cards: HashMap<usize, bool>,
+    /// Temporarily show this entry, without changing the reader's disclosure choices.
+    pub(super) revealed: Option<usize>,
+    /// A question or permission takes precedence over the activity line.
+    pub(super) decision: bool,
 }
 
 /// Whether `entry` is a call that started sub-agents.
 fn starts_agents(entry: &ChatEntry) -> bool {
     matches!(entry, ChatEntry::Tool(tool) if !tool.agents.is_empty())
+}
+
+/// The newest live activity since the last prompt, shared with the status line.
+pub(super) fn activity_index(entries: &[ChatEntry]) -> Option<usize> {
+    entries
+        .iter()
+        .enumerate()
+        .rev()
+        .take_while(|(_, entry)| !matches!(entry, ChatEntry::User { .. }))
+        .find_map(|(index, entry)| match entry {
+            ChatEntry::Thought { ended_ms: None, .. } => Some(index),
+            ChatEntry::Tool(tool) if tool.status.is_open() => Some(index),
+            _ => None,
+        })
 }
 
 /// The transcript's `entries` as they show: `working` while the last turn runs, with
@@ -100,40 +117,65 @@ pub(super) fn plan(
     unfolded: &Unfolded,
 ) -> Vec<Shown> {
     let mut shown = vec![Shown::default(); entries.len()];
-    let users: Vec<usize> = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| matches!(entry, ChatEntry::User { .. }))
-        .map(|(index, _)| index)
-        .collect();
-    // Each turn: the entries after a prompt (or before the first) up to the next prompt.
-    let mut starts = vec![0];
-    starts.extend(users.iter().map(|&user| user + 1));
-    for (turn, &start) in starts.iter().enumerate() {
-        let end = users.get(turn).copied().unwrap_or(entries.len());
-        if start >= end {
-            continue;
+    let mut start = 0;
+    for end in (0..entries.len())
+        .filter(|&at| matches!(entries[at], ChatEntry::User { .. }))
+        .chain(std::iter::once(entries.len()))
+    {
+        if start < end {
+            plan_turn(
+                entries,
+                start..end,
+                working && end == entries.len(),
+                permission,
+                unfolded,
+                &mut shown,
+            );
         }
-        let active = working && end == entries.len();
-        plan_turn(
-            entries,
-            start..end,
-            active,
-            permission,
-            unfolded,
-            &mut shown,
-        );
+        start = end + 1;
     }
     shown
 }
 
-/// Whether `entry` is a tool call whose sub-agents still run, or which a permission
-/// waits on: it stays in view.
-fn live(entry: &ChatEntry, permission: Option<&str>) -> bool {
+/// Entries already represented by the checklist, activity line or agent card. Decide
+/// before folding so they cannot create a heading or displace the latest real call.
+fn redundant(entry: &ChatEntry, current: bool, permission: Option<&str>) -> bool {
     match entry {
+        ChatEntry::Thought { .. } => current,
         ChatEntry::Tool(tool) => {
-            tool.agents.iter().any(|agent| agent.status.is_open())
+            if permission == Some(tool.id.as_str())
+                || !tool.agents.is_empty()
+                || !tool.diffs.is_empty()
+                || matches!(
+                    tool.status,
+                    ChatToolStatus::Failed | ChatToolStatus::Stopped
+                )
+            {
+                return false;
+            }
+            if plan_strip::is_plan_tool(tool) {
+                return plan_strip::absorbed(tool);
+            }
+            (tool.waits_on_agents && !tool.status.is_open())
+                || ((current || tool.waits_on_agents)
+                    && tool
+                        .output
+                        .as_deref()
+                        .is_none_or(|text| text.trim().is_empty()))
+        }
+        _ => false,
+    }
+}
+
+/// Among non-redundant entries, these must also survive turn and run folding.
+fn pinned(entry: &ChatEntry, permission: Option<&str>) -> bool {
+    match entry {
+        ChatEntry::Error { .. } | ChatEntry::Thought { ended_ms: None, .. } => true,
+        ChatEntry::Tool(tool) => {
+            tool.status != ChatToolStatus::Completed
                 || permission == Some(tool.id.as_str())
+                || !tool.agents.is_empty()
+                || plan_strip::is_plan_tool(tool)
         }
         _ => false,
     }
@@ -141,33 +183,40 @@ fn live(entry: &ChatEntry, permission: Option<&str>) -> bool {
 
 fn plan_turn(
     entries: &[ChatEntry],
-    turn: Range<usize>,
+    mut turn: Range<usize>,
     active: bool,
     permission: Option<&str>,
     unfolded: &Unfolded,
     shown: &mut [Shown],
 ) {
-    let reply = turn
-        .clone()
-        .rev()
-        .find(|&index| matches!(entries[index], ChatEntry::Agent { .. }));
-    let failed = entries[turn.clone()]
-        .iter()
-        .any(|entry| matches!(entry, ChatEntry::Error { .. }));
-    let held = entries[turn.clone()]
-        .iter()
-        .any(|entry| live(entry, permission));
-    if let Some(reply) = reply
-        && !active
-        && !failed
-        && !held
-    {
+    let activity = if active && !unfolded.decision && permission.is_none() {
+        activity_index(entries)
+    } else {
+        None
+    };
+    let mut can_fold = !active;
+    let mut reply = None;
+    for at in turn.clone() {
+        let entry = &entries[at];
+        if redundant(entry, Some(at) == activity, permission) {
+            shown[at].body = Body::Hidden;
+        } else if can_fold {
+            if pinned(entry, permission) {
+                can_fold = false;
+            } else if matches!(entry, ChatEntry::Agent { .. }) {
+                reply = Some(at);
+            }
+        }
+    }
+    if can_fold && let Some(reply) = reply {
         let work = turn.start..reply;
-        let worked = entries[work.clone()]
-            .iter()
-            .any(|entry| matches!(entry, ChatEntry::Tool(_) | ChatEntry::Thought { .. }));
+        let worked = work.clone().any(|at| {
+            shown[at].body != Body::Hidden
+                && matches!(entries[at], ChatEntry::Tool(_) | ChatEntry::Thought { .. })
+        });
         if worked {
-            let open = unfolded.turns.contains(&work.start);
+            let open = unfolded.turns.contains(&work.start)
+                || unfolded.revealed.is_some_and(|at| work.contains(&at));
             let stopped = entries[turn.clone()]
                 .iter()
                 .any(|entry| matches!(entry, ChatEntry::Cancelled));
@@ -176,31 +225,39 @@ fn plan_turn(
                 open,
                 range: work.clone(),
             });
-            if !open {
-                for index in work {
-                    shown[index].body = Body::Hidden;
+            if open {
+                for row in &mut shown[work] {
+                    row.turn = Some(turn.start);
                 }
-                return;
-            }
-            let turn_start = work.start;
-            for index in work {
-                shown[index].turn = Some(turn_start);
+            } else {
+                for row in &mut shown[work] {
+                    row.body = Body::Hidden;
+                }
+                turn.start = reply;
             }
         }
     }
     let cards: Vec<usize> = turn
         .clone()
-        .filter(|&index| starts_agents(&entries[index]))
+        // A pending permission is drawn on the tool row, not inside a card.
+        .filter(|&at| {
+            matches!(&entries[at], ChatEntry::Tool(tool)
+            if !tool.agents.is_empty() && permission != Some(tool.id.as_str()))
+        })
         .collect();
     if let Some(&first) = cards.first() {
-        let running = cards.iter().any(|&index| live(&entries[index], None));
+        let open = unfolded.revealed.is_some_and(|at| cards.contains(&at))
+            || unfolded.cards.get(&first).copied().unwrap_or_else(|| {
+                cards.iter().any(|&at| {
+                    matches!(&entries[at], ChatEntry::Tool(tool)
+                    if matches!(tool.status, ChatToolStatus::Failed | ChatToolStatus::Stopped)
+                        || tool.agents.iter().any(|agent| agent.status.is_open()))
+                })
+            });
         for &index in &cards[1..] {
             shown[index].body = Body::Hidden;
         }
-        shown[first].card = Some(AgentCard {
-            open: unfolded.cards.get(&first).copied().unwrap_or(running),
-            calls: cards,
-        });
+        shown[first].card = Some(AgentCard { open, calls: cards });
     }
     // A run is calls (but those that started sub-agents, which are the card) and the
     // thoughts between them.
@@ -217,44 +274,80 @@ fn plan_turn(
         while index < turn.end && member(&entries[index]) {
             index += 1;
         }
-        let run = run_start..index;
-        let calls: Vec<&ChatTool> = entries[run.clone()]
-            .iter()
-            .filter_map(|entry| match entry {
-                ChatEntry::Tool(tool) if !tool.waits_on_agents => Some(tool.as_ref()),
-                _ => None,
-            })
-            .collect();
-        if calls.len() < 2 {
-            continue;
-        }
-        let open = unfolded.runs.contains(&run_start);
-        let (label, verb) = run_label(&calls);
-        shown[run_start].group = Some(GroupLine {
-            label,
-            verb,
-            open,
-            failed: calls
-                .last()
-                .is_some_and(|tool| tool.status == ChatToolStatus::Failed),
-            range: run.clone(),
-        });
-        // A running turn shows its run's latest call under the line.
-        let latest = run
-            .clone()
-            .rev()
-            .find(|&at| matches!(&entries[at], ChatEntry::Tool(tool) if !tool.waits_on_agents));
-        for at in run {
-            let always = live(&entries[at], permission)
-                || (active && Some(at) == latest && index == turn.end);
-            let keep = open || always;
-            shown[at].body = if keep { Body::Member } else { Body::Hidden };
-            if open && !always {
-                shown[at].run = Some(run_start);
-            }
-        }
+        plan_run(
+            entries,
+            run_start..index,
+            active && index == turn.end,
+            permission,
+            unfolded,
+            shown,
+        );
     }
     chain_finished_thoughts(entries, turn, shown);
+}
+
+/// Group only the calls that would otherwise be visible. Keep the original range
+/// so opening the group can still expose the full record in order.
+fn plan_run(
+    entries: &[ChatEntry],
+    run: Range<usize>,
+    preview: bool,
+    permission: Option<&str>,
+    unfolded: &Unfolded,
+    shown: &mut [Shown],
+) {
+    let calls = run.clone().filter_map(|at| match &entries[at] {
+        ChatEntry::Tool(tool) if shown[at].body != Body::Hidden => Some((at, tool.as_ref())),
+        _ => None,
+    });
+    let latest = if preview {
+        calls.clone().next_back().map(|(at, _)| at)
+    } else {
+        None
+    };
+    let stays = |at| latest == Some(at) || pinned(&entries[at], permission);
+    // No disclosure when it would hide nothing (for example, a failed call and
+    // the only other call's live preview).
+    if calls.clone().nth(1).is_none()
+        || !run
+            .clone()
+            .any(|at| shown[at].body != Body::Hidden && !stays(at))
+    {
+        for at in run {
+            if unfolded.revealed == Some(at)
+                || shown[at]
+                    .turn
+                    .is_some_and(|start| unfolded.turns.contains(&start))
+            {
+                shown[at].body = Body::Shown;
+            }
+        }
+        return;
+    }
+
+    let start = run.start;
+    let explicit = unfolded.runs.contains(&start);
+    let open = explicit || unfolded.revealed.is_some_and(|at| run.contains(&at));
+    let calls: Vec<_> = calls.map(|(_, tool)| tool).collect();
+    let (label, verb) = run_label(&calls);
+    shown[start].group = Some(GroupLine {
+        label,
+        verb,
+        open,
+        failed: calls
+            .iter()
+            .any(|tool| tool.status == ChatToolStatus::Failed),
+        range: run.clone(),
+    });
+    for at in run {
+        let omitted = shown[at].body == Body::Hidden;
+        let always = !omitted && stays(at);
+        let keep = always || explicit || unfolded.revealed == Some(at) || (open && !omitted);
+        shown[at].body = if keep { Body::Member } else { Body::Hidden };
+        if keep && !always {
+            shown[at].run = Some(start);
+        }
+    }
 }
 
 /// Chains consecutive visible finished thoughts into one disclosure on the lead thought.
@@ -437,38 +530,6 @@ fn tool_path(tool: &ChatTool) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// What holds entry `index` out of view, by the entry it sits on.
-#[derive(Debug, Default, PartialEq)]
-pub(super) struct Holders {
-    pub(super) turn: Option<usize>,
-    pub(super) run: Option<usize>,
-    pub(super) card: Option<usize>,
-}
-
-/// The lines that fold entry `index` away: its turn's, its run's, and the sub-agent card
-/// it is part of.
-pub(super) fn holders(plan: &[Shown], index: usize) -> Holders {
-    let mut holders = Holders::default();
-    for at in (0..=index.min(plan.len().saturating_sub(1))).rev() {
-        if holders.run.is_none() && plan[at].group.is_some() {
-            holders.run = Some(at);
-        }
-        if holders.card.is_none()
-            && plan[at]
-                .card
-                .as_ref()
-                .is_some_and(|card| card.calls.contains(&index))
-        {
-            holders.card = Some(at);
-        }
-        if plan[at].fold.is_some() {
-            holders.turn = Some(at);
-            break;
-        }
-    }
-    holders
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,6 +567,26 @@ mod tests {
             agents: Vec::new(),
             waits_on_agents: false,
         }))
+    }
+
+    fn todo(status: ChatToolStatus, output: &str) -> ChatEntry {
+        let mut entry = call("other", "", 0, 1);
+        if let ChatEntry::Tool(tool) = &mut entry {
+            tool.id = "todo-1".into();
+            tool.name = Some("todo".into());
+            tool.status = status;
+            tool.output = Some(output.into());
+        }
+        entry
+    }
+
+    fn running() -> ChatEntry {
+        let mut entry = call("execute", "", 0, 1);
+        if let ChatEntry::Tool(tool) = &mut entry {
+            tool.status = ChatToolStatus::Running;
+            tool.ended_ms = None;
+        }
+        entry
     }
 
     fn bodies(plan: &[Shown]) -> Vec<char> {
@@ -584,6 +665,154 @@ mod tests {
     }
 
     #[test]
+    fn status_only_work_makes_no_fold_or_group_and_remains_searchable() {
+        let update = todo(ChatToolStatus::Completed, "- [ ] Patch parser");
+        let entries = [user(), update.clone(), update, reply()];
+        let shown = plan(&entries, false, None, &Unfolded::default());
+        assert_eq!(bodies(&shown), ['s', '-', '-', 's']);
+        assert!(
+            shown
+                .iter()
+                .all(|row| row.fold.is_none() && row.group.is_none())
+        );
+
+        let matches = search::find_matching_rows(&entries, "parser");
+        assert_eq!(matches, [1, 2]);
+        let unfolded = Unfolded {
+            revealed: Some(matches[1]),
+            ..Default::default()
+        };
+        let shown = plan(&entries, false, None, &unfolded);
+        assert_eq!(bodies(&shown), ['s', '-', 's', 's']);
+        assert!(
+            shown
+                .iter()
+                .all(|row| row.fold.is_none() && row.group.is_none())
+        );
+    }
+
+    #[test]
+    fn a_plan_and_bare_activity_do_not_count_or_replace_a_runs_latest_result() {
+        let entries = [
+            user(),
+            call("read", "a", 0, 1),
+            todo(ChatToolStatus::Completed, "[x] Read a"),
+            call("read", "b", 2, 3),
+            todo(ChatToolStatus::Completed, "[x] Read b"),
+            running(),
+        ];
+        let mut unfolded = Unfolded::default();
+        let shown = plan(&entries, true, None, &unfolded);
+        assert_eq!(bodies(&shown), ['s', '-', '-', 'm', '-', '-']);
+        assert_eq!(shown[1].group.as_ref().unwrap().label, "Read 2 files");
+        unfolded.revealed = Some(5);
+        let shown = plan(&entries, true, None, &unfolded);
+        assert_eq!(shown[5].run, Some(1));
+        assert_eq!(bodies(&shown), ['s', 'm', '-', 'm', '-', 'm']);
+        unfolded.revealed = None;
+        unfolded.runs.insert(1);
+        let shown = plan(&entries, true, None, &unfolded);
+        assert_eq!(bodies(&shown), ['s', 'm', 'm', 'm', 'm', 'm']);
+
+        let shown = plan(&entries[..3], true, None, &Unfolded::default());
+        assert_eq!(bodies(&shown), ['s', 's', '-']);
+        assert!(shown[1].group.is_none());
+    }
+
+    #[test]
+    fn reveal_reaches_through_both_folds_without_opening_unrelated_work() {
+        let entries = [
+            user(),
+            call("read", "a", 0, 1),
+            todo(ChatToolStatus::Completed, "[x] Read a"),
+            call("read", "b", 1, 2),
+            reply(),
+            user(),
+            todo(ChatToolStatus::Completed, "[ ] New task"),
+        ];
+        let mut unfolded = Unfolded {
+            revealed: Some(2),
+            ..Default::default()
+        };
+        let shown = plan(&entries, false, None, &unfolded);
+        assert!(shown[1].fold.as_ref().unwrap().open);
+        assert!(shown[1].group.as_ref().unwrap().open);
+        assert_eq!(shown[2].body, Body::Member);
+        assert_eq!(shown[6].body, Body::Hidden);
+
+        unfolded.revealed = Some(6);
+        let shown = plan(&entries, false, None, &unfolded);
+        assert!(!shown[1].fold.as_ref().unwrap().open);
+        assert_eq!(shown[2].body, Body::Hidden);
+        assert_eq!(shown[6].body, Body::Shown);
+    }
+
+    #[test]
+    fn failed_stopped_unparsed_and_permission_bound_calls_survive_both_folds() {
+        let mut failed = call("execute", "", 0, 1);
+        if let ChatEntry::Tool(tool) = &mut failed {
+            tool.status = ChatToolStatus::Failed;
+            tool.waits_on_agents = true;
+        }
+        for (entry, permission) in [
+            (failed, None),
+            (todo(ChatToolStatus::Failed, "[x] Try"), None),
+            (todo(ChatToolStatus::Stopped, "[x] Try"), None),
+            (todo(ChatToolStatus::Completed, "not a checklist"), None),
+            (todo(ChatToolStatus::Completed, "[x] Try"), Some("todo-1")),
+        ] {
+            let entries = [user(), entry, call("read", "a", 1, 2), reply()];
+            let shown = plan(&entries, false, permission, &Unfolded::default());
+            assert_eq!(bodies(&shown), ['s', 'm', '-', 's']);
+            assert!(shown[1].fold.is_none());
+            let group = shown[1].group.as_ref().unwrap();
+            assert_eq!(
+                group.failed,
+                matches!(&entries[1], ChatEntry::Tool(tool) if tool.status == ChatToolStatus::Failed)
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_current_bare_call_is_redundant() {
+        let entries = [running(), user(), running()];
+        assert_eq!(activity_index(&entries[..2]), None);
+        assert_eq!(activity_index(&entries), Some(2));
+        let unfolded = Unfolded::default();
+        assert_eq!(
+            bodies(&plan(&entries, true, None, &unfolded)),
+            ['s', 's', '-']
+        );
+        assert_eq!(plan(&entries, false, None, &unfolded)[2].body, Body::Shown);
+        let decision = Unfolded {
+            decision: true,
+            ..Default::default()
+        };
+        assert_eq!(plan(&entries, true, None, &decision)[2].body, Body::Shown);
+
+        let mut output = running();
+        let mut diff = running();
+        if let ChatEntry::Tool(tool) = &mut output {
+            tool.output = Some("Compiling…".into());
+        }
+        if let ChatEntry::Tool(tool) = &mut diff {
+            tool.diffs.push(compi_protocol::chat::ChatDiff {
+                path: "main.rs".into(),
+                old_text: None,
+                new_text: Some("fn main() {}".into()),
+            });
+        }
+        let entries = [user(), output, diff];
+        let shown = plan(&entries, true, None, &unfolded);
+        assert_eq!(bodies(&shown), ['s', 's', 's']);
+        assert!(shown[1].group.is_none());
+        assert_eq!(
+            plan(&entries[..2], true, None, &unfolded)[1].body,
+            Body::Shown
+        );
+    }
+
+    #[test]
     fn failed_turns_waiting_calls_and_running_agents_stay_in_view() {
         let failed = [
             user(),
@@ -639,11 +868,15 @@ mod tests {
                 open: true
             })
         );
-        assert_eq!(holders(&shown, 4).card, Some(2));
-        // Once all finished, the turn folds; unfolded, the card is closed until opened.
+        // A bound approval must appear on the original tool row, not inside a card.
+        let waiting = plan(&entries, true, Some("task-Running"), &Unfolded::default());
+        assert_eq!(waiting[2].body, Body::Shown);
+        assert!(waiting[2].card.is_none());
+        assert_eq!(waiting[4].card.as_ref().unwrap().calls, [4]);
+
+        // Once all finished, the card stays available but closes until opened.
         entries[2] = task(ChatToolStatus::Completed);
         let mut unfolded = Unfolded::default();
-        unfolded.turns.insert(1);
         let shown = plan(&entries, false, None, &unfolded);
         assert_eq!(shown[2].card.as_ref().map(|card| card.open), Some(false));
         unfolded.cards.insert(2, true);
@@ -696,8 +929,13 @@ mod tests {
         );
         assert_eq!(shown[1].body, Body::Shown);
         assert_eq!(shown[2].body, Body::Hidden);
-        // Live thought stays independent until it finishes.
-        assert_eq!(shown[3].body, Body::Shown);
+        // The status line owns the live thought until it finishes or is requested.
+        assert_eq!(shown[3].body, Body::Hidden);
         assert!(shown[3].thought_chain.is_none());
+        let unfolded = Unfolded {
+            revealed: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(plan(&entries, true, None, &unfolded)[3].body, Body::Shown);
     }
 }

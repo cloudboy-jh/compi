@@ -1247,11 +1247,13 @@ dependencies = [
  "parking_lot",
  "pulldown-cmark",
  "raw-window-handle",
+ "resvg 0.45.1",
  "roxmltree 0.20.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "smallvec",
+ "svgtypes 0.15.3",
  "symphonia",
  "tempfile",
  "toml 0.8.23",
@@ -1264,6 +1266,7 @@ dependencies = [
  "windows 0.62.2",
  "winresource",
  "wry",
+ "xmlparser",
 ]
 
 [[package]]

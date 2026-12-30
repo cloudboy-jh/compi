@@ -136,6 +136,22 @@ pub(super) fn matching_prompts<'a>(entries: &'a [ChatEntry], query: &str) -> Vec
     seen
 }
 
+impl ChatModel {
+    /// Dropping Find restores the reader's own fold choices, including when switching
+    /// straight to prompt recall.
+    fn clear_chat_find(&mut self) -> bool {
+        let Some(find) = self.find.take() else {
+            return false;
+        };
+        if self.unfolded.revealed.is_some() && self.unfolded.revealed == find.active_row() {
+            self.unfolded.revealed = None;
+            self.replan();
+        }
+        self.touch_transcript();
+        true
+    }
+}
+
 impl CompiApp {
     /// Opens (or refocuses) the floating `Ctrl+F` find bar on `chat`.
     pub(super) fn open_chat_find(
@@ -193,8 +209,7 @@ impl CompiApp {
         let Some(model) = self.chat.chats.get_mut(chat) else {
             return;
         };
-        if model.find.take().is_some() {
-            model.touch_transcript();
+        if model.clear_chat_find() {
             let focus = model.composer.focus_handle(cx);
             window.focus(&focus, cx);
         }
@@ -242,44 +257,28 @@ impl CompiApp {
         let Some(model) = self.chat.chats.get_mut(chat) else {
             return;
         };
-        let Some(target) = model.find.as_ref().and_then(ChatFind::active_row) else {
-            model.touch_transcript();
+        let target = model.find.as_ref().and_then(ChatFind::active_row);
+        if model.unfolded.revealed != target {
+            model.unfolded.revealed = target;
+            model.replan();
+        }
+        model.touch_transcript();
+        let Some(target) = target else {
             return;
         };
-        // Unfold outer folded turn first, re-plan so inner runs become visible, then
-        // unfold any inner run or sub-agent card.
-        let mut changed = false;
-        let outer = timeline::holders(&model.plan, target);
-        if let Some(turn) = outer.turn
-            && model.unfolded.turns.insert(turn)
-        {
-            changed = true;
-            model.replan();
-        }
-        let inner = timeline::holders(&model.plan, target);
-        if let Some(run) = inner.run
-            && model.unfolded.runs.insert(run)
-        {
-            changed = true;
-        }
-        if let Some(card) = inner.card
-            && model.unfolded.cards.get(&card) != Some(&true)
-        {
-            model.unfolded.cards.insert(card, true);
-            changed = true;
-        }
-        if changed {
-            model.replan();
-        }
-        // If the match sits inside a chained follower thought, reveal and scroll to its lead.
-        let lead = (0..=target)
-            .rev()
-            .find(|&at| {
-                model
-                    .plan
-                    .get(at)
-                    .and_then(|s| s.thought_chain.as_ref())
+        // A chained thought or sub-agent call is drawn on its lead row.
+        let lead = model
+            .plan
+            .iter()
+            .take(target + 1)
+            .rposition(|row| {
+                row.thought_chain
+                    .as_ref()
                     .is_some_and(|chain| chain.members.contains(&target))
+                    || row
+                        .card
+                        .as_ref()
+                        .is_some_and(|card| card.calls.contains(&target))
             })
             .unwrap_or(target);
         if let Some(row) = Rc::make_mut(&mut model.rows).get_mut(lead) {
@@ -296,7 +295,6 @@ impl CompiApp {
             }
         }
         model.scroller.scroll_to_row(lead);
-        model.touch_transcript();
     }
 
     /// Opens (or toggles) the `Ctrl+R` fuzzy prompt recall popup above the composer.
@@ -309,7 +307,7 @@ impl CompiApp {
         let Some(model) = self.chat.chats.get_mut(chat) else {
             return;
         };
-        model.find = None;
+        model.clear_chat_find();
         model.completion = None;
         if let Some(recall) = &model.recall_popup {
             let handle = recall.input.focus_handle(cx);
@@ -428,6 +426,10 @@ impl CompiApp {
                     .is_some_and(|r| r.input.focus_handle(cx).is_focused(window)),
             )
         });
+        if (in_find || in_recall) && self.dismiss_chat_overlay(&chat, key) {
+            cx.notify();
+            return true;
+        }
         if in_find {
             if opens_find(key) {
                 self.step_chat_find(&chat, true);

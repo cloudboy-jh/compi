@@ -15,7 +15,7 @@ use gpui_component::text::TextViewStyle;
 use gpui_component::theme::Theme;
 use std::cell::RefCell;
 
-mod mermaid;
+pub(super) mod mermaid;
 
 /// An edit is unfolded at first while it changes at most this many lines.
 const SMALL_EDIT_LINES: u32 = 30;
@@ -121,7 +121,14 @@ impl ChatRow {
 
     /// Whether this row is an actively streaming thought (its live rail updates on stream).
     pub(super) fn is_live_thought(&self) -> bool {
-        matches!(self, Self::Thought { ended_ms: None, .. })
+        matches!(
+            self,
+            Self::Thought {
+                ended_ms: None,
+                open: true,
+                ..
+            }
+        )
     }
 
     /// Every Markdown view the row draws: its text, or a tool card's input, output and
@@ -1248,18 +1255,6 @@ impl RowFrame {
     }
 }
 
-/// A row the transcript leaves out: a wait on sub-agents only, unless it failed (their
-/// call and the status line show the same); a wave's end, which its card shows.
-fn hidden(row: &ChatRow) -> bool {
-    match row {
-        ChatRow::Tool { tool, .. } => {
-            tool.tool.waits_on_agents && tool.tool.status != ChatToolStatus::Failed
-        }
-        ChatRow::AgentsFinished => true,
-        _ => false,
-    }
-}
-
 /// Row `index` of `rows` as `plan` shows it: the "Worked" line of a folded turn and
 /// the line of a run of calls when they sit on it, then the entry itself unless folded
 /// away (indented under its run's line); with the gap under it: work in a row (calls
@@ -1276,7 +1271,9 @@ pub(super) fn render_row(
     };
     let unplanned = timeline::Shown::default();
     let shown_at = |at: usize| plan.get(at).unwrap_or(&unplanned);
-    let body_at = |at: usize| shown_at(at).body != timeline::Body::Hidden && !hidden(&rows[at]);
+    let body_at = |at: usize| {
+        shown_at(at).body != timeline::Body::Hidden && !matches!(rows[at], ChatRow::AgentsFinished)
+    };
     let line_at = |at: usize| shown_at(at).fold.is_some() || shown_at(at).group.is_some();
     let shown = shown_at(index);
     let body_shown = body_at(index);
@@ -2080,7 +2077,7 @@ fn render_thought(
     let steps = parse_thought_steps(&combined_raw);
 
     let label = if live {
-        "Thinking…".to_owned()
+        "Thought details".to_owned()
     } else if let Some(chain) = chain {
         if chain.total_ms < 1000 {
             format!("Thought · {} parts", chain.members.len())
@@ -2095,9 +2092,7 @@ fn render_thought(
         }
     };
 
-    // Live thoughts stream their vertical step rail open automatically; finished thoughts
-    // follow the user's disclosure state.
-    let show_body = live || open;
+    let show_body = open;
     let show_rail = (live && !steps.is_empty()) || steps.len() > 1 || chain.is_some();
 
     let brain_glyph = if live {
@@ -2137,16 +2132,14 @@ fn render_thought(
         .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
         .text_color(if live { fg } else { muted })
         .child(div().flex_none().child(brain_glyph))
-        .when(!live, |row| {
-            row.child(controls::glyph(
-                if open {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                },
-                muted,
-            ))
-        })
+        .child(controls::glyph(
+            if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            },
+            muted,
+        ))
         .child(div().min_w_0().truncate().child(label))
         .when(has_copy, |row| {
             row.child(
@@ -2252,9 +2245,7 @@ fn render_thought(
                 .flex_col()
                 .gap_1p5()
                 .when_some(
-                    (!live)
-                        .then(|| frame.disclosure_opacity(Disclosure::RowBody(index)))
-                        .flatten(),
+                    frame.disclosure_opacity(Disclosure::RowBody(index)),
                     |body, alpha| body.opacity(alpha),
                 )
                 .children(rail_items)
@@ -2266,9 +2257,7 @@ fn render_thought(
                 .border_l_1()
                 .border_color(color(frame.colors.line_subtle()))
                 .when_some(
-                    (!live)
-                        .then(|| frame.disclosure_opacity(Disclosure::RowBody(index)))
-                        .flatten(),
+                    frame.disclosure_opacity(Disclosure::RowBody(index)),
                     |body, alpha| body.opacity(alpha),
                 )
                 .child(chat_text(text, frame.colors.muted, frame))
@@ -2358,18 +2347,13 @@ fn first_line(text: &str) -> SharedString {
 /// from: the thought being written or the call still running, whichever began last since
 /// the turn's prompt; `None` while neither is.
 pub(super) fn live_activity(entries: &[ChatEntry], folder: &str) -> Option<(usize, String)> {
-    entries
-        .iter()
-        .enumerate()
-        .rev()
-        .take_while(|(_, entry)| !matches!(entry, ChatEntry::User { .. }))
-        .find_map(|(index, entry)| match entry {
-            ChatEntry::Thought { ended_ms: None, .. } => Some((index, "Thinking…".to_owned())),
-            ChatEntry::Tool(tool) if tool.status.is_open() => {
-                Some((index, tool_activity(tool, folder)))
-            }
-            _ => None,
-        })
+    let index = timeline::activity_index(entries)?;
+    let activity = match &entries[index] {
+        ChatEntry::Thought { .. } => "Thinking…".to_owned(),
+        ChatEntry::Tool(tool) => tool_activity(tool, folder),
+        _ => return None,
+    };
+    Some((index, activity))
 }
 
 /// A running call as the status line says it: "Running cargo test", "Editing src/a.rs".

@@ -2704,6 +2704,7 @@ impl CompiApp {
                         }
                         self.sidebar_mutation_finished(Some(&receipt), cx);
                         self.draft_mutation_finished(Some(&receipt), cx);
+                        self.worktree_close_finished(Some(&receipt.mutation_id), cx);
                     }
                     Err(error) => {
                         self.global_error = Some(error);
@@ -2712,6 +2713,7 @@ impl CompiApp {
                         self.remote_split_finished(None);
                         self.sidebar_mutation_finished(None, cx);
                         self.draft_mutation_finished(None, cx);
+                        self.worktree_close_finished(None, cx);
                         // The pane stays: the keyboard returns to it with the old layout.
                         if let Some(pane) = closing_focus {
                             self.focus_pane(pane);

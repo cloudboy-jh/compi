@@ -1,11 +1,230 @@
-//! Compact docked plan / todo checklist strip above the chat composer.
+//! The checklist in the chat status line. Its clock belongs to the chat, not a frame.
 //!
 //! Reads the most recent plan or todo tool entry across harnesses (OMP `todo`, Codex
 //! `update_plan`, OpenCode `todowrite`, Claude `TodoWrite`) without any protocol changes.
 use super::*;
-use compi_protocol::chat::{ChatEntry, ChatTool};
+use compi_protocol::chat::{ChatEntry, ChatTool, ChatToolStatus};
+use gpui::AnimationExt as _;
 
-/// One item in the docked plan strip.
+const HIDE_AFTER: Duration = Duration::from_secs(120);
+
+#[derive(Default)]
+pub(super) struct PlanStrip {
+    pub(super) plan: Option<PlanSummary>,
+    pub(super) open: bool,
+    dismissed: bool,
+    expired_while_open: bool,
+    hide_task: Option<gpui::Task<()>>,
+    pub(super) scroll: ScrollHandle,
+    ring: Option<motion::Tween>,
+    popup: Option<motion::Tween>,
+    fade: Option<motion::Tween>,
+    fresh: Vec<usize>,
+    changed_at: Option<Instant>,
+}
+
+pub(super) fn changes_plan(event: &ChatWatchEvent, state: Option<&ChatState>) -> bool {
+    let plan = |entry: &ChatEntry| matches!(entry, ChatEntry::Tool(t) if is_plan_tool(t));
+    match event {
+        ChatWatchEvent::Watching(_) | ChatWatchEvent::Changed(ChatEvent::Reset { .. }) => true,
+        ChatWatchEvent::Changed(ChatEvent::Entry { entry }) => plan(entry),
+        ChatWatchEvent::Changed(ChatEvent::Replace { index, entry }) => {
+            plan(entry) || state.and_then(|s| s.entries.get(*index)).is_some_and(plan)
+        }
+        _ => false,
+    }
+}
+
+fn transition(from: f32, to: f32, duration: Duration) -> motion::Tween {
+    let mut tween = motion::Tween::new(from, duration, motion::ease_out_cubic);
+    tween.start(from, to);
+    tween
+}
+
+fn value(tween: Option<motion::Tween>, rest: f32, now: Instant) -> f32 {
+    if motion::reduced() {
+        return rest;
+    }
+    tween.map_or(rest, |t| t.value_at(now))
+}
+
+impl PlanStrip {
+    pub(super) fn refresh(
+        &mut self,
+        entries: &[ChatEntry],
+        chat: &Arc<str>,
+        cx: &mut Context<CompiApp>,
+    ) {
+        let Some(delay) = self.update(extract_latest_plan(entries), now_ms()) else {
+            return;
+        };
+        let chat = chat.clone();
+        self.hide_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update(cx, |this, cx| {
+                if let Some(model) = this.chat.chats.get_mut(&*chat) {
+                    model.plan_strip.expire();
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn update(&mut self, plan: Option<PlanSummary>, now_ms: u64) -> Option<Duration> {
+        let old = std::mem::replace(&mut self.plan, plan);
+        if old.as_ref().map(|p| p.signature) == self.plan.as_ref().map(|p| p.signature) {
+            return None;
+        }
+        // Dropping the old task cancels its pending wake-up, even across a plan revision.
+        self.hide_task = None;
+        self.fade = None;
+        self.expired_while_open = false;
+        self.fresh.clear();
+        self.changed_at = None;
+        let was_hidden = std::mem::take(&mut self.dismissed);
+        let Some(plan) = &self.plan else {
+            *self = Self::default();
+            return None;
+        };
+        let now = Instant::now();
+        let fraction = plan.fraction();
+        let from = old
+            .as_ref()
+            .filter(|_| !was_hidden)
+            .map_or(fraction, |old| value(self.ring, old.fraction(), now));
+        self.ring = Some(transition(
+            from,
+            fraction,
+            motion::layout().mul_f32(5. / 3.),
+        ));
+        if self.open
+            && !motion::reduced()
+            && let Some(old) = &old
+        {
+            for (index, item) in plan.items.iter().enumerate() {
+                if item.status == PlanItemStatus::Done
+                    && old.items.get(index).is_some_and(|prev| {
+                        prev.status != PlanItemStatus::Done
+                            && prev.text == item.text
+                            && prev.phase == item.phase
+                    })
+                {
+                    self.fresh.push(index);
+                }
+            }
+            self.changed_at = Some(now);
+        }
+        if !plan.all_done() {
+            return None;
+        }
+        let age = Duration::from_millis(now_ms.saturating_sub(plan.ended_ms.unwrap_or(now_ms)));
+        if age >= HIDE_AFTER {
+            // A restored, already expired list must not flash on screen.
+            self.dismissed = !self.open;
+            self.expired_while_open = self.open;
+            return None;
+        }
+        Some(HIDE_AFTER - age)
+    }
+
+    fn expire(&mut self) {
+        self.hide_task = None;
+        if self.open {
+            self.expired_while_open = true;
+        } else {
+            self.dismiss();
+        }
+    }
+
+    fn dismiss(&mut self) {
+        self.hide_task = None;
+        self.expired_while_open = false;
+        self.close();
+        self.dismissed = true;
+        self.fade = Some(transition(1., 0., motion::overlay_in()));
+    }
+
+    pub(super) fn close(&mut self) -> bool {
+        if !std::mem::take(&mut self.open) {
+            return false;
+        }
+        self.popup = Some(transition(
+            value(self.popup, 1., Instant::now()),
+            0.,
+            motion::overlay_out(),
+        ));
+        if std::mem::take(&mut self.expired_while_open) {
+            self.dismissed = true;
+            self.fade = Some(transition(1., 0., motion::overlay_in()));
+        }
+        true
+    }
+
+    fn toggle(&mut self) -> bool {
+        if self.close() {
+            return true;
+        }
+        let Some(plan) = &self.plan else { return false };
+        self.open = true;
+        self.dismissed = false;
+        self.fade = None;
+        self.popup = Some(transition(
+            value(self.popup, 0., Instant::now()),
+            1.,
+            motion::current().panel_in,
+        ));
+        self.scroll = ScrollHandle::new();
+        let mut phase = None;
+        let mut row = 0;
+        let active = plan
+            .items
+            .iter()
+            .position(|item| item.status == PlanItemStatus::InProgress)
+            .or_else(|| {
+                plan.items
+                    .iter()
+                    .position(|item| item.status == PlanItemStatus::Pending)
+            });
+        for (index, item) in plan.items.iter().enumerate() {
+            if item.phase.is_some() && phase != item.phase.as_deref() {
+                row += 1;
+                phase = item.phase.as_deref();
+            }
+            if active == Some(index) {
+                self.scroll.scroll_to_item(row);
+                break;
+            }
+            row += 1;
+        }
+        true
+    }
+
+    pub(super) fn opacity(&self, now: Instant) -> f32 {
+        value(self.fade, if self.dismissed { 0. } else { 1. }, now)
+    }
+
+    pub(super) fn popup_progress(&self, now: Instant) -> f32 {
+        value(self.popup, if self.open { 1. } else { 0. }, now)
+    }
+
+    pub(super) fn moving(&self, now: Instant) -> bool {
+        !motion::reduced()
+            && ([self.ring, self.popup, self.fade]
+                .into_iter()
+                .flatten()
+                .any(|t| !t.finished(now))
+                || self.changed_at.is_some_and(|at| {
+                    !self.fresh.is_empty() && now.duration_since(at) < motion::layout()
+                }))
+    }
+
+    pub(super) fn progress(&self, plan: &PlanSummary, now: Instant) -> f32 {
+        value(self.ring, plan.fraction(), now)
+    }
+}
+
+/// One item in the floating checklist.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PlanItem {
     pub(super) text: String,
@@ -26,6 +245,7 @@ pub(super) enum PlanItemStatus {
 pub(super) struct PlanSummary {
     /// Stable key identifying this plan update (tool id + content hash).
     pub(super) signature: u64,
+    ended_ms: Option<u64>,
     pub(super) heading: &'static str,
     pub(super) items: Vec<PlanItem>,
     pub(super) done: usize,
@@ -49,20 +269,38 @@ impl PlanSummary {
 
 /// Whether `tool` represents a plan or todo list from any supported agent harness.
 pub(super) fn is_plan_tool(tool: &ChatTool) -> bool {
-    if let Some(name) = tool.name.as_deref() {
-        let lower = name.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "todo" | "todowrite" | "todo_write" | "update_plan" | "plan"
-        ) {
-            return true;
-        }
-    }
-    if tool.id.starts_with("plan-") || tool.id.starts_with("todo-") {
-        return true;
-    }
-    let title = tool.title.to_ascii_lowercase();
-    title.starts_with("plan ·") || title.starts_with("todos ·") || title == "update the to-do list"
+    tool.name.as_deref().is_some_and(|name| {
+        ["todo", "todowrite", "todo_write", "update_plan", "plan"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n))
+    }) || tool.id.starts_with("plan-")
+        || tool.id.starts_with("todo-")
+        || ["plan ·", "todos ·"].iter().any(|prefix| {
+            tool.title
+                .get(..prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        })
+        || tool.title.eq_ignore_ascii_case("update the to-do list")
+}
+
+fn successful_plan(tool: &ChatTool) -> bool {
+    tool.status == ChatToolStatus::Completed
+        && tool.agents.is_empty()
+        && tool.diffs.is_empty()
+        && is_plan_tool(tool)
+}
+
+/// A successful update with no usable replacement must stay in the transcript.
+pub(super) fn absorbed(tool: &ChatTool) -> bool {
+    successful_plan(tool)
+        && (tool
+            .output
+            .as_deref()
+            .is_some_and(|output| output.lines().any(|line| checkbox(line).is_some()))
+            || tool
+                .input
+                .as_deref()
+                .is_some_and(|input| !parse_plan_json(input).is_empty()))
 }
 
 /// Finds the latest non-empty plan / todo list in `entries`.
@@ -71,7 +309,7 @@ pub(super) fn extract_latest_plan(entries: &[ChatEntry]) -> Option<PlanSummary> 
         let ChatEntry::Tool(tool) = entry else {
             continue;
         };
-        if !is_plan_tool(tool) {
+        if !successful_plan(tool) {
             continue;
         }
         let items = parse_tool_plan(tool);
@@ -108,6 +346,7 @@ pub(super) fn extract_latest_plan(entries: &[ChatEntry]) -> Option<PlanSummary> 
         let signature = plan_signature(&tool.id, &items);
         return Some(PlanSummary {
             signature,
+            ended_ms: tool.ended_ms,
             heading,
             items,
             done,
@@ -124,6 +363,7 @@ fn plan_signature(tool_id: &str, items: &[PlanItem]) -> u64 {
     tool_id.hash(&mut hasher);
     for item in items {
         item.text.hash(&mut hasher);
+        item.phase.hash(&mut hasher);
         (item.status as u8).hash(&mut hasher);
     }
     hasher.finish()
@@ -156,38 +396,12 @@ fn parse_checkbox_text(text: &str) -> Vec<PlanItem> {
         if trimmed.is_empty() {
             continue;
         }
-        // Strip optional leading list bullet (`- ` or `* `).
-        let after_bullet = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-            .unwrap_or(trimmed);
-
-        if let Some((mark, rest)) = split_checkbox(after_bullet) {
-            let mut body = rest.trim();
-            let mut status = match mark {
-                'x' | 'X' | '✓' => PlanItemStatus::Done,
-                '>' | '~' | '•' => PlanItemStatus::InProgress,
-                '-' => PlanItemStatus::Cancelled,
-                _ => PlanItemStatus::Pending,
-            };
-            if let Some(stripped) = body.strip_suffix("(in progress)") {
-                body = stripped.trim_end();
-                if status == PlanItemStatus::Pending {
-                    status = PlanItemStatus::InProgress;
-                }
-            } else if let Some(stripped) = body.strip_suffix("[in_progress]") {
-                body = stripped.trim_end();
-                if status == PlanItemStatus::Pending {
-                    status = PlanItemStatus::InProgress;
-                }
-            }
-            if !body.is_empty() {
-                items.push(PlanItem {
-                    text: body.to_owned(),
-                    status,
-                    phase: current_phase.clone(),
-                });
-            }
+        if let Some((status, body)) = checkbox(trimmed) {
+            items.push(PlanItem {
+                text: body.to_owned(),
+                status,
+                phase: current_phase.clone(),
+            });
             continue;
         }
 
@@ -205,6 +419,27 @@ fn parse_checkbox_text(text: &str) -> Vec<PlanItem> {
     }
 
     items
+}
+
+fn checkbox(line: &str) -> Option<(PlanItemStatus, &str)> {
+    let line = line.trim();
+    let (mark, text) = split_checkbox(
+        line.strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .unwrap_or(line),
+    )?;
+    let text = text.trim();
+    let current = text
+        .strip_suffix("(in progress)")
+        .or_else(|| text.strip_suffix("[in_progress]"));
+    let status = match mark {
+        'x' | 'X' | '✓' => PlanItemStatus::Done,
+        '-' => PlanItemStatus::Cancelled,
+        ' ' if current.is_none() => PlanItemStatus::Pending,
+        _ => PlanItemStatus::InProgress,
+    };
+    let body = current.unwrap_or(text).trim_end();
+    (!body.is_empty()).then_some((status, body))
 }
 
 fn split_checkbox(line: &str) -> Option<(char, &str)> {
@@ -312,273 +547,194 @@ fn parse_plan_json(input: &str) -> Vec<PlanItem> {
 }
 
 impl CompiApp {
-    /// Toggles the docked plan checklist open or closed for `chat`. Returns `true` if
-    /// the chat currently has a plan strip to toggle.
     pub(super) fn toggle_chat_plan(&mut self, chat: &str) -> bool {
         let Some(model) = self.chat.chats.get_mut(chat) else {
             return false;
         };
-        let Some(state) = model.state.as_ref() else {
+        if model.unfolded.decision || model.figure_preview.is_some() || !model.plan_strip.toggle() {
             return false;
-        };
-        let Some(plan) = extract_latest_plan(&state.entries) else {
-            return false;
-        };
-        if model.plan_dismissed == Some(plan.signature) {
-            model.plan_dismissed = None;
-            model.plan_open = true;
-        } else {
-            model.plan_open = !model.plan_open;
         }
+        model.agents_open = false;
+        model.completion = None;
         true
     }
 
-    /// Renders the compact docked Plan / Tasks strip above the composer when the chat's
-    /// transcript holds an active (or un-dismissed completed) plan.
-    pub(super) fn render_chat_plan_strip(
+    pub(super) fn render_checklist(
         &self,
-        chat: &ChatContent,
-        model: &ChatModel,
-        state: &ChatState,
+        chat: &str,
+        strip: &PlanStrip,
+        plan: &PlanSummary,
+        room: Pixels,
         cx: &Context<Self>,
-    ) -> Option<AnyElement> {
-        let plan = extract_latest_plan(&state.entries)?;
-        if model.plan_dismissed == Some(plan.signature) {
-            return None;
-        }
+    ) -> AnyElement {
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
         let fg = color(modal_text_color(colors.foreground, &colors));
-        let all_done = plan.all_done();
-        let ring_tint = if all_done {
-            color(colors.added)
-        } else {
-            color(colors.accent)
-        };
-        let toggle_id = chat.id.clone();
-        let dismiss_id = chat.id.clone();
-        let sig = plan.signature;
-        let open = model.plan_open;
-        let count_label = format!("{}/{}", plan.done, plan.total);
-        let summary_text = if all_done {
-            "All steps done".to_owned()
-        } else {
-            plan.active.clone().unwrap_or_default()
-        };
-        let has_summary = !summary_text.is_empty();
-
-        let header = div()
-            .id(chat_element_id("chat-plan-header", &chat.id))
-            .w_full()
-            .min_w_0()
-            .h(ui_rems(28.0))
-            .px_2p5()
-            .flex()
-            .items_center()
-            .gap_2()
-            .cursor_pointer()
-            .hover(|style| style.bg(color(colors.surface_hover)))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.toggle_chat_plan(&toggle_id);
-                cx.notify();
-            }))
-            .child(div().flex_none().child(controls::context_ring(
-                plan.fraction(),
-                ring_tint,
-                12.0,
-            )))
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(fg)
-                    .child(plan.heading),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                    .text_color(if all_done { color(colors.added) } else { muted })
-                    .child(count_label),
-            )
-            .when(has_summary, |row| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                        .text_color(muted)
-                        .child("·"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                        .text_color(if all_done { color(colors.added) } else { muted })
-                        .child(summary_text),
-                )
-            })
-            .when(!has_summary, |row| row.child(div().flex_1()))
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE - 1.0))
-                    .text_color(muted.opacity(0.65))
-                    .child(if cfg!(target_os = "macos") {
-                        "⌥P"
-                    } else {
-                        "Alt+P"
-                    }),
-            )
-            .child(div().flex_none().child(controls::glyph(
-                if open {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronUp
-                },
-                muted,
-            )))
-            .when(all_done, |row| {
-                row.child(
-                    icon_button("chat-plan-dismiss", IconName::Close, "Hide finished plan")
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            if let Some(model) = this.chat.chats.get_mut(&dismiss_id) {
-                                model.plan_dismissed = Some(sig);
-                                model.plan_open = false;
-                            }
-                            cx.notify();
-                        })),
-                )
-            });
-
-        let body = open.then(|| {
-            let mut rows = Vec::new();
-            let mut last_phase: Option<&str> = None;
-            for (index, item) in plan.items.iter().enumerate() {
-                if let Some(phase) = item.phase.as_deref()
-                    && last_phase != Some(phase)
-                {
-                    last_phase = Some(phase);
-                    rows.push(
-                        div()
-                            .id(("chat-plan-phase", index))
-                            .pt_1()
-                            .pb_0p5()
-                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE - 1.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(muted)
-                            .child(phase.to_owned())
-                            .into_any_element(),
-                    );
-                }
-                let (glyph, text_col, bold) = match item.status {
-                    PlanItemStatus::Done => (
-                        controls::glyph(IconName::Check, color(colors.added)).into_any_element(),
-                        muted,
-                        false,
-                    ),
-                    PlanItemStatus::InProgress => (
-                        div()
-                            .size(ui_rems(12.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .size(ui_rems(6.0))
-                                    .rounded_full()
-                                    .bg(color(colors.accent)),
-                            )
-                            .into_any_element(),
-                        fg,
-                        true,
-                    ),
-                    PlanItemStatus::Pending => (
-                        div()
-                            .size(ui_rems(12.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .size(ui_rems(5.0))
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(muted.opacity(0.55)),
-                            )
-                            .into_any_element(),
-                        muted,
-                        false,
-                    ),
-                    PlanItemStatus::Cancelled => (
-                        controls::glyph(IconName::Minus, muted.opacity(0.55)).into_any_element(),
-                        muted.opacity(0.55),
-                        false,
-                    ),
-                };
+        let now = Instant::now();
+        let elapsed = strip.changed_at.map(|at| now.duration_since(at));
+        let mut rows = Vec::new();
+        let mut last_phase: Option<&str> = None;
+        for (index, item) in plan.items.iter().enumerate() {
+            if let Some(phase) = item.phase.as_deref()
+                && last_phase != Some(phase)
+            {
+                last_phase = Some(phase);
                 rows.push(
                     div()
-                        .id(("chat-plan-item", index))
-                        .w_full()
-                        .min_w_0()
-                        .py_0p5()
-                        .flex()
-                        .items_start()
-                        .gap_2()
-                        .child(div().flex_none().pt(px(2.0)).child(glyph))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                                .text_color(text_col)
-                                .when(bold, |d| d.font_weight(FontWeight::MEDIUM))
-                                .when(
-                                    matches!(
-                                        item.status,
-                                        PlanItemStatus::Done | PlanItemStatus::Cancelled
-                                    ),
-                                    |d| d.line_through(),
-                                )
-                                .child(item.text.clone()),
-                        )
+                        .id(("chat-plan-phase", index))
+                        .flex_none()
+                        .pt_1()
+                        .pb_0p5()
+                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE - 1.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(muted)
+                        .child(phase.to_owned())
                         .into_any_element(),
                 );
             }
-            div()
-                .id(chat_element_id("chat-plan-body", &chat.id))
-                .w_full()
-                .min_w_0()
-                .max_h(ui_rems(176.0))
-                .overflow_y_scroll()
-                .border_t_1()
-                .border_color(color(colors.line_subtle()))
-                .px_2p5()
-                .py_1p5()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .children(rows)
-        });
-
-        Some(
-            div()
-                .w_full()
-                .max_w(ui_rems(rows::CARD_MAX_WIDTH))
-                .min_w_0()
-                .rounded(ui_rems(RADIUS_CONTROL))
-                .border_1()
-                .border_color(color(colors.line_subtle()))
-                .bg(color(colors.surface))
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .child(header)
-                .children(body)
-                .into_any_element(),
-        )
+            let done = item.status == PlanItemStatus::Done;
+            let fresh = !motion::reduced()
+                && elapsed.is_some_and(|e| e < motion::layout())
+                && strip.fresh.contains(&index);
+            let check = if fresh {
+                motion::ease_out_cubic(
+                    elapsed.unwrap().as_secs_f32() * 1.5 / motion::layout().as_secs_f32(),
+                )
+            } else {
+                1.
+            };
+            let (glyph, text_col, bold) = match item.status {
+                PlanItemStatus::Done => (
+                    div()
+                        .opacity(check)
+                        .child(controls::glyph(IconName::Check, color(colors.added)))
+                        .into_any_element(),
+                    muted,
+                    false,
+                ),
+                PlanItemStatus::InProgress => (
+                    div()
+                        .size(ui_rems(12.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .size(ui_rems(6.0))
+                                .rounded_full()
+                                .bg(color(colors.accent))
+                                .map(|dot| {
+                                    if motion::reduced() {
+                                        dot.into_any_element()
+                                    } else {
+                                        dot.with_animation(
+                                            ("chat-task-pulse", index),
+                                            gpui::Animation::new(Duration::from_millis(1600))
+                                                .repeat()
+                                                .with_easing(gpui::pulsating_between(0.45, 1.)),
+                                            |dot, alpha| dot.opacity(alpha),
+                                        )
+                                        .into_any_element()
+                                    }
+                                }),
+                        )
+                        .into_any_element(),
+                    fg,
+                    true,
+                ),
+                PlanItemStatus::Pending => (
+                    div()
+                        .size(ui_rems(12.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .size(ui_rems(5.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(muted.opacity(0.55)),
+                        )
+                        .into_any_element(),
+                    muted,
+                    false,
+                ),
+                PlanItemStatus::Cancelled => (
+                    controls::glyph(IconName::Minus, muted.opacity(0.55)).into_any_element(),
+                    muted.opacity(0.55),
+                    false,
+                ),
+            };
+            rows.push(
+                div()
+                    .id(("chat-plan-item", index))
+                    .flex_none()
+                    .w_full()
+                    .min_w_0()
+                    .py_0p5()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(div().flex_none().pt(px(2.0)).child(glyph))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                            .text_color(text_col)
+                            .when(bold, |d| d.font_weight(FontWeight::MEDIUM))
+                            .when(done || item.status == PlanItemStatus::Cancelled, |mut d| {
+                                let alpha = if fresh {
+                                    motion::ease_out_cubic(
+                                        elapsed.unwrap().as_secs_f32()
+                                            / motion::layout().as_secs_f32(),
+                                    )
+                                } else {
+                                    1.
+                                };
+                                d.text_style().strikethrough = Some(gpui::StrikethroughStyle {
+                                    thickness: px(1.),
+                                    color: Some(text_col.opacity(alpha)),
+                                });
+                                d
+                            })
+                            .child(item.text.clone()),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let id = chat.to_owned();
+        let sig = plan.signature;
+        div()
+            .id(chat_element_id("chat-plan-body", chat))
+            .max_h(room)
+            .track_scroll(&strip.scroll)
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .px_2p5()
+            .py_1p5()
+            .children(rows)
+            .when(plan.all_done(), |list| {
+                list.child(div().flex_none().flex().justify_end().child(
+                    text_button("chat-plan-dismiss", "Hide finished tasks").on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            if let Some(model) = this.chat.chats.get_mut(&id)
+                                && model
+                                    .plan_strip
+                                    .plan
+                                    .as_ref()
+                                    .is_some_and(|p| p.signature == sig)
+                            {
+                                model.plan_strip.dismiss();
+                                cx.notify();
+                            }
+                        },
+                    )),
+                ))
+            })
+            .into_any_element()
     }
 }
 
@@ -609,6 +765,75 @@ mod tests {
             started_ms: 0,
             ended_ms: None,
         }))
+    }
+
+    fn tasks(output: &str, ended_ms: Option<u64>) -> Option<PlanSummary> {
+        let mut entry = tool("t1", Some("todo"), "Update tasks", None, Some(output));
+        if let ChatEntry::Tool(tool) = &mut entry {
+            tool.ended_ms = ended_ms;
+        }
+        extract_latest_plan(&[entry])
+    }
+
+    #[test]
+    fn finished_tasks_expire_two_minutes_after_completion_even_on_reconnect() {
+        let done = || tasks("[x] Build", Some(1_000));
+        let mut strip = PlanStrip::default();
+        assert_eq!(
+            strip.update(done(), 120_999),
+            Some(Duration::from_millis(1))
+        );
+        assert!(!strip.dismissed);
+        let mut restored = PlanStrip::default();
+        assert_eq!(restored.update(done(), 121_000), None);
+        assert!(restored.dismissed);
+        assert!(restored.toggle());
+        assert!(restored.open && !restored.dismissed);
+        assert_eq!(restored.update(done(), 180_000), None);
+        assert!(restored.open && !restored.dismissed);
+    }
+
+    #[test]
+    fn reading_defers_expiry_and_a_revision_cancels_it() {
+        let mut strip = PlanStrip::default();
+        let done = || tasks("[x] Build", None);
+        assert_eq!(strip.update(done(), 1), Some(Duration::from_secs(120)));
+        assert_eq!(strip.update(done(), 30_000), None);
+        assert!(strip.toggle());
+        strip.expire();
+        assert!(strip.open && !strip.dismissed);
+        strip.close();
+        assert!(strip.dismissed);
+        strip.toggle();
+        strip.expire();
+        assert_eq!(
+            strip.update(tasks("[x] Build\n[>] Test", Some(1)), 200_000),
+            None
+        );
+        strip.close();
+        assert!(!strip.dismissed);
+        assert_eq!(
+            strip.update(done(), 201_000),
+            Some(Duration::from_secs(120))
+        );
+    }
+
+    #[test]
+    fn failed_or_partial_update_never_overwrites_progress() {
+        let good = tool("good", Some("todo"), "", None, Some("[>] Test"));
+        for status in [
+            ChatToolStatus::Failed,
+            ChatToolStatus::Stopped,
+            ChatToolStatus::Running,
+        ] {
+            let mut bad = tool("bad", Some("todo"), "", None, Some("[x] Test"));
+            if let ChatEntry::Tool(t) = &mut bad {
+                t.status = status;
+                assert!(!absorbed(t));
+            }
+            let summary = extract_latest_plan(&[good.clone(), bad]).unwrap();
+            assert_eq!(summary.active.as_deref(), Some("Test"));
+        }
     }
 
     #[test]

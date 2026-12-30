@@ -7,7 +7,6 @@ use compi_protocol::chat::{
     ChatCommand, ChatOption, MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES, MAX_CHAT_PROMPT_BYTES,
 };
 use controls::MenuEntry;
-use gpui::{Animation, AnimationExt};
 
 /// Typing pauses this long before a file search.
 const FILE_SEARCH_DELAY: Duration = Duration::from_millis(150);
@@ -588,6 +587,10 @@ impl CompiApp {
                 }
             }
         };
+        if model.completion.is_some() {
+            model.plan_strip.close();
+            model.agents_open = false;
+        }
         if let Some(query) = search {
             self.search_chat_files(chat, query, cx);
         }
@@ -1072,9 +1075,6 @@ impl CompiApp {
                     ))
                 },
             )
-            .when_some(state.filter(|_| transcript), |footer, state| {
-                footer.child(self.render_chat_status(chat, model, state, cx))
-            })
             .when_some(
                 state.filter(|state| !state.queued.is_empty()),
                 |footer, state| {
@@ -1089,160 +1089,10 @@ impl CompiApp {
                     card,
                 ))
             })
-            .children(state.filter(|_| !draft).and_then(|state| {
-                self.render_chat_plan_strip(chat, model, state, cx)
-                    .map(|card| reveal_overlay(chat_element_id("chat-plan-in", &chat.id), card))
-            }))
+            .when_some(state.filter(|_| !draft && transcript), |footer, state| {
+                footer.child(self.render_chat_status(chat, model, state, cx))
+            })
             .child(self.render_chat_card(chat, model, &frame, draft, cx))
-            .into_any_element()
-    }
-
-    /// The chat's one status line, in a slot that keeps its height whether or not
-    /// anything runs, so the transcript above it never moves: Starting, or what the
-    /// running turn does now (a thought, a call, else Working) with the turn's time, then
-    /// how many sub-agents run (Settings → Agents → Sub-agents in the status line), which
-    /// outlive the turn. A click on a line with sub-agents lists each under it with what it
-    /// does; a click on one unfolds it in the transcript. A new activity fades in, unless
-    /// motion is reduced.
-    fn render_chat_status(
-        &self,
-        chat: &ChatContent,
-        model: &ChatModel,
-        state: &ChatState,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let colors = *self.colors();
-        let rest = modal_text_color(colors.muted, &colors);
-        let muted = color(rest);
-        let lit = colors.foreground;
-        let slot = div()
-            .flex_none()
-            .h(ui_rems(HEIGHT_INLINE))
-            .min_w_0()
-            .flex()
-            .items_center();
-        let running = if self.config.chat_agents_bar {
-            rows::running_agents(&state.entries)
-        } else {
-            Vec::new()
-        };
-        let agents = match running.len() {
-            0 => None,
-            1 => Some("1 sub-agent running".to_owned()),
-            count => Some(format!("{count} sub-agents running")),
-        };
-        let turn: Option<((&'static str, usize), String)> = match &state.status {
-            ChatStatus::Starting => Some((
-                ("chat-status-starting", 0),
-                format!("Starting {}…", chat.harness.name()),
-            )),
-            ChatStatus::Working { since_ms } => {
-                let elapsed = duration_label(now_ms().saturating_sub(*since_ms));
-                Some(match rows::live_activity(&state.entries, &model.folder) {
-                    Some((index, activity)) => (
-                        ("chat-status-entry", index),
-                        format!("{activity} · {elapsed}"),
-                    ),
-                    None => (("chat-status-working", 0), format!("Working · {elapsed}")),
-                })
-            }
-            ChatStatus::Ready | ChatStatus::Failed { .. } => None,
-        };
-        let (key, text) = match (turn, &agents) {
-            (Some((key, text)), Some(agents)) => (key, format!("{text} · {agents}")),
-            (Some(turn), None) => turn,
-            (None, Some(agents)) => (("chat-status-agents", 0), agents.clone()),
-            (None, None) => return slot.into_any_element(),
-        };
-        let open = model.agents_open && agents.is_some();
-        let toggle_id = chat.id.clone();
-        let clickable = agents.is_some();
-        let line = div()
-            .id("chat-status")
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-            .child(div().flex_none().child(controls::spinner(muted)))
-            .child(div().min_w_0().truncate().child(text))
-            .when(clickable, |line| {
-                line.cursor_pointer()
-                    .child(controls::glyph(
-                        if open {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        },
-                        muted,
-                    ))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if let Some(model) = this.chat.chats.get_mut(&toggle_id) {
-                            model.agents_open = !model.agents_open;
-                        }
-                        cx.notify();
-                    }))
-            });
-        // A line that opens the agents' list brightens as the pointer comes over it.
-        let line = div().min_w_0().flex().child(controls::hover_fade(
-            "chat-status-fade",
-            move |fade, _, _| {
-                line.text_color(color(if clickable {
-                    fade.mix(rest, lit, lit)
-                } else {
-                    rest
-                }))
-            },
-        ));
-        let line = if motion::reduced() {
-            line.into_any_element()
-        } else {
-            line.with_animation(
-                key,
-                Animation::new(motion::overlay_in()).with_easing(motion::ease_out_cubic),
-                |line, progress| line.opacity(progress),
-            )
-            .into_any_element()
-        };
-        let listed =
-            running
-                .iter()
-                .enumerate()
-                .filter(|_| open)
-                .map(|(position, &(tool, agent))| {
-                    let mut label = agent.id.clone();
-                    if let Some(doing) = agent.activity.clone().or_else(|| rows::agent_time(agent))
-                    {
-                        label.push_str(": ");
-                        label.push_str(&doing);
-                    }
-                    let (id, agent) = (chat.id.clone(), agent.id.clone());
-                    let on_click = cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.reveal_chat_tool(&id, tool, Some(agent.as_str()));
-                        cx.notify();
-                    });
-                    controls::hover_fade(("chat-status-agent-fade", position), move |fade, _, _| {
-                        div()
-                            .id(("chat-status-agent", position))
-                            .h(ui_rems(HEIGHT_INLINE))
-                            .min_w_0()
-                            .pl_5()
-                            .flex()
-                            .items_center()
-                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                            .text_color(color(fade.mix(rest, lit, lit)))
-                            .cursor_pointer()
-                            .child(div().min_w_0().truncate().child(label))
-                            .on_click(on_click)
-                    })
-                });
-        div()
-            .flex_none()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .child(slot.child(line))
-            .children(listed)
             .into_any_element()
     }
 

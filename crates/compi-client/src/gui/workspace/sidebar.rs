@@ -1771,12 +1771,7 @@ impl CompiApp {
                             }
                             CardAction::RemoveWorktree => {
                                 if let Some(chat) = chat_content.clone() {
-                                    this.remove_worktree_flow(
-                                        chat,
-                                        Some(WorkspaceMutation::RemoveTab { tab_id: id.clone() }),
-                                        false,
-                                        cx,
-                                    );
+                                    this.remove_open_worktree(chat, cx);
                                 }
                             }
                             CardAction::Close => this.close_work(
@@ -2904,8 +2899,7 @@ impl CompiApp {
         }));
         let has_cards = !section.cards.is_empty();
         let folded = section.folded;
-        let count_text = (folded && has_cards).then(|| section.cards.len().to_string());
-        let hover_bg = color(colors.surface_hover);
+        let count = section.cards.len();
         let row_shell = div()
             .id(("sidebar-project", row))
             .relative()
@@ -2977,51 +2971,52 @@ impl CompiApp {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .child(name),
-            )
-            .children(dot)
-            .children(count_text.map(|count| {
-                div()
-                    .flex_none()
-                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                    .font_weight(FontWeight::NORMAL)
-                    .text_color(color(muted))
-                    .child(count)
-            }))
-            .when(has_cards, |header| {
-                header.child(controls::glyph(
-                    if folded {
-                        IconName::ChevronRight
-                    } else {
-                        IconName::ChevronDown
-                    },
-                    color(muted),
-                ))
-            });
+            );
         controls::hover_fade(("sidebar-project-fade", row), move |fade, _, _| {
+            // Swap the summary for actions in flow. The name yields to the actual
+            // button widths, and the menu stays at the same right edge at any scale.
             row_shell
+                .when(fade.hover == 0.0 && has_cards, |header| {
+                    header
+                        .children(dot)
+                        .when(folded, |header| {
+                            header.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(color(muted))
+                                    .child(count.to_string()),
+                            )
+                        })
+                        .child(controls::glyph(
+                            if folded {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            },
+                            color(muted),
+                        ))
+                })
                 .child(
                     div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .right(px(28.0))
+                        .flex_none()
                         .flex()
                         .items_center()
-                        .opacity(fade.hover)
-                        .when(fade.hover == 0.0, |strip| strip.invisible())
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(2.0))
-                                .pl_1()
-                                .rounded(ui_rems(RADIUS_CONTROL))
-                                .bg(hover_bg)
-                                .child(quick_thread)
-                                .child(quick_terminal),
-                        ),
+                        .gap_0p5()
+                        .when(fade.hover > 0.0, |actions| {
+                            actions.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .opacity(fade.hover)
+                                    .child(quick_thread)
+                                    .child(quick_terminal),
+                            )
+                        })
+                        .child(actions_button),
                 )
-                .child(actions_button)
         })
         .into_any_element()
     }
@@ -3227,9 +3222,7 @@ impl CompiApp {
                 colors.foreground
             }))
             .border_1()
-            .border_color(if highlighted {
-                color(colors.accent)
-            } else if selected {
+            .border_color(if selected {
                 color(colors.line())
             } else {
                 gpui::transparent_black()
@@ -3251,6 +3244,9 @@ impl CompiApp {
                 // Inside the edge, which is always drawn.
                 controls::hover_fill("hover", rest, hover, colors.pressed)
                     .rounded(ui_rems(RADIUS_CARD - 1.0))
+            })
+            .when(highlighted, |row| {
+                row.child(controls::keyboard_outline(RADIUS_CARD, cx))
             })
             .cursor_pointer()
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {

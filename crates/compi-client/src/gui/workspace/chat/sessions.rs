@@ -700,8 +700,34 @@ impl CompiApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let open = model.menu == Some(ChatMenu::Header);
-        // The menu reports clicks on its trigger through `on_open_change`.
-        let trigger = icon_button("chat-menu-button", IconName::Ellipsis, "Chat").menu_open(open);
+        // Anchor below the whole header, not the smaller icon inside it.
+        let trigger = div()
+            .h(ui_rems(HEIGHT_TOOLBAR))
+            .flex()
+            .items_center()
+            .child(
+                icon_button("chat-menu-button", IconName::Ellipsis, "Chat actions").menu_open(open),
+            );
+        let entries = if open {
+            Self::chat_menu_entries(chat, model, cx)
+        } else {
+            Vec::new()
+        };
+        let id = chat.id.clone();
+        controls::menu("chat-menu", trigger, open, entries)
+            .anchor(Anchor::TopRight)
+            .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
+                this.set_chat_menu(&id, ChatMenu::Header, *open);
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn chat_menu_entries(
+        chat: &ChatContent,
+        model: &ChatModel,
+        cx: &Context<Self>,
+    ) -> Vec<controls::MenuEntry> {
         let item =
             |label: &'static str,
              act: fn(&mut CompiApp, &str, &mut Window, &mut Context<CompiApp>)| {
@@ -714,25 +740,28 @@ impl CompiApp {
                     }),
                 )
             };
-        let id = chat.id.clone();
-        let mut entries: Vec<controls::MenuEntry> = vec![
+        let mut entries = vec![
             item("New session", |this, chat, window, cx| {
                 this.resume_chat(chat, None, window, cx);
             })
+            .icon(IconName::MessageSquarePlus)
             .into(),
             item("Resume…", |this, chat, window, cx| {
                 this.open_chat_sessions(chat, "", window, cx);
             })
+            .icon(IconName::RotateCcwClock)
             .into(),
             item("Restart", |this, chat, window, cx| {
                 this.set_chat_menu(chat, ChatMenu::Header, false);
                 this.restart_chat(chat, window, cx);
             })
+            .icon(IconName::RotateCw)
             .into(),
             item("Export as Markdown", |this, chat, _, cx| {
                 this.set_chat_menu(chat, ChatMenu::Header, false);
                 this.export_thread(chat, cx);
             })
+            .icon(IconName::FileDown)
             .disabled_because(
                 (!model.state.as_ref().is_some_and(|state| state.thread))
                     .then_some("Nothing to export before the first message"),
@@ -754,6 +783,7 @@ impl CompiApp {
                         cx.notify();
                     }),
                 )
+                .icon(IconName::GitBranch)
                 .into(),
             );
             entries.push(
@@ -761,32 +791,15 @@ impl CompiApp {
                     "Remove worktree…",
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.set_chat_menu(&menu_id_rm, ChatMenu::Header, false);
-                        let close = this.chat_pane(&remove_chat.id).map(|(pane_id, _)| {
-                            let view = this
-                                .workspace
-                                .as_ref()
-                                .and_then(|workspace| content::find_leaf(workspace, &pane_id))
-                                .is_some_and(|leaf| leaf.surface_id().is_some());
-                            if view {
-                                WorkspaceMutation::CloseView { pane_id }
-                            } else {
-                                WorkspaceMutation::RemovePane { pane_id }
-                            }
-                        });
-                        this.remove_worktree_flow(remove_chat.clone(), close, false, cx);
+                        this.remove_open_worktree(remove_chat.clone(), cx);
                         cx.notify();
                     }),
                 )
+                .icon(IconName::Trash)
                 .into(),
             );
         }
-        controls::menu("chat-menu", trigger, open, entries)
-            .anchor(Anchor::TopRight)
-            .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
-                this.set_chat_menu(&id, ChatMenu::Header, *open);
-                cx.notify();
-            }))
-            .into_any_element()
+        entries
     }
 
     /// The session picker over chat `chat`'s pane: a dimmed backdrop, a click on which
