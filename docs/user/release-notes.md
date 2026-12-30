@@ -1,27 +1,33 @@
-# 0.11.0
+# 0.12.0
 
-- Draggable 7-tier Brain thinking slider, composer-anchored model picker, and synced effort rings
-- Live Thinking Rail, docked Plan Strip (`Alt+P`), and color-coded context ring in native chat
-- Message hover Copy/Edit, work-run `+N −M` diff summaries with review modal, `Ctrl+F` chat find, and `Ctrl+R` prompt recall
-- Deeper surface contrast, icon-aligned hover cards and menus, and living sidebar status indicators
-- **Save your work before updating.** The local daemon must restart, ending running shells and chats
+- See what the agent is doing, elapsed time and task progress on one line.
+- Open the checklist with `Alt+P` without moving the conversation. Finished tasks hide after two minutes.
+- Enlarge ASCII drawings, Mermaid diagrams and supported SVGs in chat.
+- Quick Appearance is more compact, with a theme-colored Compi eye and cleaner controls.
+- **Save your work before updating.** Restarting the local daemon ends its running shells and chats.
 
 ## Native chat
 
-- Drag, click, scroll, or use `←`/`→` on the Thinking slider inside the composer-anchored model picker to dial effort from `Off` to `Max` without closing the picker. Both the composer and picker rings match each tier’s theme-adaptive color and glow.
-- Thinking streams as collapsible steps along a live Thinking Rail with chained sibling durations and hover Copy. Hover user messages to Copy or Edit back into the composer, and hover assistant replies to Copy or view turn duration.
-- Folded work runs show `+N −M` change pills that preview touched files on hover and open a multi-file diff modal on click.
-- Press `Alt+P` to toggle the docked Plan Strip above the composer, `Ctrl+F` (`Cmd+F` on Mac) to search the conversation and auto-open matching folded rows, or `Ctrl+R` to fuzzy-search prior prompts. Scrolled-up chats show a live `"N new"` jump pill.
+- Click the current activity to inspect a thought or running tool. Successful task updates appear in the checklist instead of repeating in the conversation. Find still searches the original calls. Failures, approvals, questions and running sub-agents stay visible.
+- Click progress or press `Alt+P` (`Option+P` on macOS) to open the floating checklist. Press Escape or click outside to close it without stopping the agent. Narrow panes keep the progress count visible.
+- If you're reading a completed checklist when its two minutes are up, it stays open until you close it. Use the same shortcut to bring it back.
+- Progress, task completion and checklist transitions respect Smooth, Subtle and Off. Activity labels no longer overlap when updates arrive quickly.
 
-## Workspace & terminals
+## Drawings in replies
 
-- Deeper surface depth ladder between the canvas, panes, and cards, with wider island gutters, refined tabs, and a compact What’s new footer pill.
-- Hover cards for sidebar items, tabs, and chrome buttons display aligned icons and live status pills clear of edges. Project headers reveal hover quick-actions (`+ Thread`, `>_ Terminal`), and menus are tighter with icons throughout.
-- Sidebar status indicators use a mini spinner for running threads, a pulsing ring for threads waiting on you, and soft halos for completed or failed turns, with live activity details on hover.
-- On Windows, ConPTY preserves full 24-bit ANSI colors for PowerShell prompts such as Oh My Posh. Monitor percentage calculations guard against zero totals.
+- Text drawings keep their fixed-width spacing and scroll sideways instead of wrapping.
+- Enlarge diagrams, fit them to the pane, switch to source or copy it. Supported SVG drawings can appear as the reply streams. If a drawing can't be rendered, its source stays available.
+
+## Appearance and workspace
+
+- Change the theme, transparency, opacity and blur in a smaller Appearance panel, globally or for just this window.
+- The titlebar eye glances once on hover and stays still while agents work. Theme previews and Settings → Updates use the same artwork.
+- Clicking controls no longer leaves keyboard outlines behind. Tab navigation keeps its focus indicator.
+- New Thread and New Terminal no longer overlap the project menu on hover. The chat actions menu opens below the header and stays accessible in narrow panes.
+- Removing a worktree closes the correct chat view, pane or tab first, preserving neighboring panes and underlying shells. Removal stops if another thread is still open in that worktree.
 
 ## Updating
 
 - **Save your work first.** Updating restarts the local daemon after you consent, ending its shells and chats. Remote daemons are not restarted.
-- From 0.9.9 or earlier on Windows, if Settings → Updates stops at "Daemon-owned work changed since review", run [Compi 0.11.0 Setup](https://github.com/cloudboy-jh/compi/releases/download/v0.11.0/Compi-0.11.0-Setup.exe) once.
+- From 0.9.9 or earlier on Windows, if Settings → Updates stops at "Daemon-owned work changed since review", run [Compi 0.12.0 Setup](https://github.com/cloudboy-jh/compi/releases/download/v0.12.0/Compi-0.12.0-Setup.exe) once.
 - Windows packages are not publisher-signed. The macOS app may be ad-hoc signed and not notarized. Signed update metadata does not replace operating-system publisher signing.
