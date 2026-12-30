@@ -1081,6 +1081,10 @@ impl CompiApp {
                     footer.child(self.render_chat_queue(chat, state, editing, cx))
                 },
             )
+            .children(state.filter(|_| !draft).and_then(|state| {
+                self.render_chat_plan_strip(chat, model, state, cx)
+                    .map(|card| reveal_overlay(chat_element_id("chat-plan-in", &chat.id), card))
+            }))
             .child(self.render_chat_card(chat, model, &frame, draft, cx))
             .into_any_element()
     }
@@ -2012,7 +2016,8 @@ impl CompiApp {
         });
         let pickers = self.render_chat_models(chat, model, cx);
         let usage = state.and_then(|state| state.usage.as_ref()).map(|usage| {
-            let ratio = if usage.size > 0 {
+            let has_window = usage.size > 0;
+            let ratio = if has_window {
                 (usage.used as f32 / usage.size as f32).clamp(0.0, 1.0)
             } else {
                 0.0
@@ -2023,22 +2028,42 @@ impl CompiApp {
             } else if ratio >= 0.60 {
                 color(colors.modified)
             } else {
-                color(colors.accent)
+                muted
             };
-            let mut label = format!("{percent}%");
+            let mut label = if has_window {
+                format!("{percent}%")
+            } else {
+                token_label(usage.used)
+            };
             if let Some(cost) = usage.cost {
                 label.push_str(" · ");
                 label.push_str(&cost_label(cost, usage.currency.as_deref()));
             }
-            let detail = format!(
-                "{} / {} tokens{}",
-                token_label(usage.used),
-                token_label(usage.size),
-                usage
-                    .cost
-                    .map(|cost| format!(" · {}", cost_label(cost, usage.currency.as_deref())))
-                    .unwrap_or_default(),
-            );
+            let title = if has_window {
+                format!("Context {percent}% used")
+            } else {
+                "Context usage".to_owned()
+            };
+            let detail = if has_window {
+                format!(
+                    "{} / {} tokens{}",
+                    token_label(usage.used),
+                    token_label(usage.size),
+                    usage
+                        .cost
+                        .map(|cost| format!(" · {}", cost_label(cost, usage.currency.as_deref())))
+                        .unwrap_or_default(),
+                )
+            } else {
+                format!(
+                    "{} tokens{}",
+                    token_label(usage.used),
+                    usage
+                        .cost
+                        .map(|cost| format!(" · {}", cost_label(cost, usage.currency.as_deref())))
+                        .unwrap_or_default(),
+                )
+            };
             div()
                 .id("chat-usage")
                 .min_w_0()
@@ -2057,14 +2082,12 @@ impl CompiApp {
                 } else {
                     muted
                 })
-                .child(controls::context_ring(ratio, ring_tint, 12.0))
+                .when(has_window, |row| {
+                    row.child(controls::context_ring(ratio, ring_tint, 12.0))
+                })
                 .child(div().min_w_0().truncate().child(label))
                 .tooltip_show_delay(controls::tooltip_delay())
-                .tooltip(controls::tooltip(
-                    format!("Context {percent}% used"),
-                    Some(detail.into()),
-                    None,
-                ))
+                .tooltip(controls::tooltip(title, Some(detail.into()), None))
         });
         let working = state.is_some_and(ChatState::working);
         let id = chat.id.clone();

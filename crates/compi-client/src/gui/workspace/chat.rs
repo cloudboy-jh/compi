@@ -47,6 +47,7 @@ mod composer_field;
 mod draft;
 mod export;
 mod models;
+mod plan_strip;
 mod rows;
 mod scroller;
 mod sessions;
@@ -487,6 +488,10 @@ struct ChatModel {
     providers_open: bool,
     /// The status line's running sub-agents are listed under it.
     agents_open: bool,
+    /// The docked plan checklist above the composer is expanded.
+    plan_open: bool,
+    /// Signature of a finished plan the reader explicitly hid.
+    plan_dismissed: Option<u64>,
     /// The update the user dismissed; its card stays hidden while the daemon shows it.
     update_seen: Option<compi_protocol::chat::ChatAgentUpdate>,
     /// A draft's column width, from its pane's width as last drawn; zero until then.
@@ -1676,6 +1681,8 @@ impl CompiApp {
             start: Arc::default(),
             providers_open: false,
             agents_open: false,
+            plan_open: false,
+            plan_dismissed: None,
             update_seen: None,
             draft_width: Rc::default(),
             draft_branches_loading: false,
@@ -2756,6 +2763,10 @@ impl CompiApp {
             cx.notify();
             return true;
         }
+        if key.key == "p" && alt_only && self.toggle_chat_plan(&chat) {
+            cx.notify();
+            return true;
+        }
         if modifiers.control || modifiers.alt || modifiers.platform || modifiers.shift {
             return false;
         }
@@ -2875,6 +2886,17 @@ impl CompiApp {
         }
         if models::opens_picker(key) {
             self.open_model_picker(&chat, PickerColumn::Models, window, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if key.key == "p"
+            && key.modifiers.alt
+            && !key.modifiers.control
+            && !key.modifiers.platform
+            && !key.modifiers.shift
+            && self.toggle_chat_plan(&chat)
+        {
             cx.stop_propagation();
             cx.notify();
             return;
