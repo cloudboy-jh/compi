@@ -1119,10 +1119,7 @@ pub(super) fn update_row(
             *sent_ms = *now_sent;
             *ended_ms = *now_ended;
         }
-        (
-            ChatRow::Agent { raw, diagrams, .. },
-            ChatEntry::Agent { text: now_text },
-        ) => {
+        (ChatRow::Agent { raw, diagrams, .. }, ChatEntry::Agent { text: now_text }) => {
             *raw = now_text.clone();
             if !continues(was, now) {
                 *diagrams = Default::default();
@@ -1399,7 +1396,10 @@ pub(super) fn render_row(
             row.child(render_fold_line(index, fold, rows, frame))
         })
         .when_some(shown.group.as_ref(), |row, group| {
-            row.child(fade(render_group_line(index, group, rows, frame), turn_alpha))
+            row.child(fade(
+                render_group_line(index, group, rows, frame),
+                turn_alpha,
+            ))
         })
         .children(body.map(|body| fade(body, body_alpha)))
         .into_any_element()
@@ -1868,9 +1868,11 @@ fn render_user(
                             IconName::Pencil,
                             "Edit in composer",
                         )
-                        .on_click(frame.act(move |this, chat, window, cx| {
-                            this.load_prompt_into_composer(chat, edit_text.clone(), window, cx);
-                        })),
+                        .on_click(frame.act(
+                            move |this, chat, window, cx| {
+                                this.load_prompt_into_composer(chat, edit_text.clone(), window, cx);
+                            },
+                        )),
                     ),
             )
         })
@@ -1923,11 +1925,13 @@ fn render_agent_message(
                                         IconName::Copy,
                                         "Copy reply",
                                     )
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_text.to_string(),
-                                        ));
-                                    }),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_text.to_string(),
+                                            ));
+                                        },
+                                    ),
                                 ),
                         )
                     })
@@ -2045,6 +2049,7 @@ fn clean_thought_title(raw: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_thought(
     index: usize,
     text: &Entity<TextViewState>,
@@ -2182,15 +2187,12 @@ fn render_thought(
                     .items_start()
                     .gap_2()
                     .child(
-                        div()
-                            .flex_none()
-                            .pt(px(6.0))
-                            .child(
-                                div()
-                                    .size(ui_rems(if is_live_step { 5.5 } else { 4.5 }))
-                                    .rounded_full()
-                                    .bg(dot_color),
-                            ),
+                        div().flex_none().pt(px(6.0)).child(
+                            div()
+                                .size(ui_rems(if is_live_step { 5.5 } else { 4.5 }))
+                                .rounded_full()
+                                .bg(dot_color),
+                        ),
                     )
                     .child(
                         div()
@@ -2211,7 +2213,9 @@ fn render_thought(
                                             .min_w_0()
                                             .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                                             .text_color(if is_live_step { fg } else { muted })
-                                            .when(is_live_step, |d| d.font_weight(FontWeight::MEDIUM))
+                                            .when(is_live_step, |d| {
+                                                d.font_weight(FontWeight::MEDIUM)
+                                            })
                                             .child(step.title),
                                     )
                                     .when(step.count > 1, |row| {
@@ -2248,7 +2252,9 @@ fn render_thought(
                 .flex_col()
                 .gap_1p5()
                 .when_some(
-                    (!live).then(|| frame.disclosure_opacity(Disclosure::RowBody(index))).flatten(),
+                    (!live)
+                        .then(|| frame.disclosure_opacity(Disclosure::RowBody(index)))
+                        .flatten(),
                     |body, alpha| body.opacity(alpha),
                 )
                 .children(rail_items)
@@ -2260,7 +2266,9 @@ fn render_thought(
                 .border_l_1()
                 .border_color(color(frame.colors.line_subtle()))
                 .when_some(
-                    (!live).then(|| frame.disclosure_opacity(Disclosure::RowBody(index))).flatten(),
+                    (!live)
+                        .then(|| frame.disclosure_opacity(Disclosure::RowBody(index)))
+                        .flatten(),
                     |body, alpha| body.opacity(alpha),
                 )
                 .child(chat_text(text, frame.colors.muted, frame))
@@ -3953,7 +3961,6 @@ mod tests {
         let entries = [running, user()];
         assert_eq!(live_activity(&entries, "/work"), None);
     }
-
 
     #[test]
     fn thought_rail_parses_bold_steps_strips_still_and_collapses_repeats() {

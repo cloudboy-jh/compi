@@ -2858,9 +2858,7 @@ impl CompiApp {
             .as_ref()
             .and_then(|workspace| self.state.selected_session(workspace))
             .map(|session| session.id.clone());
-        let no_workspace = active_session
-            .is_none()
-            .then_some("Open a workspace first");
+        let no_workspace = active_session.is_none().then_some("Open a workspace first");
         let thread_project = section.project.clone();
         let thread_session = active_session.clone();
         let quick_thread = controls::icon_button(
@@ -3401,8 +3399,7 @@ fn sidebar_card_tooltip_card(
                 !part.is_empty()
                     && !part.eq_ignore_ascii_case(trimmed_title)
                     && !(panes.len() == 1
-                        && badge_label
-                            .is_some_and(|label| part.eq_ignore_ascii_case(label)))
+                        && badge_label.is_some_and(|label| part.eq_ignore_ascii_case(label)))
             })
             .collect();
         if !cleaned.is_empty() {

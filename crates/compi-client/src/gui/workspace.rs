@@ -6406,10 +6406,13 @@ impl CompiApp {
                 ));
             }
             if let Some(detail) = tooltip_detail {
-                let dot = headline.map(|h| {
-                    controls::TooltipIcon::Dot(self.program_state_color(h.state))
-                });
-                for line in detail.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                let dot =
+                    headline.map(|h| controls::TooltipIcon::Dot(self.program_state_color(h.state)));
+                for line in detail
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                {
                     tab_rows.push(controls::TooltipRow::new(dot, line.to_owned()));
                 }
             }
@@ -6565,12 +6568,9 @@ impl CompiApp {
                                     }),
                             )
                             .when(tooltip, |label| {
-                                label
-                                    .tooltip_show_delay(controls::tooltip_delay())
-                                    .tooltip(controls::tooltip_card_below_y(
-                                        CHROME_HEIGHT,
-                                        tab_hover_card,
-                                    ))
+                                label.tooltip_show_delay(controls::tooltip_delay()).tooltip(
+                                    controls::tooltip_card_below_y(CHROME_HEIGHT, tab_hover_card),
+                                )
                             }),
                     )
                     .child(

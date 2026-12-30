@@ -448,7 +448,10 @@ impl CompiApp {
                 cx.notify();
                 return true;
             }
-            if key.key == "f3" && !key.modifiers.control && !key.modifiers.alt && !key.modifiers.platform
+            if key.key == "f3"
+                && !key.modifiers.control
+                && !key.modifiers.alt
+                && !key.modifiers.platform
             {
                 self.step_chat_find(&chat, !key.modifiers.shift);
                 cx.notify();
@@ -543,7 +546,11 @@ impl CompiApp {
             .items_center()
             .gap_1()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().flex_none().child(controls::glyph(IconName::Search, muted)))
+            .child(
+                div()
+                    .flex_none()
+                    .child(controls::glyph(IconName::Search, muted)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -656,12 +663,7 @@ impl CompiApp {
                             if let Some(model) = this.chat.chats.get_mut(&pick_chat) {
                                 model.recall_popup = None;
                             }
-                            this.load_prompt_into_composer(
-                                &pick_chat,
-                                chosen.clone(),
-                                window,
-                                cx,
-                            );
+                            this.load_prompt_into_composer(&pick_chat, chosen.clone(), window, cx);
                             cx.notify();
                         }))
                         .into_any_element()

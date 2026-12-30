@@ -62,9 +62,7 @@ pub(super) fn is_plan_tool(tool: &ChatTool) -> bool {
         return true;
     }
     let title = tool.title.to_ascii_lowercase();
-    title.starts_with("plan ·")
-        || title.starts_with("todos ·")
-        || title == "update the to-do list"
+    title.starts_with("plan ·") || title.starts_with("todos ·") || title == "update the to-do list"
 }
 
 /// Finds the latest non-empty plan / todo list in `entries`.
@@ -401,11 +399,7 @@ impl CompiApp {
                 div()
                     .flex_none()
                     .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                    .text_color(if all_done {
-                        color(colors.added)
-                    } else {
-                        muted
-                    })
+                    .text_color(if all_done { color(colors.added) } else { muted })
                     .child(count_label),
             )
             .when(has_summary, |row| {
@@ -422,11 +416,7 @@ impl CompiApp {
                         .min_w_0()
                         .truncate()
                         .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                        .text_color(if all_done {
-                            color(colors.added)
-                        } else {
-                            muted
-                        })
+                        .text_color(if all_done { color(colors.added) } else { muted })
                         .child(summary_text),
                 )
             })
@@ -661,7 +651,9 @@ mod tests {
             "c1",
             Some("TodoWrite"),
             "Update the to-do list",
-            Some(r#"{"todos":[{"content":"A","status":"completed"},{"content":"B","status":"in_progress"}]}"#),
+            Some(
+                r#"{"todos":[{"content":"A","status":"completed"},{"content":"B","status":"in_progress"}]}"#,
+            ),
             None,
         )];
         let plan = extract_latest_plan(&claude).expect("claude todos");

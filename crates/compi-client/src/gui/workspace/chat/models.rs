@@ -226,9 +226,7 @@ fn place_picker_beside_composer(
     } else {
         card_w.clamp(340.0 * scale, 420.0 * scale).min(max_w)
     };
-    let left = card_x
-        .min(viewport_w - RISE_GAP - width)
-        .max(RISE_GAP);
+    let left = card_x.min(viewport_w - RISE_GAP - width).max(RISE_GAP);
 
     let room_above = (card_y - RISE_GAP - top_safe).max(0.0);
     let room_below = (bottom_safe - (card_bottom + RISE_GAP)).max(0.0);
@@ -245,11 +243,16 @@ fn place_picker_beside_composer(
         (side, room)
     };
 
-    let total_h = want_h.min(room).max(chrome_h + 96.0 * scale).min(bottom_safe - top_safe);
+    let total_h = want_h
+        .min(room)
+        .max(chrome_h + 96.0 * scale)
+        .min(bottom_safe - top_safe);
     let body_height = (total_h - chrome_h).max(96.0 * scale);
     let top = match side {
         PickerSide::Above => (card_y - RISE_GAP - total_h).max(top_safe),
-        PickerSide::Below => (card_bottom + RISE_GAP).min(bottom_safe - total_h).max(top_safe),
+        PickerSide::Below => (card_bottom + RISE_GAP)
+            .min(bottom_safe - total_h)
+            .max(top_safe),
         PickerSide::Over => (card_bottom - RISE_GAP - total_h).max(top_safe),
     };
 
@@ -961,28 +964,31 @@ impl CompiApp {
                     Some("Click or Alt+T to cycle effort".into()),
                     None,
                 ))
-                .child(controls::hover_fade("chat-effort-cycle", move |fade, _, _| {
-                    let fill = fade.mix(controls::CLEAR, colors.surface_hover, colors.pressed);
-                    div()
-                        .id("chat-effort-fade")
-                        .h(ui_rems(HEIGHT_CONTROL))
-                        .px_2()
-                        .rounded(ui_rems(RADIUS_CONTROL))
-                        .bg(color(fill))
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                        .text_color(color(fade.mix(
-                            colors.muted,
-                            colors.foreground,
-                            colors.foreground,
-                        )))
-                        .child(controls::effort_ring_tier(
-                            fraction, tint, 12.0, tier, 0.85, dark,
-                        ))
-                        .child(effort_name.clone())
-                }));
+                .child(controls::hover_fade(
+                    "chat-effort-cycle",
+                    move |fade, _, _| {
+                        let fill = fade.mix(controls::CLEAR, colors.surface_hover, colors.pressed);
+                        div()
+                            .id("chat-effort-fade")
+                            .h(ui_rems(HEIGHT_CONTROL))
+                            .px_2()
+                            .rounded(ui_rems(RADIUS_CONTROL))
+                            .bg(color(fill))
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                            .text_color(color(fade.mix(
+                                colors.muted,
+                                colors.foreground,
+                                colors.foreground,
+                            )))
+                            .child(controls::effort_ring_tier(
+                                fraction, tint, 12.0, tier, 0.85, dark,
+                            ))
+                            .child(effort_name.clone())
+                    },
+                ));
             shown.push(chip.into_any_element());
         }
         if let Some(mode) = mode.filter(|mode| {
@@ -1044,8 +1050,8 @@ impl CompiApp {
             1.0 - motion::ease_out_cubic(t)
         } else {
             let dur = motion::overlay_in().as_secs_f32().max(0.001);
-            let t = (now.saturating_duration_since(picker.opened).as_secs_f32() / dur)
-                .clamp(0.0, 1.0);
+            let t =
+                (now.saturating_duration_since(picker.opened).as_secs_f32() / dur).clamp(0.0, 1.0);
             if t < 1.0 {
                 window.request_animation_frame();
             }
@@ -1107,28 +1113,30 @@ impl CompiApp {
                             cx.notify();
                         }),
                     )
-                    .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
-                        let dragging = this
-                            .chat
-                            .chats
-                            .get(&move_id)
-                            .and_then(|model| model.picker.as_ref())
-                            .is_some_and(|picker| picker.slider_drag.is_some());
-                        if !dragging {
-                            return;
-                        }
-                        if event.pressed_button == Some(MouseButton::Left) {
-                            this.scrub_thinking_slider(
-                                &move_id,
-                                f32::from(event.position.x),
-                                window,
-                                cx,
-                            );
-                        } else {
-                            this.finish_thinking_drag(&move_id);
-                        }
-                        cx.notify();
-                    }))
+                    .on_mouse_move(
+                        cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
+                            let dragging = this
+                                .chat
+                                .chats
+                                .get(&move_id)
+                                .and_then(|model| model.picker.as_ref())
+                                .is_some_and(|picker| picker.slider_drag.is_some());
+                            if !dragging {
+                                return;
+                            }
+                            if event.pressed_button == Some(MouseButton::Left) {
+                                this.scrub_thinking_slider(
+                                    &move_id,
+                                    f32::from(event.position.x),
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                this.finish_thinking_drag(&move_id);
+                            }
+                            cx.notify();
+                        }),
+                    )
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -1153,31 +1161,33 @@ impl CompiApp {
                             .track_focus(&picker.focus)
                             .opacity(progress)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                                if event.keystroke.key == "escape" {
-                                    cx.stop_propagation();
-                                    this.set_chat_menu(&key_id, ChatMenu::Models, false);
-                                    if let Some(model) = this.chat.chats.get(&key_id) {
-                                        window.focus(&model.composer.focus_handle(cx), cx);
+                            .on_key_down(cx.listener(
+                                move |this, event: &KeyDownEvent, window, cx| {
+                                    if event.keystroke.key == "escape" {
+                                        cx.stop_propagation();
+                                        this.set_chat_menu(&key_id, ChatMenu::Models, false);
+                                        if let Some(model) = this.chat.chats.get(&key_id) {
+                                            window.focus(&model.composer.focus_handle(cx), cx);
+                                        }
+                                        cx.notify();
+                                        return;
                                     }
-                                    cx.notify();
-                                    return;
-                                }
-                                let modifiers = &event.keystroke.modifiers;
-                                let types = event.keystroke.key_char.is_some()
-                                    && !modifiers.control
-                                    && !modifiers.alt
-                                    && !modifiers.platform;
-                                if types
-                                    && own.contains_focused(window, cx)
-                                    && !own.is_focused(window)
-                                {
-                                    return;
-                                }
-                                cx.stop_propagation();
-                                let owner = PickerOwner::Chat(key_id.clone());
-                                this.model_picker_key(&owner, &event.keystroke, window, cx);
-                            }))
+                                    let modifiers = &event.keystroke.modifiers;
+                                    let types = event.keystroke.key_char.is_some()
+                                        && !modifiers.control
+                                        && !modifiers.alt
+                                        && !modifiers.platform;
+                                    if types
+                                        && own.contains_focused(window, cx)
+                                        && !own.is_focused(window)
+                                    {
+                                        return;
+                                    }
+                                    cx.stop_propagation();
+                                    let owner = PickerOwner::Chat(key_id.clone());
+                                    this.model_picker_key(&owner, &event.keystroke, window, cx);
+                                },
+                            ))
                             .child(panel),
                     )
                     .into_any_element(),
@@ -1690,6 +1700,7 @@ impl CompiApp {
 
     /// Sets the chat's thinking level to `value` and remembers it for new sessions; keeps
     /// the picker open when clicked directly on the slider (`close == false`).
+    #[allow(clippy::too_many_arguments)]
     fn pick_thinking(
         &mut self,
         chat: &str,
@@ -1794,7 +1805,11 @@ impl CompiApp {
                 .map(|picker| picker.thinking.min(count - 1))
                 .unwrap_or_else(|| current_index(Some(option)).min(count - 1));
             let target = (current as isize + delta).clamp(0, count as isize - 1) as usize;
-            Some((option.id.clone(), option.choices[target].value.clone(), target))
+            Some((
+                option.id.clone(),
+                option.choices[target].value.clone(),
+                target,
+            ))
         });
         if let Some((setting, value, target)) = next {
             self.pick_thinking(chat, setting, value, Some(target), false, window, cx);
@@ -1953,482 +1968,496 @@ impl CompiApp {
                 cx,
             )
         });
-        let thinking_slider = thinking.filter(|option| option.choices.len() >= 2).map(|option| {
-            let count = option.choices.len();
-            let active = if picker.column == PickerColumn::Thinking {
-                picker.thinking.min(count - 1)
-            } else {
-                current_index(Some(option)).min(count - 1)
-            };
-            let dragging = picker.slider_drag.is_some();
-            let active_choice = &option.choices[active];
-            let fraction = effort_fraction(&active_choice.value, option);
-            let detent_pos = active as f32 / (count - 1) as f32;
-            let pos = picker.slider_drag.unwrap_or(detent_pos).clamp(0.0, 1.0);
-            let heat = thinking_heat_tier(fraction);
-            let now = Instant::now();
-            let expand_target =
-                if dragging || picker.slider_hovered || picker.column == PickerColumn::Thinking {
-                    1.0
+        let thinking_slider = thinking
+            .filter(|option| option.choices.len() >= 2)
+            .map(|option| {
+                let count = option.choices.len();
+                let active = if picker.column == PickerColumn::Thinking {
+                    picker.thinking.min(count - 1)
                 } else {
-                    0.0
+                    current_index(Some(option)).min(count - 1)
                 };
-            let (cur_scale, last_scale) = picker.slider_scale.get();
-            let expanded = if motion::reduced() {
-                expand_target
-            } else {
-                let dt = now.saturating_duration_since(last_scale).as_secs_f32().min(0.05);
-                let step = dt / 0.14;
-                let next = if expand_target > cur_scale {
-                    (cur_scale + step).min(expand_target)
+                let dragging = picker.slider_drag.is_some();
+                let active_choice = &option.choices[active];
+                let fraction = effort_fraction(&active_choice.value, option);
+                let detent_pos = active as f32 / (count - 1) as f32;
+                let pos = picker.slider_drag.unwrap_or(detent_pos).clamp(0.0, 1.0);
+                let heat = thinking_heat_tier(fraction);
+                let now = Instant::now();
+                let expand_target =
+                    if dragging || picker.slider_hovered || picker.column == PickerColumn::Thinking
+                    {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                let (cur_scale, last_scale) = picker.slider_scale.get();
+                let expanded = if motion::reduced() {
+                    expand_target
                 } else {
-                    (cur_scale - step).max(expand_target)
+                    let dt = now
+                        .saturating_duration_since(last_scale)
+                        .as_secs_f32()
+                        .min(0.05);
+                    let step = dt / 0.14;
+                    let next = if expand_target > cur_scale {
+                        (cur_scale + step).min(expand_target)
+                    } else {
+                        (cur_scale - step).max(expand_target)
+                    };
+                    if (next - expand_target).abs() > 0.002 && picker.closed.is_none() {
+                        window.request_animation_frame();
+                    }
+                    next
                 };
-                if (next - expand_target).abs() > 0.002 && picker.closed.is_none() {
-                    window.request_animation_frame();
-                }
-                next
-            };
-            picker.slider_scale.set((expanded, now));
-            let eased_scale = motion::ease_out_cubic(expanded);
-            let (base_thumb, base_brain) = thinking_tier_sizes(heat);
-            let thumb_size = base_thumb + 2.0 * eased_scale;
-            let brain_size = base_brain + 1.5 * eased_scale;
+                picker.slider_scale.set((expanded, now));
+                let eased_scale = motion::ease_out_cubic(expanded);
+                let (base_thumb, base_brain) = thinking_tier_sizes(heat);
+                let thumb_size = base_thumb + 2.0 * eased_scale;
+                let brain_size = base_brain + 1.5 * eased_scale;
 
-            let elapsed = picker.opened.elapsed().as_secs_f32();
-            let animate_glow = heat >= 3 && picker.closed.is_none() && !motion::reduced();
-            let breath = if animate_glow {
-                window.request_animation_frame();
-                let period = match heat {
-                    6 => 1.6,
-                    5 => 2.0,
-                    4 => 2.4,
-                    _ => 3.0,
-                };
-                let phase = elapsed * std::f32::consts::TAU / period;
-                0.5 + 0.5 * phase.sin()
-            } else {
-                0.82
-            };
-            // Subtle light shimmer sweep along the bar at Max (static when Motion = Off).
-            let shimmer = (heat >= 6 && animate_glow).then(|| (elapsed / 2.6).fract());
-            // Subtle concentric pulse ring around the Brain circle on XHigh and Max.
-            let pulse_ring = if heat >= 5 {
-                let cycle = if animate_glow {
-                    (elapsed / if heat >= 6 { 1.6 } else { 2.0 }).fract()
+                let elapsed = picker.opened.elapsed().as_secs_f32();
+                let animate_glow = heat >= 3 && picker.closed.is_none() && !motion::reduced();
+                let breath = if animate_glow {
+                    window.request_animation_frame();
+                    let period = match heat {
+                        6 => 1.6,
+                        5 => 2.0,
+                        4 => 2.4,
+                        _ => 3.0,
+                    };
+                    let phase = elapsed * std::f32::consts::TAU / period;
+                    0.5 + 0.5 * phase.sin()
                 } else {
-                    0.35
+                    0.82
                 };
-                Some(cycle)
-            } else {
-                None
-            };
-            let style = thinking_tier_style(heat, breath, &colors);
-            let bounds_cell = picker.slider_bounds.clone();
-            let down_id = chat.id.clone();
-            let wheel_id = chat.id.clone();
-            let hover_id = chat.id.clone();
-            let dark = colors.is_dark();
-            let readout_tint = if heat >= 3 {
-                style.ring_tint
-            } else {
-                color(colors.foreground)
-            };
-            // Subtle detent pips along the center of the 10 px glowing track.
-            let ticks = (1..count.saturating_sub(1)).map(|index| {
-                let tick_pos = index as f32 / (count - 1) as f32;
-                let inside = tick_pos <= pos;
-                div()
-                    .absolute()
-                    .left(gpui::relative(tick_pos))
-                    .ml(px(-1.0))
-                    .top(px(3.0))
-                    .w(px(2.0))
-                    .h(px(2.0))
-                    .rounded_full()
-                    .bg(if inside {
-                        gpui::hsla(0.0, 0.0, 1.0, if dark { 0.34 } else { 0.44 })
+                // Subtle light shimmer sweep along the bar at Max (static when Motion = Off).
+                let shimmer = (heat >= 6 && animate_glow).then(|| (elapsed / 2.6).fract());
+                // Subtle concentric pulse ring around the Brain circle on XHigh and Max.
+                let pulse_ring = if heat >= 5 {
+                    let cycle = if animate_glow {
+                        (elapsed / if heat >= 6 { 1.6 } else { 2.0 }).fract()
                     } else {
-                        color(colors.muted).opacity(0.28)
-                    })
-            });
-            // Clickable stop labels positioned on the exact same `index / (count - 1)`
-            // coordinates as the ticks and fill edge so every label centers under its stop.
-            let stop_labels = option.choices.iter().enumerate().map(|(index, choice)| {
-                let is_active = index == active;
-                let tick_pos = index as f32 / (count - 1) as f32;
-                let (id, setting, value) =
-                    (chat.id.clone(), option.id.clone(), choice.value.clone());
-                let label = short_thinking_stop_label(&choice.name);
-                let active_color = if heat == 0 {
-                    color(colors.foreground)
+                        0.35
+                    };
+                    Some(cycle)
                 } else {
+                    None
+                };
+                let style = thinking_tier_style(heat, breath, &colors);
+                let bounds_cell = picker.slider_bounds.clone();
+                let down_id = chat.id.clone();
+                let wheel_id = chat.id.clone();
+                let hover_id = chat.id.clone();
+                let dark = colors.is_dark();
+                let readout_tint = if heat >= 3 {
                     style.ring_tint
-                };
-                let chip = div()
-                    .id(("chat-thinking-stop", index))
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE - 0.5))
-                    .font_weight(if is_active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if is_active {
-                        active_color
-                    } else {
-                        muted.opacity(0.72)
-                    })
-                    .hover(|el| el.text_color(color(colors.foreground)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        cx.stop_propagation();
-                        this.pick_thinking(
-                            &id,
-                            setting.clone(),
-                            value.clone(),
-                            Some(index),
-                            false,
-                            window,
-                            cx,
-                        );
-                        cx.notify();
-                    }))
-                    .child(label);
-                if index == 0 {
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .flex()
-                        .items_center()
-                        .child(chip)
-                } else if index + 1 == count {
-                    div()
-                        .absolute()
-                        .right_0()
-                        .top_0()
-                        .bottom_0()
-                        .flex()
-                        .items_center()
-                        .child(chip)
                 } else {
+                    color(colors.foreground)
+                };
+                // Subtle detent pips along the center of the 10 px glowing track.
+                let ticks = (1..count.saturating_sub(1)).map(|index| {
+                    let tick_pos = index as f32 / (count - 1) as f32;
+                    let inside = tick_pos <= pos;
                     div()
                         .absolute()
                         .left(gpui::relative(tick_pos))
-                        .top_0()
-                        .bottom_0()
-                        .w_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(chip)
-                }
-            });
-            div()
-                .px_3()
-                .py_2()
-                .border_t_1()
-                .border_color(border)
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                // Compact stacked header: Thinking left, glowing effort readout right.
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(muted)
-                                .child(option.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(readout_tint)
-                                .child(controls::effort_ring_tier(
-                                    fraction,
-                                    style.ring_tint,
-                                    12.0,
-                                    heat,
-                                    breath,
-                                    dark,
-                                ))
-                                .child(active_choice.name.clone()),
-                        ),
-                )
-                // 100% full-width adaptive glowing track + growing circular Brain thumb.
-                .child(
-                    div()
-                        .id("chat-thinking-slider")
-                        .relative()
-                        .w_full()
-                        .h(px(28.0))
-                        .flex()
-                        .items_center()
-                        .cursor_ew_resize()
-                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            if let Some(picker) = this
-                                .chat
-                                .chats
-                                .get_mut(&hover_id)
-                                .and_then(|model| model.picker.as_mut())
-                                && picker.slider_hovered != *hovered
-                            {
-                                picker.slider_hovered = *hovered;
-                                cx.notify();
-                            }
+                        .ml(px(-1.0))
+                        .top(px(3.0))
+                        .w(px(2.0))
+                        .h(px(2.0))
+                        .rounded_full()
+                        .bg(if inside {
+                            gpui::hsla(0.0, 0.0, 1.0, if dark { 0.34 } else { 0.44 })
+                        } else {
+                            color(colors.muted).opacity(0.28)
+                        })
+                });
+                // Clickable stop labels positioned on the exact same `index / (count - 1)`
+                // coordinates as the ticks and fill edge so every label centers under its stop.
+                let stop_labels = option.choices.iter().enumerate().map(|(index, choice)| {
+                    let is_active = index == active;
+                    let tick_pos = index as f32 / (count - 1) as f32;
+                    let (id, setting, value) =
+                        (chat.id.clone(), option.id.clone(), choice.value.clone());
+                    let label = short_thinking_stop_label(&choice.name);
+                    let active_color = if heat == 0 {
+                        color(colors.foreground)
+                    } else {
+                        style.ring_tint
+                    };
+                    let chip = div()
+                        .id(("chat-thinking-stop", index))
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE - 0.5))
+                        .font_weight(if is_active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_active {
+                            active_color
+                        } else {
+                            muted.opacity(0.72)
+                        })
+                        .hover(|el| el.text_color(color(colors.foreground)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.pick_thinking(
+                                &id,
+                                setting.clone(),
+                                value.clone(),
+                                Some(index),
+                                false,
+                                window,
+                                cx,
+                            );
+                            cx.notify();
                         }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.scrub_thinking_slider(
-                                    &down_id,
-                                    f32::from(event.position.x),
-                                    window,
-                                    cx,
-                                );
-                                cx.notify();
-                            }),
-                        )
-                        .on_scroll_wheel(cx.listener(
-                            move |this, event: &ScrollWheelEvent, window, cx| {
-                                cx.stop_propagation();
-                                let delta = match event.delta {
-                                    gpui::ScrollDelta::Lines(lines) => lines.y + lines.x,
-                                    gpui::ScrollDelta::Pixels(pixels) => {
-                                        f32::from(pixels.y) + f32::from(pixels.x)
-                                    }
-                                };
-                                if delta.abs() > 0.01 {
-                                    let step = if delta > 0.0 { 1 } else { -1 };
-                                    this.step_thinking_slider(&wheel_id, step, window, cx);
+                        .child(label);
+                    if index == 0 {
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .flex()
+                            .items_center()
+                            .child(chip)
+                    } else if index + 1 == count {
+                        div()
+                            .absolute()
+                            .right_0()
+                            .top_0()
+                            .bottom_0()
+                            .flex()
+                            .items_center()
+                            .child(chip)
+                    } else {
+                        div()
+                            .absolute()
+                            .left(gpui::relative(tick_pos))
+                            .top_0()
+                            .bottom_0()
+                            .w_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(chip)
+                    }
+                });
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(border)
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    // Compact stacked header: Thinking left, glowing effort readout right.
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(muted)
+                                    .child(option.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(readout_tint)
+                                    .child(controls::effort_ring_tier(
+                                        fraction,
+                                        style.ring_tint,
+                                        12.0,
+                                        heat,
+                                        breath,
+                                        dark,
+                                    ))
+                                    .child(active_choice.name.clone()),
+                            ),
+                    )
+                    // 100% full-width adaptive glowing track + growing circular Brain thumb.
+                    .child(
+                        div()
+                            .id("chat-thinking-slider")
+                            .relative()
+                            .w_full()
+                            .h(px(28.0))
+                            .flex()
+                            .items_center()
+                            .cursor_ew_resize()
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if let Some(picker) = this
+                                    .chat
+                                    .chats
+                                    .get_mut(&hover_id)
+                                    .and_then(|model| model.picker.as_mut())
+                                    && picker.slider_hovered != *hovered
+                                {
+                                    picker.slider_hovered = *hovered;
                                     cx.notify();
                                 }
-                            },
-                        ))
-                        // Measure the full-width bar so pointer X maps cleanly to 0.0..=1.0.
-                        .child(
-                            gpui::canvas(
-                                move |bounds, _, _| {
-                                    bounds_cell.set(Some((
-                                        f32::from(bounds.origin.x),
-                                        f32::from(bounds.size.width),
-                                    )));
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.scrub_thinking_slider(
+                                        &down_id,
+                                        f32::from(event.position.x),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .on_scroll_wheel(cx.listener(
+                                move |this, event: &ScrollWheelEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    let delta = match event.delta {
+                                        gpui::ScrollDelta::Lines(lines) => lines.y + lines.x,
+                                        gpui::ScrollDelta::Pixels(pixels) => {
+                                            f32::from(pixels.y) + f32::from(pixels.x)
+                                        }
+                                    };
+                                    if delta.abs() > 0.01 {
+                                        let step = if delta > 0.0 { 1 } else { -1 };
+                                        this.step_thinking_slider(&wheel_id, step, window, cx);
+                                        cx.notify();
+                                    }
                                 },
-                                |_, _, _, _| {},
+                            ))
+                            // Measure the full-width bar so pointer X maps cleanly to 0.0..=1.0.
+                            .child(
+                                gpui::canvas(
+                                    move |bounds, _, _| {
+                                        bounds_cell.set(Some((
+                                            f32::from(bounds.origin.x),
+                                            f32::from(bounds.size.width),
+                                        )));
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
                             )
-                            .absolute()
-                            .inset_0(),
-                        )
-                        // Unclipped outer bloom radiating around the filled bar.
-                        .when(!style.glow.is_empty() && pos > 0.005, |slider| {
-                            slider.child(
+                            // Unclipped outer bloom radiating around the filled bar.
+                            .when(!style.glow.is_empty() && pos > 0.005, |slider| {
+                                slider.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top(px(9.0))
+                                        .h(px(10.0))
+                                        .w(gpui::relative(pos))
+                                        .rounded_full()
+                                        .shadow(style.glow),
+                                )
+                            })
+                            // Clipped 10 px rounded track well + per-level gradient fill.
+                            .child(
                                 div()
-                                    .absolute()
-                                    .left_0()
-                                    .top(px(9.0))
+                                    .relative()
+                                    .w_full()
                                     .h(px(10.0))
-                                    .w(gpui::relative(pos))
                                     .rounded_full()
-                                    .shadow(style.glow),
-                            )
-                        })
-                        // Clipped 10 px rounded track well + per-level gradient fill.
-                        .child(
-                            div()
-                                .relative()
-                                .w_full()
-                                .h(px(10.0))
-                                .rounded_full()
-                                .overflow_hidden()
-                                .bg(color(crate::color_math::blend_rgb(
-                                    colors.overlay(),
-                                    colors.sunken(),
-                                    0.65,
-                                )))
-                                .border_1()
-                                .border_color(color(colors.line_subtle()))
-                                .when(pos > 0.005, |track| {
-                                    track.child(
-                                        div()
-                                            .relative()
-                                            .h_full()
-                                            .w(gpui::relative(pos))
-                                            .rounded_full()
-                                            .overflow_hidden()
-                                            .bg(linear_gradient(
-                                                90.0,
-                                                linear_color_stop(style.fill_start, 0.0),
-                                                linear_color_stop(style.fill_end, 1.0),
-                                            ))
-                                            // Subtle traveling light glint along the bar on Max.
-                                            .when_some(shimmer, |fill, t| {
-                                                let sweep = -0.20 + 1.40 * t;
-                                                fill.child(
+                                    .overflow_hidden()
+                                    .bg(color(crate::color_math::blend_rgb(
+                                        colors.overlay(),
+                                        colors.sunken(),
+                                        0.65,
+                                    )))
+                                    .border_1()
+                                    .border_color(color(colors.line_subtle()))
+                                    .when(pos > 0.005, |track| {
+                                        track.child(
+                                            div()
+                                                .relative()
+                                                .h_full()
+                                                .w(gpui::relative(pos))
+                                                .rounded_full()
+                                                .overflow_hidden()
+                                                .bg(linear_gradient(
+                                                    90.0,
+                                                    linear_color_stop(style.fill_start, 0.0),
+                                                    linear_color_stop(style.fill_end, 1.0),
+                                                ))
+                                                // Subtle traveling light glint along the bar on Max.
+                                                .when_some(shimmer, |fill, t| {
+                                                    let sweep = -0.20 + 1.40 * t;
+                                                    fill.child(
+                                                        div()
+                                                            .absolute()
+                                                            .top_0()
+                                                            .bottom_0()
+                                                            .left(gpui::relative(sweep))
+                                                            .w(gpui::relative(0.24))
+                                                            .bg(linear_gradient(
+                                                                90.0,
+                                                                linear_color_stop(
+                                                                    gpui::hsla(0.0, 0.0, 1.0, 0.0),
+                                                                    0.0,
+                                                                ),
+                                                                linear_color_stop(
+                                                                    gpui::hsla(
+                                                                        0.0,
+                                                                        0.0,
+                                                                        1.0,
+                                                                        if dark {
+                                                                            0.24
+                                                                        } else {
+                                                                            0.34
+                                                                        },
+                                                                    ),
+                                                                    0.5,
+                                                                ),
+                                                            )),
+                                                    )
+                                                })
+                                                // Crisp 1 px top specular catchlight.
+                                                .child(
                                                     div()
                                                         .absolute()
                                                         .top_0()
-                                                        .bottom_0()
-                                                        .left(gpui::relative(sweep))
-                                                        .w(gpui::relative(0.24))
-                                                        .bg(linear_gradient(
-                                                            90.0,
-                                                            linear_color_stop(
-                                                                gpui::hsla(0.0, 0.0, 1.0, 0.0),
-                                                                0.0,
-                                                            ),
-                                                            linear_color_stop(
-                                                                gpui::hsla(
-                                                                    0.0,
-                                                                    0.0,
-                                                                    1.0,
-                                                                    if dark { 0.24 } else { 0.34 },
-                                                                ),
-                                                                0.5,
-                                                            ),
-                                                        )),
-                                                )
-                                            })
-                                            // Crisp 1 px top specular catchlight.
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .top_0()
-                                                    .left_0()
-                                                    .right_0()
-                                                    .h(px(1.0))
-                                                    .bg(gpui::hsla(0.0, 0.0, 1.0, style.sheen)),
-                                            ),
-                                    )
-                                })
-                                .children(ticks),
-                        )
-                        // Subtle concentric pulsing aura ring around the Brain circle on XHigh / Max.
-                        .when_some(pulse_ring, |slider, cycle| {
-                            let ring_grow = motion::ease_out_cubic(cycle);
-                            let ring_size = thumb_size + 2.0 + ring_grow * if heat >= 6 { 10.0 } else { 7.0 };
-                            let ring_alpha = (1.0 - ring_grow)
-                                * if heat >= 6 { 0.55 } else { 0.38 }
-                                * if dark { 1.0 } else { 0.65 };
-                            slider.child(
-                                div()
-                                    .absolute()
-                                    .top(px((28.0 - ring_size) * 0.5))
-                                    .left(gpui::relative(pos))
-                                    .ml(px(-thumb_size * pos - (ring_size - thumb_size) * 0.5))
-                                    .w(px(ring_size))
-                                    .h(px(ring_size))
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(style.ring_tint.opacity(ring_alpha)),
+                                                        .left_0()
+                                                        .right_0()
+                                                        .h(px(1.0))
+                                                        .bg(gpui::hsla(0.0, 0.0, 1.0, style.sheen)),
+                                                ),
+                                        )
+                                    })
+                                    .children(ticks),
                             )
-                        })
-                        // Progressive Brain circle thumb (16 -> 24 px by level + 2 px hover/drag pop).
-                        .child({
-                            let mut thumb_shadows = vec![
-                                gpui::BoxShadow::new(
-                                    px(0.0),
-                                    px(1.5),
-                                    gpui::hsla(0.0, 0.0, 0.0, if dark { 0.55 } else { 0.18 }),
+                            // Subtle concentric pulsing aura ring around the Brain circle on XHigh / Max.
+                            .when_some(pulse_ring, |slider, cycle| {
+                                let ring_grow = motion::ease_out_cubic(cycle);
+                                let ring_size = thumb_size
+                                    + 2.0
+                                    + ring_grow * if heat >= 6 { 10.0 } else { 7.0 };
+                                let ring_alpha = (1.0 - ring_grow)
+                                    * if heat >= 6 { 0.55 } else { 0.38 }
+                                    * if dark { 1.0 } else { 0.65 };
+                                slider.child(
+                                    div()
+                                        .absolute()
+                                        .top(px((28.0 - ring_size) * 0.5))
+                                        .left(gpui::relative(pos))
+                                        .ml(px(-thumb_size * pos - (ring_size - thumb_size) * 0.5))
+                                        .w(px(ring_size))
+                                        .h(px(ring_size))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(style.ring_tint.opacity(ring_alpha)),
                                 )
-                                .blur_radius(px(5.0)),
-                            ];
-                            if heat >= 3 || (heat > 0 && eased_scale > 0.05) {
-                                let base_halo = match heat {
-                                    0 => 0.0,
-                                    1..=2 => 0.18,
-                                    3 => 0.28,
-                                    4 => 0.38,
-                                    5 => 0.48,
-                                    _ => 0.60,
-                                };
-                                let halo_alpha = (base_halo + 0.22 * eased_scale)
-                                    * (0.78 + 0.22 * breath)
-                                    * if dark { 1.0 } else { 0.60 };
-                                thumb_shadows.push(
+                            })
+                            // Progressive Brain circle thumb (16 -> 24 px by level + 2 px hover/drag pop).
+                            .child({
+                                let mut thumb_shadows = vec![
                                     gpui::BoxShadow::new(
                                         px(0.0),
-                                        px(0.0),
-                                        style.ring_tint.opacity(halo_alpha),
+                                        px(1.5),
+                                        gpui::hsla(0.0, 0.0, 0.0, if dark { 0.55 } else { 0.18 }),
                                     )
-                                    .blur_radius(px(7.0 + heat as f32 * 1.4 + 4.0 * eased_scale)),
-                                );
-                            }
-                            let thumb_bg = if heat == 0 {
-                                color(colors.raised())
-                            } else if heat >= 6 {
-                                color(crate::color_math::blend_rgb(
-                                    colors.overlay(),
-                                    style.tint_rgb,
-                                    if dark { 0.42 } else { 0.24 },
-                                ))
-                            } else {
-                                color(crate::color_math::blend_rgb(
-                                    colors.overlay(),
-                                    style.tint_rgb,
-                                    if dark {
-                                        0.14 + 0.05 * heat as f32
-                                    } else {
-                                        0.08 + 0.03 * heat as f32
-                                    },
-                                ))
-                            };
-                            let brain_tint = if heat == 0 {
-                                color(colors.muted)
-                            } else if heat >= 6 && dark {
-                                gpui::hsla(0.08, 0.25, 0.96, 1.0)
-                            } else {
-                                style.ring_tint
-                            };
-                            div()
-                                .absolute()
-                                .top(px((28.0 - thumb_size) * 0.5))
-                                .left(gpui::relative(pos))
-                                .ml(px(-thumb_size * pos))
-                                .w(px(thumb_size))
-                                .h(px(thumb_size))
-                                .rounded_full()
-                                .bg(thumb_bg)
-                                .border_1()
-                                .border_color(if heat == 0 {
-                                    color(colors.line_strong())
+                                    .blur_radius(px(5.0)),
+                                ];
+                                if heat >= 3 || (heat > 0 && eased_scale > 0.05) {
+                                    let base_halo = match heat {
+                                        0 => 0.0,
+                                        1..=2 => 0.18,
+                                        3 => 0.28,
+                                        4 => 0.38,
+                                        5 => 0.48,
+                                        _ => 0.60,
+                                    };
+                                    let halo_alpha = (base_halo + 0.22 * eased_scale)
+                                        * (0.78 + 0.22 * breath)
+                                        * if dark { 1.0 } else { 0.60 };
+                                    thumb_shadows.push(
+                                        gpui::BoxShadow::new(
+                                            px(0.0),
+                                            px(0.0),
+                                            style.ring_tint.opacity(halo_alpha),
+                                        )
+                                        .blur_radius(px(
+                                            7.0 + heat as f32 * 1.4 + 4.0 * eased_scale,
+                                        )),
+                                    );
+                                }
+                                let thumb_bg = if heat == 0 {
+                                    color(colors.raised())
+                                } else if heat >= 6 {
+                                    color(crate::color_math::blend_rgb(
+                                        colors.overlay(),
+                                        style.tint_rgb,
+                                        if dark { 0.42 } else { 0.24 },
+                                    ))
                                 } else {
-                                    style.ring_tint.opacity(0.72 + 0.28 * eased_scale)
-                                })
-                                .shadow(thumb_shadows)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    svg()
-                                        .path(IconName::Brain.path())
-                                        .size(px(brain_size))
-                                        .text_color(brain_tint),
-                                )
-                        }),
-                )
-                // Quiet clickable stop labels centered directly under each stop.
-                .child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .h(ui_rems(16.0))
-                        .children(stop_labels),
-                )
-        });
+                                    color(crate::color_math::blend_rgb(
+                                        colors.overlay(),
+                                        style.tint_rgb,
+                                        if dark {
+                                            0.14 + 0.05 * heat as f32
+                                        } else {
+                                            0.08 + 0.03 * heat as f32
+                                        },
+                                    ))
+                                };
+                                let brain_tint = if heat == 0 {
+                                    color(colors.muted)
+                                } else if heat >= 6 && dark {
+                                    gpui::hsla(0.08, 0.25, 0.96, 1.0)
+                                } else {
+                                    style.ring_tint
+                                };
+                                div()
+                                    .absolute()
+                                    .top(px((28.0 - thumb_size) * 0.5))
+                                    .left(gpui::relative(pos))
+                                    .ml(px(-thumb_size * pos))
+                                    .w(px(thumb_size))
+                                    .h(px(thumb_size))
+                                    .rounded_full()
+                                    .bg(thumb_bg)
+                                    .border_1()
+                                    .border_color(if heat == 0 {
+                                        color(colors.line_strong())
+                                    } else {
+                                        style.ring_tint.opacity(0.72 + 0.28 * eased_scale)
+                                    })
+                                    .shadow(thumb_shadows)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        svg()
+                                            .path(IconName::Brain.path())
+                                            .size(px(brain_size))
+                                            .text_color(brain_tint),
+                                    )
+                            }),
+                    )
+                    // Quiet clickable stop labels centered directly under each stop.
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(ui_rems(16.0))
+                            .children(stop_labels),
+                    )
+            });
         let modes = mode.map(|option| {
             let segments = option.choices.iter().enumerate().map(|(index, choice)| {
                 let (id, setting, value) =
@@ -2812,9 +2841,8 @@ impl CompiApp {
         let foreground = modal_text_color(colors.foreground, &colors);
         let accent = color(colors.accent);
         let keyboard = picker.column == PickerColumn::Strip;
-        let named = !compact
-            && harness == ChatHarness::Omp
-            && matches!(owner, PickerOwner::Chat(_));
+        let named =
+            !compact && harness == ChatHarness::Omp && matches!(owner, PickerOwner::Chat(_));
         let caption = |text: &'static str| {
             div()
                 .px_2()

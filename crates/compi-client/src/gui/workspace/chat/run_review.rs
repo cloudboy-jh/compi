@@ -73,7 +73,8 @@ pub(super) fn collect_range_diffs<'a>(
         let ChatRow::Tool { tool, .. } = row else {
             continue;
         };
-        for (block_index, (block, edit)) in tool.diffs.iter().zip(tool.tool.diffs.iter()).enumerate()
+        for (block_index, (block, edit)) in
+            tool.diffs.iter().zip(tool.tool.diffs.iter()).enumerate()
         {
             items.push(ReviewDiffItem {
                 row_index,
@@ -235,16 +236,19 @@ impl CompiApp {
                                 .when(active, |d| d.font_weight(FontWeight::MEDIUM))
                                 .child(file_name),
                         )
-                        .when(item.block.label.contains('/') || item.block.label.contains('\\'), |col| {
-                            col.child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE - 1.5))
-                                    .text_color(muted.opacity(0.70))
-                                    .child(item.block.label.clone()),
-                            )
-                        }),
+                        .when(
+                            item.block.label.contains('/') || item.block.label.contains('\\'),
+                            |col| {
+                                col.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE - 1.5))
+                                        .text_color(muted.opacity(0.70))
+                                        .child(item.block.label.clone()),
+                                )
+                            },
+                        ),
                 )
                 .child(
                     div()
@@ -311,12 +315,15 @@ impl CompiApp {
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                if let Some(model) = this.chat.chats.get_mut(&close_scrim_id) {
-                    model.run_review = None;
-                }
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(model) = this.chat.chats.get_mut(&close_scrim_id) {
+                        model.run_review = None;
+                    }
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .id(chat_element_id("chat-run-review-card", &chat.id))
@@ -359,7 +366,8 @@ impl CompiApp {
                                 icon_button("chat-run-review-close", IconName::Close, "Close")
                                     .key("esc")
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        if let Some(model) = this.chat.chats.get_mut(&close_btn_id) {
+                                        if let Some(model) = this.chat.chats.get_mut(&close_btn_id)
+                                        {
                                             model.run_review = None;
                                         }
                                         cx.notify();

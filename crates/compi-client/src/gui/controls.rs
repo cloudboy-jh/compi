@@ -1540,23 +1540,29 @@ pub(super) fn status_indicator(state: ProgramState, tint: gpui::Hsla) -> AnyElem
                         (px(r), a)
                     };
                     if ring_alpha > 0.01 {
-                        window.paint_quad(gpui::outline(
-                            gpui::Bounds::new(
-                                gpui::point(cx_pt - ring_r, cy_pt - ring_r),
-                                gpui::size(ring_r * 2.0, ring_r * 2.0),
-                            ),
-                            tint.opacity(ring_alpha),
-                            gpui::BorderStyle::Solid,
-                        ).corner_radii(ring_r));
+                        window.paint_quad(
+                            gpui::outline(
+                                gpui::Bounds::new(
+                                    gpui::point(cx_pt - ring_r, cy_pt - ring_r),
+                                    gpui::size(ring_r * 2.0, ring_r * 2.0),
+                                ),
+                                tint.opacity(ring_alpha),
+                                gpui::BorderStyle::Solid,
+                            )
+                            .corner_radii(ring_r),
+                        );
                     }
                     let core_r = px(2.75);
-                    window.paint_quad(gpui::fill(
-                        gpui::Bounds::new(
-                            gpui::point(cx_pt - core_r, cy_pt - core_r),
-                            gpui::size(core_r * 2.0, core_r * 2.0),
-                        ),
-                        tint,
-                    ).corner_radii(core_r));
+                    window.paint_quad(
+                        gpui::fill(
+                            gpui::Bounds::new(
+                                gpui::point(cx_pt - core_r, cy_pt - core_r),
+                                gpui::size(core_r * 2.0, core_r * 2.0),
+                            ),
+                            tint,
+                        )
+                        .corner_radii(core_r),
+                    );
                     if !reduced {
                         next_spinner_step(60, window, cx);
                     }
@@ -1960,7 +1966,10 @@ fn tooltip_anchor_point(
     match placement {
         TooltipPlacement::Cursor => {
             if my + 96.0 > vh {
-                (Anchor::BottomLeft, gpui::point(px(mx), px((my - 12.0).max(8.0))))
+                (
+                    Anchor::BottomLeft,
+                    gpui::point(px(mx), px((my - 12.0).max(8.0))),
+                )
             } else {
                 (Anchor::TopLeft, gpui::point(px(mx), px(my + 18.0)))
             }
@@ -4085,12 +4094,18 @@ mod tests {
     fn tooltip_anchors_stay_clear_of_cursor_sidebar_and_tab_bar() {
         let viewport = gpui::size(px(1280.0), px(800.0));
         // Normal hover sits below the pointer and flips above near the bottom edge.
-        let (anchor, pos) =
-            tooltip_anchor_point(TooltipPlacement::Cursor, gpui::point(px(400.0), px(200.0)), viewport);
+        let (anchor, pos) = tooltip_anchor_point(
+            TooltipPlacement::Cursor,
+            gpui::point(px(400.0), px(200.0)),
+            viewport,
+        );
         assert_eq!(anchor, Anchor::TopLeft);
         assert!(f32::from(pos.y) >= 216.0);
-        let (anchor, pos) =
-            tooltip_anchor_point(TooltipPlacement::Cursor, gpui::point(px(400.0), px(760.0)), viewport);
+        let (anchor, pos) = tooltip_anchor_point(
+            TooltipPlacement::Cursor,
+            gpui::point(px(400.0), px(760.0)),
+            viewport,
+        );
         assert_eq!(anchor, Anchor::BottomLeft);
         assert!(f32::from(pos.y) <= 750.0);
         // Sidebar hover clears the sidebar right edge.
