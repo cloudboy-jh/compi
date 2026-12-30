@@ -19,6 +19,8 @@ pub(super) struct Shown {
     /// The card of the turn's sub-agents, drawn in place of this entry, the turn's first
     /// call that started any.
     pub(super) card: Option<AgentCard>,
+    /// Consecutive finished sibling thoughts folded onto the lead thought row.
+    pub(super) thought_chain: Option<ThoughtChain>,
     pub(super) body: Body,
     /// The open folded turn whose work this entry belongs to (its fold line's index).
     pub(super) turn: Option<usize>,
@@ -59,6 +61,15 @@ pub(super) struct GroupLine {
 pub(super) struct AgentCard {
     pub(super) calls: Vec<usize>,
     pub(super) open: bool,
+}
+
+/// Consecutive finished thoughts merged into a single disclosure on the first thought.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ThoughtChain {
+    /// Entry indices in chronological order (lead first).
+    pub(super) members: Vec<usize>,
+    /// Summed thinking duration in milliseconds across the chain.
+    pub(super) total_ms: u64,
 }
 
 /// What the reader unfolded: folded turns and runs, by the entry their line sits on;
@@ -236,6 +247,67 @@ fn plan_turn(
                 shown[at].run = Some(run_start);
             }
         }
+    }
+    chain_finished_thoughts(entries, turn, shown);
+}
+
+/// Chains consecutive visible finished thoughts into one disclosure on the lead thought.
+/// Live thoughts (`ended_ms.is_none()`) remain independent until they finish.
+fn chain_finished_thoughts(entries: &[ChatEntry], turn: Range<usize>, shown: &mut [Shown]) {
+    let mut index = turn.start;
+    while index < turn.end {
+        let Some(lead_ms) = finished_thought_ms(&entries[index]) else {
+            index += 1;
+            continue;
+        };
+        let lead_body = shown[index].body;
+        if lead_body == Body::Hidden {
+            index += 1;
+            continue;
+        }
+        let mut members = vec![index];
+        let mut total_ms = lead_ms;
+        let mut cursor = index + 1;
+        while cursor < turn.end {
+            // Stop if a fold/group/card header sits on this entry.
+            if shown[cursor].fold.is_some()
+                || shown[cursor].group.is_some()
+                || shown[cursor].card.is_some()
+            {
+                break;
+            }
+            if shown[cursor].body == Body::Hidden {
+                cursor += 1;
+                continue;
+            }
+            if shown[cursor].body != lead_body {
+                break;
+            }
+            let Some(took) = finished_thought_ms(&entries[cursor]) else {
+                break;
+            };
+            members.push(cursor);
+            total_ms = total_ms.saturating_add(took);
+            cursor += 1;
+        }
+        if members.len() >= 2 {
+            for &follower in &members[1..] {
+                shown[follower].body = Body::Hidden;
+            }
+            shown[index].thought_chain = Some(ThoughtChain { members, total_ms });
+        }
+        index = cursor;
+    }
+}
+
+fn finished_thought_ms(entry: &ChatEntry) -> Option<u64> {
+    match entry {
+        ChatEntry::Thought {
+            started_ms,
+            ended_ms: Some(ended),
+            ..
+        } => Some(ended.saturating_sub(*started_ms)),
+        _ => None,
     }
 }
 
@@ -592,5 +664,33 @@ mod tests {
             run_label(&calls),
             ("Ran 1 command, edited 1 file and 2 more".to_owned(), "Run")
         );
+    }
+
+    #[test]
+    fn consecutive_finished_thoughts_chain_and_sum_duration() {
+        let thought = |started, ended| ChatEntry::Thought {
+            text: "step".into(),
+            started_ms: started,
+            ended_ms: ended,
+        };
+        let entries = vec![
+            user(),
+            thought(1_000, Some(3_000)),
+            thought(3_000, Some(5_500)),
+            thought(5_500, None),
+        ];
+        let shown = plan(&entries, true, None, &Unfolded::default());
+        assert_eq!(
+            shown[1].thought_chain,
+            Some(ThoughtChain {
+                members: vec![1, 2],
+                total_ms: 4_500,
+            })
+        );
+        assert_eq!(shown[1].body, Body::Shown);
+        assert_eq!(shown[2].body, Body::Hidden);
+        // Live thought stays independent until it finishes.
+        assert_eq!(shown[3].body, Body::Shown);
+        assert!(shown[3].thought_chain.is_none());
     }
 }

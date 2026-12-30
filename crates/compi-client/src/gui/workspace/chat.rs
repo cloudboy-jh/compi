@@ -887,15 +887,23 @@ impl ChatModel {
                 state.entries.push(entry);
             }
             ChatEvent::Text { index, text } => {
-                if let Some(view) = self.rows.get(index).and_then(ChatRow::text_view) {
-                    let motion = stream_motion();
-                    view.update(cx, |view, cx| {
-                        view.set_motion(motion);
-                        view.push_str(&text, cx);
-                    });
-                    self.scroller.remeasure_row(index);
+                let mut live_thought = false;
+                if let Some(row) = Rc::make_mut(&mut self.rows).get_mut(index) {
+                    row.push_raw(&text);
+                    live_thought = row.is_live_thought();
+                    if let Some(view) = row.text_view() {
+                        let motion = stream_motion();
+                        view.update(cx, |view, cx| {
+                            view.set_motion(motion);
+                            view.push_str(&text, cx);
+                        });
+                        self.scroller.remeasure_row(index);
+                    }
                 }
                 state.apply(ChatEvent::Text { index, text });
+                if live_thought {
+                    self.touch_transcript();
+                }
                 // Text that streams in changes no entry's place in a fold.
                 return;
             }

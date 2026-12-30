@@ -71,6 +71,7 @@ impl Mermaid {
                 let Some(ChatRow::Agent {
                     text,
                     diagrams: now,
+                    ..
                 }) = model.rows.get(index)
                 else {
                     return;

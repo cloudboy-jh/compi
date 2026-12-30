@@ -8,7 +8,7 @@ use crate::gui::language_icons::LanguageIcon;
 use crate::gui::workspace::content::{LanguageHint, language_for, language_icon};
 use crate::gui::workspace::diff_view::line_styles;
 use compi_protocol::chat::{ChatAgent, ChatChange, ChatDiff, ChatTool, ChatToolStatus};
-use gpui::{HighlightStyle, StyledText};
+use gpui::{AnimationExt as _, HighlightStyle, StyledText};
 use gpui_component::highlighter::{HighlightTheme, SyntaxHighlighter};
 use gpui_component::input::Rope;
 use gpui_component::text::TextViewStyle;
@@ -51,15 +51,20 @@ const TASK_PREVIEW_CHARS: usize = 240;
 pub(super) enum ChatRow {
     User {
         text: Entity<TextViewState>,
+        raw: String,
         files: Rc<[SharedString]>,
         images: Rc<[SharedString]>,
+        sent_ms: Option<u64>,
+        ended_ms: Option<u64>,
     },
     Agent {
         text: Entity<TextViewState>,
+        raw: String,
         diagrams: mermaid::Diagrams,
     },
     Thought {
         text: Entity<TextViewState>,
+        raw: String,
         started_ms: u64,
         ended_ms: Option<u64>,
         open: bool,
@@ -92,6 +97,31 @@ impl ChatRow {
             | Self::Cancelled
             | Self::Switch(_) => None,
         }
+    }
+
+    /// Appends a streamed chunk to the row's raw Markdown copy.
+    pub(super) fn push_raw(&mut self, chunk: &str) {
+        match self {
+            Self::User { raw, .. } | Self::Agent { raw, .. } | Self::Thought { raw, .. } => {
+                raw.push_str(chunk);
+            }
+            _ => {}
+        }
+    }
+
+    /// Raw Markdown text for User, Agent, or Thought rows.
+    pub(super) fn raw_text(&self) -> Option<&str> {
+        match self {
+            Self::User { raw, .. } | Self::Agent { raw, .. } | Self::Thought { raw, .. } => {
+                Some(raw.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this row is an actively streaming thought (its live rail updates on stream).
+    pub(super) fn is_live_thought(&self) -> bool {
+        matches!(self, Self::Thought { ended_ms: None, .. })
     }
 
     /// Every Markdown view the row draws: its text, or a tool card's input, output and
@@ -935,9 +965,11 @@ pub(super) fn chat_row(entry: &ChatEntry, folder: &str, cx: &mut App) -> ChatRow
             text,
             files,
             images,
-            ..
+            sent_ms,
+            ended_ms,
         } => ChatRow::User {
             text: markdown(text, cx),
+            raw: text.clone(),
             files: files
                 .iter()
                 .map(|file| SharedString::from(relative_to(file, folder)))
@@ -946,9 +978,12 @@ pub(super) fn chat_row(entry: &ChatEntry, folder: &str, cx: &mut App) -> ChatRow
                 .iter()
                 .map(|name| SharedString::from(name.clone()))
                 .collect(),
+            sent_ms: *sent_ms,
+            ended_ms: *ended_ms,
         },
         ChatEntry::Agent { text } => ChatRow::Agent {
             text: markdown(text, cx),
+            raw: text.clone(),
             diagrams: Default::default(),
         },
         ChatEntry::Thought {
@@ -957,6 +992,7 @@ pub(super) fn chat_row(entry: &ChatEntry, folder: &str, cx: &mut App) -> ChatRow
             ended_ms,
         } => ChatRow::Thought {
             text: markdown(text, cx),
+            raw: text.clone(),
             started_ms: *started_ms,
             ended_ms: *ended_ms,
             open: false,
@@ -1039,27 +1075,39 @@ pub(super) fn update_row(
         }
         (
             ChatRow::Thought {
+                raw,
                 started_ms,
                 ended_ms,
                 ..
             },
             ChatEntry::Thought {
+                text: now_text,
                 started_ms: started,
                 ended_ms: ended,
-                ..
             },
         ) => {
+            *raw = now_text.clone();
             *started_ms = *started;
             *ended_ms = *ended;
         }
         (
-            ChatRow::User { files, images, .. },
-            ChatEntry::User {
-                files: now,
-                images: now_images,
+            ChatRow::User {
+                raw,
+                files,
+                images,
+                sent_ms,
+                ended_ms,
                 ..
             },
+            ChatEntry::User {
+                text: now_text,
+                files: now,
+                images: now_images,
+                sent_ms: now_sent,
+                ended_ms: now_ended,
+            },
         ) => {
+            *raw = now_text.clone();
             *files = now
                 .iter()
                 .map(|file| SharedString::from(relative_to(file, folder)))
@@ -1068,8 +1116,14 @@ pub(super) fn update_row(
                 .iter()
                 .map(|name| SharedString::from(name.clone()))
                 .collect();
+            *sent_ms = *now_sent;
+            *ended_ms = *now_ended;
         }
-        (ChatRow::Agent { diagrams, .. }, ChatEntry::Agent { .. }) => {
+        (
+            ChatRow::Agent { raw, diagrams, .. },
+            ChatEntry::Agent { text: now_text },
+        ) => {
+            *raw = now_text.clone();
             if !continues(was, now) {
                 *diagrams = Default::default();
             }
@@ -1251,10 +1305,21 @@ pub(super) fn render_row(
                 .into_any_element(),
             ChatRow::Thought {
                 text,
+                raw,
                 started_ms,
                 ended_ms,
                 open,
-            } => render_thought(index, text, *started_ms, *ended_ms, *open, frame),
+            } => render_thought(
+                index,
+                text,
+                raw,
+                *started_ms,
+                *ended_ms,
+                *open,
+                shown.thought_chain.as_ref(),
+                rows,
+                frame,
+            ),
             ChatRow::Tool { tool, open, .. } => {
                 render_tool(index, tool, open.unwrap_or_else(|| tool.opens()), frame)
             }
@@ -1615,56 +1680,337 @@ fn render_user(
         .into_any_element()
 }
 
+/// One step parsed from a thought block for the vertical thinking rail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ThoughtStep {
+    title: String,
+    body: String,
+    count: usize,
+}
+
+/// Splits thought Markdown into compact rail steps: bold lead paragraphs (`**Title**`)
+/// and Markdown headings open named steps; plain paragraphs use their first line;
+/// leading `"Still "` is stripped and capitalized; identical adjacent steps collapse.
+fn parse_thought_steps(raw: &str) -> Vec<ThoughtStep> {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_fence = false;
+    for line in raw.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+        }
+        if !in_fence && line.trim().is_empty() {
+            if !current.trim().is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+        } else {
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(line);
+        }
+    }
+    if !current.trim().is_empty() {
+        blocks.push(current);
+    }
+
+    let mut steps: Vec<ThoughtStep> = Vec::new();
+    for block in blocks {
+        let trimmed = block.trim();
+        let (raw_title, body) = extract_thought_heading(trimmed);
+        let title = clean_thought_title(raw_title);
+        if title.is_empty() && body.is_empty() {
+            continue;
+        }
+        if let Some(last) = steps.last_mut()
+            && last.title == title
+            && (last.body == body || body.is_empty())
+        {
+            last.count += 1;
+            continue;
+        }
+        steps.push(ThoughtStep {
+            title,
+            body,
+            count: 1,
+        });
+    }
+    steps
+}
+
+fn extract_thought_heading(block: &str) -> (&str, String) {
+    // Bold lead: `**Heading**` or `**Heading**\nbody` or `**Heading** body`
+    if let Some(after_open) = block.strip_prefix("**")
+        && let Some(close) = after_open.find("**")
+    {
+        let heading = after_open[..close].trim();
+        let rest = after_open[close + 2..].trim_start_matches([':', ' ', '\t', '\n']);
+        if !heading.is_empty() {
+            return (heading, rest.trim().to_owned());
+        }
+    }
+    // Markdown heading: `# Heading`
+    if block.starts_with('#') {
+        let mut lines = block.lines();
+        if let Some(first) = lines.next() {
+            let heading = first.trim_start_matches('#').trim();
+            let rest = lines.collect::<Vec<_>>().join("\n");
+            if !heading.is_empty() {
+                return (heading, rest.trim().to_owned());
+            }
+        }
+    }
+    // Plain paragraph: first line (or first sentence) as title, remainder as body.
+    let mut lines = block.lines();
+    let first = lines.next().unwrap_or_default().trim();
+    let rest = lines.collect::<Vec<_>>().join("\n");
+    (first, rest.trim().to_owned())
+}
+
+fn clean_thought_title(raw: &str) -> String {
+    let stripped = raw.strip_prefix("Still ").unwrap_or(raw).trim();
+    let mut chars = stripped.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = first.to_uppercase().to_string();
+            out.push_str(chars.as_str());
+            out
+        }
+        None => String::new(),
+    }
+}
+
 fn render_thought(
     index: usize,
     text: &Entity<TextViewState>,
+    raw: &str,
     started_ms: u64,
     ended_ms: Option<u64>,
     open: bool,
+    chain: Option<&timeline::ThoughtChain>,
+    rows: &[ChatRow],
     frame: &RowFrame,
 ) -> AnyElement {
-    // A thought being written says so; the status line under the transcript times it.
-    let label = match ended_ms.map(|ended| ended.saturating_sub(started_ms)) {
-        // Under a second (a replayed session's thoughts all are) says nothing worth a time.
-        Some(took) if took < 1000 => "Thought".to_owned(),
-        Some(took) => format!("Thought for {}", duration_label(took)),
-        None => "Thinking…".to_owned(),
+    let live = ended_ms.is_none();
+    let muted = frame.muted();
+    let accent = color(frame.colors.accent);
+    let fg = color(modal_text_color(frame.colors.foreground, &frame.colors));
+
+    let combined_raw: String = match chain {
+        Some(chain) => chain
+            .members
+            .iter()
+            .filter_map(|&at| rows.get(at).and_then(ChatRow::raw_text))
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        None => raw.trim().to_owned(),
     };
+    let steps = parse_thought_steps(&combined_raw);
+
+    let label = if live {
+        "Thinking…".to_owned()
+    } else if let Some(chain) = chain {
+        if chain.total_ms < 1000 {
+            format!("Thought · {} parts", chain.members.len())
+        } else {
+            format!("Thought for {}", duration_label(chain.total_ms))
+        }
+    } else {
+        match ended_ms.map(|ended| ended.saturating_sub(started_ms)) {
+            Some(took) if took < 1000 => "Thought".to_owned(),
+            Some(took) => format!("Thought for {}", duration_label(took)),
+            None => "Thinking…".to_owned(),
+        }
+    };
+
+    // Live thoughts stream their vertical step rail open automatically; finished thoughts
+    // follow the user's disclosure state.
+    let show_body = live || open;
+    let show_rail = (live && !steps.is_empty()) || steps.len() > 1 || chain.is_some();
+
+    let brain_glyph = if live {
+        let icon = controls::glyph(IconName::Brain, accent);
+        if super::super::motion::reduced() {
+            icon.into_any_element()
+        } else {
+            div()
+                .flex_none()
+                .child(icon)
+                .with_animation(
+                    ("chat-thought-brain-pulse", index),
+                    gpui::Animation::new(Duration::from_millis(1800))
+                        .repeat()
+                        .with_easing(gpui::pulsating_between(0.45, 1.0)),
+                    |el, alpha| el.opacity(alpha),
+                )
+                .into_any_element()
+        }
+    } else {
+        controls::glyph(IconName::Brain, muted.opacity(0.8)).into_any_element()
+    };
+
+    let copy_text: SharedString = combined_raw.clone().into();
+    let has_copy = !combined_raw.is_empty();
+    let group_name: SharedString = format!("chat-thought-row-{index}").into();
+
+    let header = div()
+        .id(("chat-thought", index))
+        .group(group_name.clone())
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .cursor_pointer()
+        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+        .text_color(if live { fg } else { muted })
+        .child(div().flex_none().child(brain_glyph))
+        .when(!live, |row| {
+            row.child(controls::glyph(
+                if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                },
+                muted,
+            ))
+        })
+        .child(div().min_w_0().truncate().child(label))
+        .when(has_copy, |row| {
+            row.child(
+                div()
+                    .flex_none()
+                    .ml_1()
+                    .opacity(0.0)
+                    .group_hover(group_name.clone(), |style| style.opacity(1.0))
+                    .child(
+                        icon_button(
+                            ("chat-thought-copy", index),
+                            IconName::Copy,
+                            "Copy thoughts",
+                        )
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.to_string()));
+                        }),
+                    ),
+            )
+        })
+        .on_click(frame.act(move |this, chat, _, _| this.toggle_chat_row(chat, index)));
+
+    let body = show_body.then(|| {
+        if show_rail && !steps.is_empty() {
+            let last_step = steps.len().saturating_sub(1);
+            let rail_items = steps.into_iter().enumerate().map(|(si, step)| {
+                let is_live_step = live && si == last_step;
+                let dot_color = if is_live_step {
+                    accent
+                } else {
+                    muted.opacity(0.55)
+                };
+                div()
+                    .id(("chat-thought-step", index * 1024 + si))
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_none()
+                            .pt(px(6.0))
+                            .child(
+                                div()
+                                    .size(ui_rems(if is_live_step { 5.5 } else { 4.5 }))
+                                    .rounded_full()
+                                    .bg(dot_color),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                                            .text_color(if is_live_step { fg } else { muted })
+                                            .when(is_live_step, |d| d.font_weight(FontWeight::MEDIUM))
+                                            .child(step.title),
+                                    )
+                                    .when(step.count > 1, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .px_1()
+                                                .rounded(ui_rems(3.0))
+                                                .bg(color(frame.colors.surface_hover))
+                                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE - 1.0))
+                                                .text_color(muted)
+                                                .child(format!("×{}", step.count)),
+                                        )
+                                    }),
+                            )
+                            .when(!step.body.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                                        .text_color(muted.opacity(0.85))
+                                        .child(step.body),
+                                )
+                            }),
+                    )
+            });
+            div()
+                .ml(ui_rems(6.0))
+                .pl(ui_rems(10.0))
+                .border_l_1()
+                .border_color(color(frame.colors.line_subtle()))
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .when_some(
+                    (!live).then(|| frame.disclosure_opacity(Disclosure::RowBody(index))).flatten(),
+                    |body, alpha| body.opacity(alpha),
+                )
+                .children(rail_items)
+                .into_any_element()
+        } else {
+            div()
+                .ml(ui_rems(6.0))
+                .pl(ui_rems(10.0))
+                .border_l_1()
+                .border_color(color(frame.colors.line_subtle()))
+                .when_some(
+                    (!live).then(|| frame.disclosure_opacity(Disclosure::RowBody(index))).flatten(),
+                    |body, alpha| body.opacity(alpha),
+                )
+                .child(chat_text(text, frame.colors.muted, frame))
+                .into_any_element()
+        }
+    });
+
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap_1()
-        .child(
-            div()
-                .id(("chat-thought", index))
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .cursor_pointer()
-                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                .text_color(frame.muted())
-                .child(controls::glyph(
-                    if open {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    },
-                    frame.muted(),
-                ))
-                .child(label)
-                .on_click(frame.act(move |this, chat, _, _| this.toggle_chat_row(chat, index))),
-        )
-        .when(open, |thought| {
-            thought.child(
-                div()
-                    .pl_4()
-                    .when_some(
-                        frame.disclosure_opacity(Disclosure::RowBody(index)),
-                        |body, alpha| body.opacity(alpha),
-                    )
-                    .child(chat_text(text, frame.colors.muted, frame)),
-            )
-        })
+        .child(header)
+        .children(body)
         .into_any_element()
 }
 
@@ -3301,5 +3647,18 @@ mod tests {
         // An earlier turn's call left open does not speak for this one.
         let entries = [running, user()];
         assert_eq!(live_activity(&entries, "/work"), None);
+    }
+
+    #[test]
+    fn thought_rail_parses_bold_steps_strips_still_and_collapses_repeats() {
+        let md = "**Inspecting layout**\nChecking margins.\n\n**Still checking margins**\n\n**Checking margins**\n\nPlain step line";
+        let steps = parse_thought_steps(md);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].title, "Inspecting layout");
+        assert_eq!(steps[0].body, "Checking margins.");
+        assert_eq!(steps[0].count, 1);
+        assert_eq!(steps[1].title, "Checking margins");
+        assert_eq!(steps[1].count, 2);
+        assert_eq!(steps[2].title, "Plain step line");
     }
 }
