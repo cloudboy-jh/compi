@@ -1297,12 +1297,23 @@ pub(super) fn render_row(
         body_shown.then(|| match row {
             ChatRow::User {
                 text,
+                raw,
                 files,
                 images,
-            } => render_user(text, files, images, frame),
-            ChatRow::Agent { text, diagrams } => chat_text(text, frame.colors.foreground, frame)
-                .markdown_extensions(diagrams.extensions(index, frame))
-                .into_any_element(),
+                ..
+            } => render_user(index, text, raw, files, images, frame),
+            ChatRow::Agent {
+                text,
+                raw,
+                diagrams,
+            } => render_agent_message(
+                index,
+                text,
+                raw,
+                diagrams,
+                turn_duration_for_reply(rows, index),
+                frame,
+            ),
             ChatRow::Thought {
                 text,
                 raw,
@@ -1643,13 +1654,50 @@ fn chip(icon: IconName, label: SharedString, frame_colors: &ThemeColors) -> Div 
         )
 }
 
+/// If `index` is the final assistant reply of a settled turn, returns that turn's
+/// duration from the preceding `ChatRow::User`'s `sent_ms..ended_ms`.
+fn turn_duration_for_reply(rows: &[ChatRow], index: usize) -> Option<u64> {
+    // Only decorate the final Agent reply before the next User prompt (or end).
+    for later in &rows[index + 1..] {
+        match later {
+            ChatRow::User { .. } => break,
+            ChatRow::Agent { .. } => return None,
+            _ => {}
+        }
+    }
+    for earlier in rows[..index].iter().rev() {
+        if let ChatRow::User {
+            sent_ms: Some(sent),
+            ended_ms: Some(ended),
+            ..
+        } = earlier
+        {
+            let ms = ended.saturating_sub(*sent);
+            return (ms >= 1000).then_some(ms);
+        }
+        if matches!(earlier, ChatRow::User { .. }) {
+            return None;
+        }
+    }
+    None
+}
+
 fn render_user(
+    index: usize,
     text: &Entity<TextViewState>,
+    raw: &str,
     files: &[SharedString],
     images: &[SharedString],
     frame: &RowFrame,
 ) -> AnyElement {
+    let group_name: SharedString = format!("chat-user-row-{index}").into();
+    let has_text = !raw.trim().is_empty();
+    let copy_text: SharedString = raw.to_owned().into();
+    let edit_text = raw.to_owned();
     div()
+        .id(("chat-user", index))
+        .group(group_name.clone())
+        .relative()
         .w_full()
         .px_3()
         .py_2()
@@ -1675,6 +1723,110 @@ fn render_user(
                             .iter()
                             .map(|name| image_chip(name.clone(), &frame.colors)),
                     ),
+            )
+        })
+        .when(has_text, |bubble| {
+            bubble.child(
+                div()
+                    .absolute()
+                    .top(ui_rems(4.0))
+                    .right(ui_rems(4.0))
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .px_0p5()
+                    .rounded(ui_rems(RADIUS_CONTROL))
+                    .bg(color(frame.colors.surface).opacity(0.92))
+                    .border_1()
+                    .border_color(color(frame.colors.line_subtle()))
+                    .opacity(0.0)
+                    .group_hover(group_name.clone(), |style| style.opacity(1.0))
+                    .child(
+                        icon_button(("chat-user-copy", index), IconName::Copy, "Copy message")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_text.to_string(),
+                                ));
+                            }),
+                    )
+                    .child(
+                        icon_button(
+                            ("chat-user-edit", index),
+                            IconName::Pencil,
+                            "Edit in composer",
+                        )
+                        .on_click(frame.act(move |this, chat, window, cx| {
+                            this.load_prompt_into_composer(chat, edit_text.clone(), window, cx);
+                        })),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_agent_message(
+    index: usize,
+    text: &Entity<TextViewState>,
+    raw: &str,
+    diagrams: &mermaid::Diagrams,
+    turn_ms: Option<u64>,
+    frame: &RowFrame,
+) -> AnyElement {
+    let group_name: SharedString = format!("chat-agent-row-{index}").into();
+    let has_text = !raw.trim().is_empty();
+    let copy_text: SharedString = raw.to_owned().into();
+    let muted = frame.muted();
+    let show_footer = has_text || turn_ms.is_some();
+
+    div()
+        .id(("chat-agent-msg", index))
+        .group(group_name.clone())
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(
+            chat_text(text, frame.colors.foreground, frame)
+                .markdown_extensions(diagrams.extensions(index, frame)),
+        )
+        .when(show_footer, |col| {
+            col.child(
+                div()
+                    .w_full()
+                    .h(ui_rems(20.0))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(has_text, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .opacity(0.0)
+                                .group_hover(group_name.clone(), |style| style.opacity(1.0))
+                                .child(
+                                    icon_button(
+                                        ("chat-agent-copy", index),
+                                        IconName::Copy,
+                                        "Copy reply",
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_text.to_string(),
+                                        ));
+                                    }),
+                                ),
+                        )
+                    })
+                    .when_some(turn_ms, |row, ms| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE - 1.0))
+                                .text_color(muted.opacity(0.70))
+                                .child(duration_label(ms)),
+                        )
+                    }),
             )
         })
         .into_any_element()
@@ -3648,6 +3800,7 @@ mod tests {
         let entries = [running, user()];
         assert_eq!(live_activity(&entries, "/work"), None);
     }
+
 
     #[test]
     fn thought_rail_parses_bold_steps_strips_still_and_collapses_repeats() {

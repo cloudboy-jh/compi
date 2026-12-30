@@ -2494,6 +2494,27 @@ impl CompiApp {
         }
     }
 
+    /// Loads `text` (for example an earlier user prompt) into `chat`'s composer and
+    /// focuses it so the reader can edit and re-send.
+    pub(super) fn load_prompt_into_composer(
+        &mut self,
+        chat: &str,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self.chat.chats.get_mut(chat) else {
+            return;
+        };
+        model.recall = None;
+        model.completion = None;
+        model.composer.update(cx, |composer, cx| {
+            composer.set_value(text, window, cx);
+        });
+        let focus = model.composer.focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
     /// Unfolds or folds row `index` of chat `chat`: a tool card or a thought.
     fn toggle_chat_row(&mut self, chat: &str, index: usize) {
         let Some(model) = self.chat.chats.get_mut(chat) else {
