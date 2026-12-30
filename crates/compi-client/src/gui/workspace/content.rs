@@ -4099,11 +4099,7 @@ impl CompiApp {
                 .items_center()
                 .rounded(px(RADIUS_CONTROL))
                 .border_1()
-                .border_color(if selected && keyboard {
-                    color(colors.accent)
-                } else {
-                    gpui::transparent_black()
-                })
+                .border_color(gpui::transparent_black())
                 .whitespace_nowrap()
                 // Dotfiles and dot-folders recede.
                 .when(row.name.starts_with('.') && !selected, |item| {
@@ -4162,17 +4158,22 @@ impl CompiApp {
                 .map(|mark| self.render_tree_mark(pane_id, index, mark, row_height, selected, cx));
             let lit = selected || open;
             // The fill and the Diff button fade in with the pointer.
-            let row_el = controls::hover_fade(("content-tree-fade", index), move |fade, _, _| {
-                let fill = if lit {
-                    colors.selected
-                } else {
-                    fade.mix(controls::CLEAR, colors.surface_hover, colors.pressed)
-                };
-                row_div.child(
-                    item.bg(color(fill))
-                        .children(mark.map(|mark| mark(fade.hover))),
-                )
-            });
+            let row_el =
+                controls::hover_fade(("content-tree-fade", index), move |fade, window, _| {
+                    let fill = if lit {
+                        colors.selected
+                    } else {
+                        fade.mix(controls::CLEAR, colors.surface_hover, colors.pressed)
+                    };
+                    row_div.child(
+                        item.bg(color(fill))
+                            .when(
+                                selected && keyboard && window.last_input_was_keyboard(),
+                                |item| item.border_color(color(colors.accent)),
+                            )
+                            .children(mark.map(|mark| mark(fade.hover))),
+                    )
+                });
             if let Some((range, count)) = &opening
                 && range.contains(&index)
             {

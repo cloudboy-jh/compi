@@ -62,7 +62,7 @@ const AGENT_MARK_SIZE: f32 = 24.0;
 /// The side of the square an item card's mark sits in.
 pub(super) const ITEM_MARK_TILE: f32 = 40.0;
 /// The width of Quick Appearance's content.
-const QUICK_APPEARANCE_WIDTH: f32 = 380.0;
+const QUICK_APPEARANCE_WIDTH: f32 = 324.0;
 /// The row holding the shell prompt group; see `prompt`.
 pub(super) const PROMPT_ROW: &str = "shell-prompt";
 /// The theme list's controls, as one row of the keyboard order; see `catalog`.
@@ -1166,13 +1166,13 @@ static ROWS: &[Row] = &[
             "opacity translucent glass",
             |_| vec![SettingsAction::ToggleTransparency],
             |app, row, cx| {
-                app.render_toggle_row(
+                let switch = app.settings_switch(
                     row,
                     app.scoped_appearance().transparent_background,
                     SettingsAction::ToggleTransparency,
-                    row_description("transparency"),
                     cx,
-                )
+                );
+                app.window_setting(row, switch)
             },
         ),
     ),
@@ -1214,25 +1214,15 @@ static ROWS: &[Row] = &[
             |app, row, cx| {
                 let appearance = app.scoped_appearance();
                 let blurred = appearance.background_effect == BackgroundEffect::Blurred;
-                if appearance.transparent_background {
-                    app.render_toggle_row(
-                        row,
-                        blurred,
-                        SettingsAction::ToggleBlur,
-                        row_description("blur"),
-                        cx,
-                    )
+                let switch = if appearance.transparent_background {
+                    app.settings_switch(row, blurred, SettingsAction::ToggleBlur, cx)
                 } else {
-                    app.settings_row(
-                        row.title,
-                        row_description(row.row).into(),
-                        div()
-                            .opacity(OPACITY_DISABLED)
-                            .child(controls::switch((row.row, 0_usize), blurred).label(row.title))
-                            .into_any_element(),
-                        row.compact,
-                    )
-                }
+                    div()
+                        .opacity(OPACITY_DISABLED)
+                        .child(controls::switch((row.row, 0_usize), blurred).label(row.title))
+                        .into_any_element()
+                };
+                app.window_setting(row, switch)
             },
         ),
     ),
@@ -1248,14 +1238,14 @@ static ROWS: &[Row] = &[
                 "reset scope",
                 |_| vec![SettingsAction::ResetWindowAppearance],
                 |app, row, cx| {
-                    app.render_button_row(
+                    let reset = app.settings_button(
                         row,
-                        "Reset this window's appearance to the global defaults.".into(),
+                        0,
                         "Use global defaults",
                         SettingsAction::ResetWindowAppearance,
-                        false,
                         cx,
-                    )
+                    );
+                    app.window_setting(row, reset)
                 },
             ),
         ),
@@ -2440,10 +2430,8 @@ impl CompiApp {
 
     /// The Appearance rows Quick Appearance shows now, in page order: the scope (on its
     /// title line), the theme, then Window.
-    fn quick_rows(&self) -> Vec<&'static Row> {
-        rows_for(SettingsSection::Appearance, "")
-            .filter(|row| quick(row) && (row.shown)(self))
-            .collect()
+    fn quick_rows(&self) -> impl Iterator<Item = &'static Row> {
+        rows_for(SettingsSection::Appearance, "").filter(|row| quick(row) && (row.shown)(self))
     }
 
     /// The keyboard order where `host` draws.
@@ -2452,10 +2440,9 @@ impl CompiApp {
             SettingsHost::Quick => {
                 // Quick Appearance draws the theme as the mode switch and the theme in
                 // effect with its Change, never the list.
-                let rows = self.quick_rows();
                 let mut order = focus_order(
                     false,
-                    rows.iter().map(|row| {
+                    self.quick_rows().map(|row| {
                         if row.id == THEME_ROW {
                             (row.id, theme_row_stops())
                         } else {
@@ -4281,19 +4268,21 @@ impl CompiApp {
     ) -> AnyElement {
         let focused = self.settings_focused(row, action);
         let toggled = row.clone();
-        controls::highlight(
-            focused,
-            controls::switch((row.row, 0_usize), enabled)
-                .label(row.title)
-                .on_toggle(cx.listener(move |this, _: &bool, window, cx| {
-                    this.focus_settings_control(&toggled, action);
-                    this.activate_settings_action(action, window, cx);
-                    cx.notify();
-                })),
-            cx,
-        )
-        .child(self.settings_focus_anchor(focused, cx))
-        .into_any_element()
+        div()
+            .relative()
+            .flex_none()
+            .child(
+                controls::switch((row.row, 0_usize), enabled)
+                    .keyboard_focus(focused)
+                    .label(row.title)
+                    .on_toggle(cx.listener(move |this, _: &bool, window, cx| {
+                        this.focus_settings_control(&toggled, action);
+                        this.activate_settings_action(action, window, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(self.settings_focus_anchor(focused, cx))
+            .into_any_element()
     }
 
     /// The header's global search is open while focused or holding a query.
@@ -4873,8 +4862,8 @@ impl CompiApp {
         )
     }
 
-    /// Global defaults or This window: a small switch, at the right end of the page's
-    /// heading line or, in search results and Quick Appearance, as a row.
+    /// Global defaults or This window: on the heading in Appearance and Quick
+    /// Appearance, or as a row in search results.
     fn render_scope_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
         let focused = self.settings_focused(row, SettingsAction::Scope);
         let options = [
@@ -4997,6 +4986,34 @@ impl CompiApp {
             .into_any_element()
     }
 
+    /// The popover uses the same controls as the page, without its descriptions
+    /// or fixed-width control column. Only the slider needs to fill spare width.
+    fn window_setting(&self, row: &RowCx, control: AnyElement) -> AnyElement {
+        if row.host != SettingsHost::Quick {
+            return self.settings_row(
+                row.title,
+                row_description(row.row).into(),
+                control,
+                row.compact,
+            );
+        }
+        div()
+            .min_w_0()
+            .min_h(ui_rems(HEIGHT_ROW))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(div().min_w_0().child(row.title))
+            .child(
+                div()
+                    .when(row.row == "opacity", |slot| slot.min_w_0().flex_1())
+                    .when(row.row != "opacity", |slot| slot.flex_none())
+                    .child(control),
+            )
+            .into_any_element()
+    }
+
     fn render_opacity_row(&self, row: &RowCx, cx: &Context<Self>) -> AnyElement {
         let colors = *self.colors();
         let mut appearance = self.scoped_appearance();
@@ -5050,11 +5067,12 @@ impl CompiApp {
         )
         .absolute()
         .inset_0();
+        let fluid = row.compact || row.host == SettingsHost::Quick;
         let slider = div()
             .id((row.row, 0_usize))
             .relative()
-            .when(row.compact, |slider| slider.w_full())
-            .when(!row.compact, |slider| slider.w(ui_rems(180.0)))
+            .when(fluid, |slider| slider.w_full())
+            .when(!fluid, |slider| slider.w(ui_rems(180.0)))
             .h(ui_rems(HEIGHT_CONTROL))
             .when(enabled, |slider| {
                 slider.cursor(gpui::CursorStyle::ResizeLeftRight)
@@ -5096,11 +5114,11 @@ impl CompiApp {
             .flex()
             .items_center()
             .gap_3()
-            .when(row.compact, |control| control.w_full())
+            .when(fluid, |control| control.w_full())
             .when(!enabled, |control| control.opacity(OPACITY_DISABLED))
             .child(
                 controls::highlight(focused, slider, cx)
-                    .when(row.compact, |slider| slider.flex_1().min_w_0())
+                    .when(fluid, |slider| slider.flex_1().min_w_0())
                     .child(self.settings_focus_anchor(focused, cx)),
             )
             .child(
@@ -5109,12 +5127,7 @@ impl CompiApp {
                     .text_right(),
             )
             .into_any_element();
-        self.settings_row(
-            row.title,
-            row_description(row.row).into(),
-            control,
-            row.compact,
-        )
+        self.window_setting(row, control)
     }
 
     /// Interface font or Terminal font: a select of the bundled presets, each shown in
@@ -6567,12 +6580,7 @@ impl CompiApp {
             }
             _ => None,
         };
-        let accent = color(colors.accent);
-        let mark = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| brand::paint(bounds, accent, window),
-        )
-        .size(ui_rems(AGENT_MARK_SIZE));
+        let mark = brand::mark(&self.theme, AGENT_MARK_SIZE);
         let status_tint = if view.failed {
             colors.error
         } else {
@@ -6607,7 +6615,7 @@ impl CompiApp {
                                 div()
                                     .h(ui_rems(4.0))
                                     .rounded_full()
-                                    .bg(accent)
+                                    .bg(color(colors.accent))
                                     .w(gpui::relative(fraction)),
                             ),
                     ),
@@ -7623,10 +7631,9 @@ impl CompiApp {
         }
         let interface = crate::config::UiTextArea::Interface;
         let (viewport_width, viewport_height) = overlay_viewport_size(window);
-        // It follows the interface's size wherever its button is, and stacks its rows
-        // when the window is too narrow for it.
-        let room = (viewport_width - 32.0).max(1.0);
-        let compact = room < QUICK_APPEARANCE_WIDTH * self.ui_scale(interface);
+        let scale = self.ui_scale(interface);
+        let room = (viewport_width - 32.0 * scale).max(1.0);
+        let compact = room < QUICK_APPEARANCE_WIDTH * scale;
         let host = SettingsHost::Quick;
         let all = RowCx {
             host: host.clone(),
@@ -7635,68 +7642,61 @@ impl CompiApp {
             compact: false,
             header: false,
         };
-        let rows = self.quick_rows();
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
-        let (header, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row.header);
-        let (theme, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row.id == THEME_ROW);
-        let theme = theme.first().map(|row| {
-            let row = RowCx {
-                host: host.clone(),
-                row: row.id,
-                title: row.title,
-                compact,
-                header: false,
-            };
-            div()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(settings_group_label("Theme", &colors))
-                        .child(
-                            div()
-                                .ml_auto()
-                                .child(self.render_appearance_mode(&row, false, cx)),
-                        ),
-                )
-                .child(self.render_current_theme(&row, cx))
+        let rows = self.quick_rows().map(|row| {
+            if row.header {
+                return div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pb_2()
+                    .child(div().font_weight(FontWeight::MEDIUM).child("Appearance"))
+                    .child(self.draw_settings_row(&host, row, true, false, 0.0, cx))
+                    .into_any_element();
+            }
+            if row.id == THEME_ROW {
+                let theme = RowCx {
+                    host: host.clone(),
+                    row: row.id,
+                    title: row.title,
+                    compact,
+                    header: false,
+                };
+                return div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pb_3()
+                    .mb_1()
+                    .border_b_1()
+                    .border_color(color(colors.border))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child("Theme")
+                            .child(self.render_appearance_mode(&theme, !compact, cx)),
+                    )
+                    .child(self.render_current_theme(&theme, cx))
+                    .into_any_element();
+            }
+            self.draw_settings_row(&host, row, false, compact, QUICK_APPEARANCE_WIDTH, cx)
         });
         let flip = self
             .configured_shortcut(Command::ToggleThemeAppearance)
-            .map(|key| format!("{} flips light and dark", controls::key_label(key)));
+            .map(|key| format!("Light / dark  {}", controls::key_label(key)));
         let content = div()
             .w(ui_rems(QUICK_APPEARANCE_WIDTH))
             .max_w(px(room))
             .text_size(ui_rems(UI_BODY_TEXT_SIZE))
             .flex()
             .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("Quick Appearance"),
-                    )
-                    .children(
-                        header
-                            .iter()
-                            .map(|row| self.draw_settings_row(&host, row, true, false, 0.0, cx)),
-                    ),
-            )
+            .gap_1()
             .child(
                 div()
                     .relative()
@@ -7704,26 +7704,10 @@ impl CompiApp {
                     .child(
                         div()
                             .id("quick-appearance-scroll")
-                            .max_h(px((viewport_height - 160.0).max(160.0)))
+                            .max_h(px((viewport_height - 100.0 * scale).max(1.0)))
                             .overflow_y_scroll()
                             .track_scroll(&self.settings.quick.handle)
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_3()
-                                    .children(theme)
-                                    .children(self.render_settings_cards(
-                                        &host,
-                                        &rows,
-                                        false,
-                                        compact,
-                                        QUICK_APPEARANCE_WIDTH,
-                                        None,
-                                        cx,
-                                    )),
-                            ),
+                            .children(rows),
                     )
                     .child(self.settings_scroll_viewport(host, false, cx))
                     .child(
@@ -7736,27 +7720,32 @@ impl CompiApp {
             .child(
                 div()
                     .min_w_0()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(color(colors.border))
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                            .text_color(muted)
-                            .children(flip),
-                    )
                     .child(
                         self.settings_control(
                             &all,
                             SettingsAction::OpenSettings,
                             controls::text_button("open-full-settings", all.title)
+                                .icon(IconName::Settings)
                                 .header()
-                                .primary(),
+                                .ghost(),
                             cx,
                         ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                            .text_color(muted)
+                            .children(flip),
                     ),
             );
         popover

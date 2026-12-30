@@ -67,7 +67,8 @@ use gpui_component::popover::Popover;
 use gpui_component::tag::Tag;
 use gpui_component::theme::Theme;
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, Selectable, Sizable as _, Size, ThemeStyled as _,
+    ActiveTheme as _, Disableable as _, FocusableExt as _, Icon, Selectable, Sizable as _, Size,
+    ThemeStyled as _,
 };
 pub(super) use gpui_kit_assets::IconName;
 use std::borrow::Cow;
@@ -86,6 +87,7 @@ gpui_kit_assets::icon_assets!(
         ListTree,
         SquarePen,
         FileDiff,
+        FileDown,
         GitBranch,
         Columns2,
         Rows2,
@@ -885,7 +887,9 @@ impl Control {
 
 impl RenderOnce for Control {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        hover_fade(self.id.clone(), move |tint, _, cx| self.render_at(tint, cx))
+        hover_fade(self.id.clone(), move |tint, window, cx| {
+            self.render_at(tint, window, cx)
+        })
     }
 }
 
@@ -919,10 +923,11 @@ impl Control {
     }
 
     /// The control with its hover and press tints at `tint`.
-    fn render_at(self, tint: motion::Tint, cx: &mut App) -> Stateful<Div> {
+    fn render_at(self, tint: motion::Tint, window: &Window, cx: &mut App) -> Stateful<Div> {
         let (colors, palette) = control_theme(cx);
         let size = self.size;
         let mut button = Button::new("control")
+            .focus_ring(window.last_input_was_keyboard())
             .with_size(if self.variant == Variant::Soft {
                 Size::Medium
             } else {
@@ -1155,7 +1160,7 @@ impl CheckControl {
 }
 
 impl RenderOnce for CheckControl {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (colors, _) = control_theme(cx);
         let fill = hover_fill(
             child_id(&self.id, "hover"),
@@ -1166,6 +1171,7 @@ impl RenderOnce for CheckControl {
         .rounded(ui_rems(RADIUS_CONTROL))
         .inert(self.disabled.is_some());
         let mut check = Checkbox::new("check")
+            .focus_ring(window.last_input_was_keyboard())
             .label(self.label)
             .checked(self.checked)
             .with_size(Size::XSmall)
@@ -1201,6 +1207,7 @@ impl RenderOnce for CheckControl {
 pub(super) struct SwitchControl {
     id: ElementId,
     checked: bool,
+    keyboard_focus: Option<bool>,
     label: Option<SharedString>,
     on_toggle: Option<SwitchHandler>,
 }
@@ -1212,12 +1219,19 @@ pub(super) fn switch(id: impl Into<ElementId>, checked: bool) -> SwitchControl {
     SwitchControl {
         id: id.into(),
         checked,
+        keyboard_focus: None,
         label: None,
         on_toggle: None,
     }
 }
 
 impl SwitchControl {
+    /// Settings manages its own tab order instead of focusing each switch.
+    pub(super) fn keyboard_focus(mut self, focused: bool) -> Self {
+        self.keyboard_focus = Some(focused);
+        self
+    }
+
     /// The name a screen reader announces: the setting's title.
     pub(super) fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
@@ -1253,7 +1267,10 @@ impl RenderOnce for SwitchControl {
             .use_keyed_state(child_id(&self.id, "focus"), cx, |_, cx| cx.focus_handle())
             .read(cx)
             .clone();
-        let focused = focus.is_focused(window);
+        let focused = window.last_input_was_keyboard()
+            && self
+                .keyboard_focus
+                .unwrap_or_else(|| focus.is_focused(window));
         let level = window
             .use_keyed_state(child_id(&self.id, "knob"), cx, |_, _| {
                 Reveal::at(checked, motion::PRESS)
@@ -1309,24 +1326,36 @@ impl RenderOnce for SwitchControl {
     }
 }
 
-/// `child` with a 1 px accent border while `highlighted`: the keyboard highlight of a
-/// surface that keeps its own (Settings, dialogs) rather than GPUI focus.
+/// Pointer selection keeps the current keyboard stop, not its outline. Read the
+/// window's input mode at paint time so switching input never changes layout.
+pub(super) fn keyboard_outline(radius: f32, cx: &App) -> impl IntoElement + use<> {
+    let accent = color(control_theme(cx).0.accent);
+    let radius: gpui::AbsoluteLength = ui_rems(radius).into();
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            if window.last_input_was_keyboard() {
+                window.paint_quad(
+                    gpui::outline(bounds, accent, gpui::BorderStyle::Solid)
+                        .corner_radii(radius.to_pixels(window.rem_size()))
+                        .border_widths(px(1.0)),
+                );
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// Keyboard highlight for surfaces that keep their own focus (Settings, dialogs).
 pub(super) fn highlight(highlighted: bool, child: impl IntoElement, cx: &App) -> Div {
-    let (colors, _) = control_theme(cx);
     div()
         .relative()
         .flex_none()
         .max_w_full()
         .child(child)
         .when(highlighted, |wrapper| {
-            wrapper.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(ui_rems(RADIUS_CONTROL))
-                    .border_1()
-                    .border_color(color(colors.accent)),
-            )
+            wrapper.child(keyboard_outline(RADIUS_CONTROL, cx))
         })
 }
 
@@ -3073,7 +3102,7 @@ impl RenderOnce for Select {
         let (colors, palette) = control_theme(cx);
         let focus = popup_focus(&self.id, window, cx);
         let current = self.selected.and_then(|index| self.options.get(index));
-        let ring = self.open || self.focused;
+        let ring = (self.open || self.focused) && window.last_input_was_keyboard();
         let fill = hover_fill(
             child_id(&self.id, "hover"),
             palette.outline[0],

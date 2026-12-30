@@ -1816,7 +1816,6 @@ impl CompiApp {
 
 #[derive(Clone, Copy)]
 enum ChromeIcon {
-    Mark,
     Sidebar,
     Add,
     SplitRight,
@@ -1837,10 +1836,6 @@ fn chrome_icon(icon: ChromeIcon, tint: Hsla) -> impl IntoElement {
             let y = |value: f32| bounds.top() + px(value);
             let mut path = PathBuilder::stroke(px(1.25));
             match icon {
-                ChromeIcon::Mark => {
-                    brand::paint(bounds, tint, window);
-                    return;
-                }
                 ChromeIcon::Sidebar => {
                     path.move_to(point(x(2.5), y(3.0)));
                     path.line_to(point(x(13.5), y(3.0)));

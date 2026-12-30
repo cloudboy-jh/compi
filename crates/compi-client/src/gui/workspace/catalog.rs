@@ -2175,16 +2175,9 @@ pub(super) fn theme_matches(
 /// A theme's mark and a few of its terminal colors, as its list row starts: the iris in
 /// its accent, then five dots, or three when `compact`.
 pub(super) fn theme_swatch(theme: &ThemeDefinition, compact: bool) -> [AnyElement; 2] {
-    let accent = color(theme.colors().accent);
     let dots = if compact { 3 } else { 5 };
     [
-        canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| crate::gui::brand::paint(bounds, accent, window),
-        )
-        .flex_none()
-        .size(ui_rems(ICON_MARK))
-        .into_any_element(),
+        brand::mark(theme, HEIGHT_INLINE).into_any_element(),
         div()
             .flex_none()
             .flex()

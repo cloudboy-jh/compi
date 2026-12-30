@@ -474,7 +474,7 @@ impl CompiApp {
                         "A new tab starts a shell. Right-click + for a new thread.",
                     ),
                 };
-                let selected = self.overlay_focus == index;
+                let selected = self.overlay_focus == index && window.last_input_was_keyboard();
                 div()
                     .id(("new-tab-choice", index))
                     .flex_1()

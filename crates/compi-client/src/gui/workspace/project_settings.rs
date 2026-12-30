@@ -1345,13 +1345,7 @@ impl CompiApp {
             .children(agent)
             .child(controls::glyph(IconName::ChevronRight, muted))
             .when(focused, |line| {
-                line.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .border_1()
-                        .border_color(color(colors.accent)),
-                )
+                line.child(controls::keyboard_outline(0., cx))
             })
             .child(self.settings_focus_anchor(focused, cx))
             .into_any_element()
@@ -1498,19 +1492,21 @@ impl CompiApp {
         let pin_action = action(Control::Pin);
         let pin_focused = self.settings_focused(row, pin_action);
         let pin_row = row.clone();
-        let pin = controls::highlight(
-            pin_focused,
-            controls::switch("project-pin", self.config.project_pinned(project))
-                .label("Pin")
-                .on_toggle(cx.listener(move |this, _: &bool, window, cx| {
-                    this.focus_settings_control(&pin_row, pin_action);
-                    this.activate_settings_action(pin_action, window, cx);
-                    cx.notify();
-                })),
-            cx,
-        )
-        .child(self.settings_focus_anchor(pin_focused, cx))
-        .into_any_element();
+        let pin = div()
+            .relative()
+            .flex_none()
+            .child(
+                controls::switch("project-pin", self.config.project_pinned(project))
+                    .keyboard_focus(pin_focused)
+                    .label("Pin")
+                    .on_toggle(cx.listener(move |this, _: &bool, window, cx| {
+                        this.focus_settings_control(&pin_row, pin_action);
+                        this.activate_settings_action(pin_action, window, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(self.settings_focus_anchor(pin_focused, cx))
+            .into_any_element();
 
         // Group: the sidebar heading it stands under, or one to make for it.
         let group_action = action(Control::Group);

@@ -1751,11 +1751,10 @@ impl CompiApp {
             .overflow_hidden()
             .rounded(ui_rems(RADIUS_CARD))
             .border_1()
-            .border_color(color(if focused {
-                colors.accent
-            } else {
-                colors.border
-            }))
+            .border_color(color(colors.border))
+            .when(focused, |list| {
+                list.child(controls::keyboard_outline(RADIUS_CARD, cx))
+            })
             // The list scrolls itself; keep the settings panel still.
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(

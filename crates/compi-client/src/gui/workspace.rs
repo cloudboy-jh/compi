@@ -6842,7 +6842,7 @@ impl CompiApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(chrome_icon(ChromeIcon::Mark, color(colors.muted))),
+                    .child(brand::titlebar_mark(&self.theme)),
             )
             .child(
                 div()

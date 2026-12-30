@@ -2474,11 +2474,7 @@ impl CompiApp {
                     .cursor_pointer()
                     .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                     .border_1()
-                    .border_color(if highlighted {
-                        color(colors.accent)
-                    } else {
-                        gpui::transparent_black()
-                    })
+                    .border_color(gpui::transparent_black())
                     .when(current, |segment| segment.bg(selected))
                     .child(choice.name.clone())
                     .when_some(choice.description.clone(), |segment, description| {
@@ -2499,9 +2495,13 @@ impl CompiApp {
                     },
                     &colors,
                 );
-                controls::hover_fade(("chat-mode-fade", index), move |fade, _, _| {
+                controls::hover_fade(("chat-mode-fade", index), move |fade, window, _| {
                     let lit = colors.foreground;
-                    segment.text_color(color(fade.mix(rest, lit, lit)))
+                    segment
+                        .when(highlighted && window.last_input_was_keyboard(), |segment| {
+                            segment.border_color(color(colors.accent))
+                        })
+                        .text_color(color(fade.mix(rest, lit, lit)))
                 })
             });
             div()
@@ -2619,10 +2619,11 @@ impl CompiApp {
                         .items_center()
                         .rounded(ui_rems(RADIUS_CONTROL))
                         .border_1()
-                        .border_color(if highlighted {
-                            color(colors.accent)
-                        } else {
-                            gpui::transparent_black()
+                        .border_color(gpui::transparent_black())
+                        .when(highlighted, |segment| {
+                            segment
+                                .relative()
+                                .child(controls::keyboard_outline(RADIUS_CONTROL, cx))
                         })
                         .when(lit, |segment| segment.bg(color(colors.selected)))
                         .child(controls::glyph(icon, if lit { foreground } else { muted }))
@@ -2869,10 +2870,8 @@ impl CompiApp {
                 .when(named, |button| button.justify_start().gap_2().px_2())
                 .rounded(ui_rems(RADIUS_CONTROL))
                 .cursor_pointer()
-                // The keyboard is on the strip: its highlight.
-                .when(selected && keyboard, |button| {
-                    button.border_1().border_color(accent)
-                })
+                .border_1()
+                .border_color(gpui::transparent_black())
                 .child(icon)
                 .when(named, |button| {
                     button.child(div().min_w_0().truncate().child(name.clone()))
@@ -2891,7 +2890,7 @@ impl CompiApp {
                     }
                     cx.notify();
                 }));
-            controls::hover_fade(("chat-model-tab-fade", index), move |fade, _, _| {
+            controls::hover_fade(("chat-model-tab-fade", index), move |fade, window, _| {
                 let (fill, text) = if selected {
                     (colors.selected, foreground)
                 } else {
@@ -2900,7 +2899,13 @@ impl CompiApp {
                         fade.mix(muted, foreground, foreground),
                     )
                 };
-                button.bg(color(fill)).text_color(color(text))
+                button
+                    .when(
+                        selected && keyboard && window.last_input_was_keyboard(),
+                        |button| button.border_color(accent),
+                    )
+                    .bg(color(fill))
+                    .text_color(color(text))
             })
         };
         let saved = tab(
