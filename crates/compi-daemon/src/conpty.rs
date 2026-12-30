@@ -428,10 +428,24 @@ fn launch_parameters(launch: &LaunchDescription) -> Result<LaunchParameters> {
     } else {
         compi_protocol::wsl::launch_path().map(|path| (OsString::from("PATH"), path.to_owned()))
     };
-    for (key, value) in std::env::vars_os()
-        .chain(default_path)
-        .chain(launch.env.iter().cloned())
-    {
+    for (key, value) in std::env::vars_os().chain(default_path) {
+        let upper = key.to_string_lossy().to_uppercase();
+        // Interactive ConPTY terminals always support 24-bit color; never let a
+        // non-interactive parent (e.g. CI/agent runner) disable shell prompt colors.
+        if upper == "NO_COLOR" {
+            continue;
+        }
+        environment.insert(upper, (key, value));
+    }
+    environment.insert(
+        "TERM".into(),
+        (OsString::from("TERM"), OsString::from("xterm-256color")),
+    );
+    environment.insert(
+        "COLORTERM".into(),
+        (OsString::from("COLORTERM"), OsString::from("truecolor")),
+    );
+    for (key, value) in launch.env.iter().cloned() {
         environment.insert(key.to_string_lossy().to_uppercase(), (key, value));
     }
     let mut block = Vec::new();
