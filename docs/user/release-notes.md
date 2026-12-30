@@ -1,24 +1,27 @@
-# 0.10.5
+# 0.11.0
 
-- Launch agent threads from the CLI with a name, model, thinking level and optional Git worktree
-- Track progress and context usage, rename threads and stop running turns from the CLI
-- See Mermaid diagrams, Swift file icons and more language icons in native chat
-- Open file links in the thread’s own checkout, including worktrees and WSL
+- Draggable 7-tier Brain thinking slider, composer-anchored model picker, and synced effort rings
+- Live Thinking Rail, docked Plan Strip (`Alt+P`), and color-coded context ring in native chat
+- Message hover Copy/Edit, work-run `+N −M` diff summaries with review modal, `Ctrl+F` chat find, and `Ctrl+R` prompt recall
+- Deeper surface contrast, icon-aligned hover cards and menus, and living sidebar status indicators
 - **Save your work before updating.** The local daemon must restart, ending running shells and chats
-
-## Coordinating agents
-
-- Use `compi chat --folder PATH --prompt TEXT` with `--title`, `--model`, `--thinking`, `--worktree`, `--background` or `--parent`. Compi checks explicit model and thinking choices before it sends the first prompt. If the agent cannot confirm them, the prompt stays unsent.
-- Add `--json` to get the thread ID, active settings and worktree path. Use `compi threads status ID` for progress and the agent’s reported context usage, `compi threads rename ID TITLE` to change the name, or `compi threads stop ID` to interrupt a turn.
 
 ## Native chat
 
-- A completed Mermaid code block renders offline. Copy keeps the diagram source. Swift, Xcode and more file types have matching light and dark icons.
-- Click a file link to open it beside the chat, or Ctrl-click on Windows or Cmd-click on Mac to open a local file in its default app.
-- If the agent hasn’t named a thread, Compi suggests a short name locally. Double-click the sidebar title to keep a name of your own.
+- Drag, click, scroll, or use `←`/`→` on the Thinking slider inside the composer-anchored model picker to dial effort from `Off` to `Max` without closing the picker. Both the composer and picker rings match each tier’s theme-adaptive color and glow.
+- Thinking streams as collapsible steps along a live Thinking Rail with chained sibling durations and hover Copy. Hover user messages to Copy or Edit back into the composer, and hover assistant replies to Copy or view turn duration.
+- Folded work runs show `+N −M` change pills that preview touched files on hover and open a multi-file diff modal on click.
+- Press `Alt+P` to toggle the docked Plan Strip above the composer, `Ctrl+F` (`Cmd+F` on Mac) to search the conversation and auto-open matching folded rows, or `Ctrl+R` to fuzzy-search prior prompts. Scrolled-up chats show a live `"N new"` jump pill.
+
+## Workspace & terminals
+
+- Deeper surface depth ladder between the canvas, panes, and cards, with wider island gutters, refined tabs, and a compact What’s new footer pill.
+- Hover cards for sidebar items, tabs, and chrome buttons display aligned icons and live status pills clear of edges. Project headers reveal hover quick-actions (`+ Thread`, `>_ Terminal`), and menus are tighter with icons throughout.
+- Sidebar status indicators use a mini spinner for running threads, a pulsing ring for threads waiting on you, and soft halos for completed or failed turns, with live activity details on hover.
+- On Windows, ConPTY preserves full 24-bit ANSI colors for PowerShell prompts such as Oh My Posh. Monitor percentage calculations guard against zero totals.
 
 ## Updating
 
 - **Save your work first.** Updating restarts the local daemon after you consent, ending its shells and chats. Remote daemons are not restarted.
-- From 0.9.9 or earlier on Windows, if Settings → Updates stops at "Daemon-owned work changed since review", run [Compi 0.10.5 Setup](https://github.com/cloudboy-jh/compi/releases/download/v0.10.5/Compi-0.10.5-Setup.exe) once.
+- From 0.9.9 or earlier on Windows, if Settings → Updates stops at "Daemon-owned work changed since review", run [Compi 0.11.0 Setup](https://github.com/cloudboy-jh/compi/releases/download/v0.11.0/Compi-0.11.0-Setup.exe) once.
 - Windows packages are not publisher-signed. The macOS app may be ad-hoc signed and not notarized. Signed update metadata does not replace operating-system publisher signing.
