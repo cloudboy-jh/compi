@@ -1171,6 +1171,8 @@ pub(super) struct RowFrame {
     pub(super) disclosures: Rc<DisclosureFades>,
     /// Timestamp of this draw pass, shared across every row.
     pub(super) now: Instant,
+    /// Active row matched by `Ctrl+F` in-chat find, if any.
+    pub(super) find_match: Option<usize>,
 }
 
 impl RowFrame {
@@ -1373,9 +1375,23 @@ pub(super) fn render_row(
             .into_any_element(),
         None => element,
     };
+    let is_find_match = frame.find_match.is_some_and(|target| {
+        target == index
+            || shown
+                .thought_chain
+                .as_ref()
+                .is_some_and(|chain| chain.members.contains(&target))
+    });
     div()
         .w_full()
         .pb(ui_rems(if packed { PACKED_GAP } else { ROW_GAP }))
+        .when(is_find_match, |row| {
+            row.pl_2()
+                .border_l_2()
+                .border_color(color(frame.colors.accent))
+                .rounded_r(ui_rems(RADIUS_CONTROL))
+                .bg(color(frame.colors.accent).opacity(0.08))
+        })
         .flex()
         .flex_col()
         .gap(ui_rems(PACKED_GAP))

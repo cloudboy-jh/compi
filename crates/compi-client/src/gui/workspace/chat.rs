@@ -51,6 +51,7 @@ mod plan_strip;
 mod rows;
 mod run_review;
 mod scroller;
+mod search;
 mod sessions;
 mod sign_in;
 mod timeline;
@@ -467,6 +468,10 @@ struct ChatModel {
     sessions: Option<SessionSheet>,
     /// Multi-file diff review modal opened from a folded turn or work run.
     run_review: Option<run_review::RunReviewModal>,
+    /// Floating `Ctrl+F` in-chat find bar, while open.
+    find: Option<search::ChatFind>,
+    /// Inline `Ctrl+R` fuzzy prompt recall popup above the composer, while open.
+    recall_popup: Option<search::PromptRecall>,
     repo: Repo,
     /// The answers being given to the open question.
     question: Option<QuestionForm>,
@@ -1682,6 +1687,8 @@ impl CompiApp {
             picker: None,
             sessions: None,
             run_review: None,
+            find: None,
+            recall_popup: None,
             repo: Repo::Reading,
             question: None,
             requests: 0,
@@ -2788,6 +2795,16 @@ impl CompiApp {
             cx.notify();
             return true;
         }
+        if search::opens_find(key) {
+            self.open_chat_find(&chat, window, cx);
+            cx.notify();
+            return true;
+        }
+        if search::opens_recall(key) {
+            self.open_chat_recall(&chat, window, cx);
+            cx.notify();
+            return true;
+        }
         if self.chat_scroll_key(&chat, key) {
             return true;
         }
@@ -2937,6 +2954,18 @@ impl CompiApp {
             cx.notify();
             return;
         }
+        if search::opens_find(key) {
+            self.open_chat_find(&chat, window, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if search::opens_recall(key) {
+            self.open_chat_recall(&chat, window, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if key.key == "p"
             && key.modifiers.alt
             && !key.modifiers.control
@@ -3064,6 +3093,7 @@ impl CompiApp {
                     let menu_pane = pane_id.clone();
                     pane.child(
                         div()
+                            .relative()
                             .flex_1()
                             .min_h_0()
                             .min_w_0()
@@ -3081,7 +3111,10 @@ impl CompiApp {
                                     cx.stop_propagation();
                                 }),
                             )
-                            .child(transcript),
+                            .child(transcript)
+                            .when_some(model.find.as_ref(), |area, find| {
+                                area.child(self.render_chat_find(chat, find, cx))
+                            }),
                     )
                     .child(self.render_chat_footer(chat, model, false, cx))
                 }
@@ -3362,6 +3395,7 @@ impl CompiApp {
                 .clone(),
             disclosures: model.disclosures.clone(),
             now,
+            find_match: model.find.as_ref().and_then(search::ChatFind::active_row),
         });
         div()
             .flex_1()

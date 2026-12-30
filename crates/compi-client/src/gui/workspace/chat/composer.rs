@@ -1013,6 +1013,7 @@ impl CompiApp {
                 .clone(),
             disclosures: Rc::default(),
             now: Instant::now(),
+            find_match: None,
         };
         div()
             .flex_none()
@@ -1081,6 +1082,13 @@ impl CompiApp {
                     footer.child(self.render_chat_queue(chat, state, editing, cx))
                 },
             )
+            .when_some(model.recall_popup.as_ref(), |footer, recall| {
+                let card = self.render_chat_recall(chat, model, recall, cx);
+                footer.child(reveal_overlay(
+                    chat_element_id("chat-recall-in", &chat.id),
+                    card,
+                ))
+            })
             .children(state.filter(|_| !draft).and_then(|state| {
                 self.render_chat_plan_strip(chat, model, state, cx)
                     .map(|card| reveal_overlay(chat_element_id("chat-plan-in", &chat.id), card))

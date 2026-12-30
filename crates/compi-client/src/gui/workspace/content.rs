@@ -1961,6 +1961,7 @@ impl CompiApp {
         if self.settings_search_key(key, window, cx)
             || self.monitor_search_key(key, window, cx)
             || self.chat_composer_key(key, window, cx)
+            || self.chat_search_input_key(key, window, cx)
             || self.chat_sessions_search_key(key, window, cx)
             || self.sidebar_key(key, window, cx)
         {

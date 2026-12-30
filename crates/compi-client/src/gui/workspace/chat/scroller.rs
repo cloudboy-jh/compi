@@ -48,6 +48,8 @@ struct Follow {
     /// The view the transcript was last drawn in, which redraws it when following starts
     /// again (Latest's button goes).
     view: Cell<Option<EntityId>>,
+    /// New entries that arrived while the reader was scrolled away from the bottom.
+    unseen: Cell<usize>,
 }
 
 impl Follow {
@@ -84,6 +86,7 @@ impl Follow {
         if end - offset <= AT_END {
             if !reading && offset >= drawn {
                 self.on.set(true);
+                self.unseen.set(0);
             }
             return None;
         }
@@ -122,12 +125,18 @@ impl TranscriptScroll {
         self.glide.stop();
         self.follow.heading.set(None);
         self.follow.on.set(true);
+        self.follow.unseen.set(0);
         self.list.reset(count + 1);
         self.list.set_follow_mode(FollowMode::Tail);
     }
 
     /// `count` rows added before row `at`: after the last when `at` is the row count.
     pub(super) fn insert(&self, at: usize, count: usize) {
+        if !self.follow.on.get() {
+            self.follow
+                .unseen
+                .set(self.follow.unseen.get().saturating_add(count));
+        }
         self.list.splice(at..at, count);
     }
 
@@ -164,6 +173,7 @@ impl TranscriptScroll {
         self.glide.stop();
         self.follow.heading.set(None);
         self.follow.on.set(true);
+        self.follow.unseen.set(0);
         self.list.set_follow_mode(FollowMode::Tail);
         self.list.scroll_to_end();
     }
@@ -172,9 +182,11 @@ impl TranscriptScroll {
     /// the way stops it short, not following.
     pub(super) fn glide_to_end(&self, window: &mut Window, cx: &mut App) {
         self.follow.heading.set(None);
+        self.follow.unseen.set(0);
         let follow = self.follow.clone();
         let arrived = move |cx: &mut App| {
             follow.on.set(true);
+            follow.unseen.set(0);
             // Latest goes once following, though the transcript may not have moved.
             if let Some(view) = follow.view.get() {
                 cx.notify(view);
@@ -187,6 +199,7 @@ impl TranscriptScroll {
     /// glide there, and on as the transcript grows.
     pub(super) fn follow(&self) {
         self.follow.on.set(true);
+        self.follow.unseen.set(0);
     }
 
     /// Glides `distance` toward the newest entry (back up when negative). Gliding up
@@ -287,6 +300,7 @@ impl TranscriptScroll {
         .size_full()
         .min_h_0();
         let scrolled_up = self.scrolled_up();
+        let unseen = self.follow.unseen.get();
         let latest = self.clone();
         let (follow, listener) = (self.clone(), self.clone());
         div()
@@ -331,11 +345,16 @@ impl TranscriptScroll {
                         .bottom(ui_rems(16.0))
                         .flex()
                         .justify_center()
-                        .child(
-                            text_button("chat-latest", "Latest")
-                                .icon(IconName::ArrowDown)
-                                .on_click(move |_, window, cx| latest.glide_to_end(window, cx)),
-                        ),
+                        .child({
+                            let label = if unseen > 0 {
+                                format!("{unseen} new")
+                            } else {
+                                "Latest".to_owned()
+                            };
+                            let btn = text_button("chat-latest", label).icon(IconName::ArrowDown);
+                            let btn = if unseen > 0 { btn.primary() } else { btn };
+                            btn.on_click(move |_, window, cx| latest.glide_to_end(window, cx))
+                        }),
                 )
             })
             .into_any_element()

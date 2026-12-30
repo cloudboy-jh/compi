@@ -181,6 +181,7 @@ impl CompiApp {
                 .clone(),
             disclosures: model.disclosures.clone(),
             now: Instant::now(),
+            find_match: None,
         };
 
         let file_rows = items.iter().enumerate().map(|(i, item)| {
