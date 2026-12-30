@@ -21,3 +21,10 @@
 - Some qualification steps need another instance, for example the release and installer runs in `docs/dev/testcmds.md`. Stop that instance before you finish: `cargo run -p compi-client --example compi-probe -- --instance <name> shutdown`.
 - Never stop the default instance or the installed Compi daemon.
 - Leaving this checkout's dev daemon running is fine. It is the one allowed instance.
+
+## Keeping `target/` disk usage down
+
+- Parallel worktrees can accumulate hundreds of GB of duplicated Cargo builds (`target/debug` PDBs on Windows are especially large).
+- Use `sccache` (`rustc-wrapper = "sccache"` in `~/.cargo/config.toml`, capped via `SCCACHE_CACHE_SIZE="20G"`) so worktrees share compiled dependency artifacts without colliding on a global `CARGO_TARGET_DIR` (keep per-checkout `target/compi-dev` isolated for `cargo dev`).
+- Set `CARGO_PROFILE_DEV_DEBUG=0` for ordinary local checks/tests when not attaching a native debugger to avoid giant Windows `.pdb` files.
+- Clean up stale build artifacts and merged worktree `target/` folders regularly (e.g. `cargo sweep --time 7 --recursive` on main checkouts and `--time 3` on `~/.compi/worktrees`, stopping any `cargo dev` runner in a worktree first).
