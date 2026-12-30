@@ -6248,7 +6248,12 @@ impl CompiApp {
                 }))
             })
             .tooltip_show_delay(controls::tooltip_delay())
-            .tooltip(controls::tooltip(title, reason.map(Into::into), None))
+            .tooltip(controls::tooltip_below_y(
+                CHROME_HEIGHT,
+                title,
+                reason.map(Into::into),
+                None,
+            ))
             .child(chrome_icon(
                 icon,
                 color(if active {
@@ -6289,7 +6294,12 @@ impl CompiApp {
             .when(self.context_menu.is_none(), |button| {
                 button
                     .tooltip_show_delay(controls::tooltip_delay())
-                    .tooltip(controls::tooltip("Pane actions", None, None))
+                    .tooltip(controls::tooltip_below_y(
+                        CHROME_HEIGHT,
+                        "Pane actions",
+                        None,
+                        None,
+                    ))
             })
             .child(chrome_icon(ChromeIcon::PaneActions, color(colors.muted)))
             .into_any_element()
@@ -6355,20 +6365,60 @@ impl CompiApp {
             };
             let (tooltip_title, tooltip_detail) =
                 self.tab_tooltip(tab, &full_title, headline.is_some());
-            // The tab's project, then its group, above what its panes report.
-            let context = [
-                tab.project
-                    .as_ref()
-                    .map(|project| format!("{} · {}", self.project_name(project), project.root)),
-                self.tab_group(&tab.id)
-                    .map(|group| format!("In {}", tab_groups::group_title(group))),
-            ];
-            let tooltip_detail = context
-                .into_iter()
-                .flatten()
-                .chain(tooltip_detail.map(|detail| detail.to_string()))
-                .reduce(|lines, line| format!("{lines}\n{line}"))
-                .map(SharedString::from);
+            let tab_chat = self.tab_chat_content(tab);
+            let tab_leading = tab_chat
+                .map(|chat| controls::TooltipIcon::Image(chat::harness_mark(chat.harness)))
+                .unwrap_or(controls::TooltipIcon::Glyph(
+                    controls::IconName::SquareTerminal,
+                ));
+            let tab_badge = headline.map(|headline| {
+                (
+                    crate::program_status::state_label(headline.state).into(),
+                    self.program_state_color(headline.state),
+                )
+            });
+            let mut tab_rows: Vec<controls::TooltipRow> = Vec::new();
+            if let Some(branch) = tab_chat
+                .and_then(|chat| chat.worktree.as_ref())
+                .map(|wt| wt.branch.trim())
+                .filter(|branch| !branch.is_empty())
+            {
+                tab_rows.push(controls::TooltipRow::new(
+                    Some(controls::TooltipIcon::Glyph(controls::IconName::GitBranch)),
+                    branch.to_owned(),
+                ));
+            }
+            if let Some(project) = tab.project.as_ref() {
+                let mut parts = vec![self.project_name(project)];
+                let short_root = chat::folder_label(&project.root);
+                if !short_root.is_empty() && short_root.as_ref() != parts[0] {
+                    parts.push(short_root.to_string());
+                }
+                tab_rows.push(controls::TooltipRow::new(
+                    Some(controls::TooltipIcon::Glyph(controls::IconName::Folder)),
+                    parts.join(" · "),
+                ));
+            }
+            if let Some(group) = self.tab_group(&tab.id) {
+                tab_rows.push(controls::TooltipRow::new(
+                    Some(controls::TooltipIcon::Glyph(controls::IconName::ListTree)),
+                    format!("In {}", tab_groups::group_title(group)),
+                ));
+            }
+            if let Some(detail) = tooltip_detail {
+                let dot = headline.map(|h| {
+                    controls::TooltipIcon::Dot(self.program_state_color(h.state))
+                });
+                for line in detail.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                    tab_rows.push(controls::TooltipRow::new(dot, line.to_owned()));
+                }
+            }
+            let tab_hover_card = controls::TooltipCard {
+                leading: Some(tab_leading),
+                title: tooltip_title.into(),
+                badge: tab_badge,
+                rows: tab_rows,
+            };
             // Not over its own menu or while the tab is dragged.
             let tooltip = !self.tab_menu_open()
                 && self.context_menu.is_none()
@@ -6517,7 +6567,10 @@ impl CompiApp {
                             .when(tooltip, |label| {
                                 label
                                     .tooltip_show_delay(controls::tooltip_delay())
-                                    .tooltip(controls::tooltip(tooltip_title, tooltip_detail, None))
+                                    .tooltip(controls::tooltip_card_below_y(
+                                        CHROME_HEIGHT,
+                                        tab_hover_card,
+                                    ))
                             }),
                     )
                     .child(
@@ -6547,7 +6600,8 @@ impl CompiApp {
                                         })
                                         .on_click(on_close)
                                         .tooltip_show_delay(controls::tooltip_delay())
-                                        .tooltip(controls::tooltip(
+                                        .tooltip(controls::tooltip_below_y(
+                                            CHROME_HEIGHT,
                                             close_title,
                                             Some("Ends the processes in its panes".into()),
                                             None,

@@ -218,10 +218,17 @@ pub(super) struct SidebarCard {
     hidden: bool,
     pinned: bool,
     selected: bool,
-    /// One line per pane: what it is and what runs in it, for the card's hover.
-    panes: Vec<String>,
+    /// One structured entry per pane: its icon and summary line, for the card's hover.
+    panes: Vec<PaneSummary>,
     /// How many panes the tab has, by kind, when it has more than one ("2 threads").
     count: Option<String>,
+}
+
+/// One pane inside a sidebar card's hover details.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PaneSummary {
+    icon: controls::TooltipIcon,
+    line: String,
 }
 
 /// What a pane holds, for a card's count.
@@ -508,6 +515,7 @@ fn copy_entry(
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
         }
     })
+    .icon(IconName::Copy)
     .disabled_because(reason)
     .into()
 }
@@ -546,13 +554,28 @@ impl CardAction {
             Self::Close => "Close",
         }
     }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::Pin => IconName::Pin,
+            Self::Unpin => IconName::PinOff,
+            Self::Rename => IconName::Pencil,
+            Self::CopyPath | Self::CopyThreadId => IconName::Copy,
+            Self::NewThreadInWorktree => IconName::GitBranch,
+            Self::RemoveWorktree => IconName::Trash,
+            Self::MoveToWorkspace => IconName::MoveRight,
+            Self::AddToTabGroup => IconName::Tag,
+            Self::RemoveFromTabGroup | Self::Close => IconName::X,
+            Self::MoveToNewWindow => IconName::Monitor,
+        }
+    }
 }
 
 /// What a row of a project header's menu does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProjectAction {
-    NewTerminal,
     NewThread,
+    NewTerminal,
     Review,
     CopyPath,
     Settings,
@@ -561,11 +584,21 @@ enum ProjectAction {
 impl ProjectAction {
     fn label(self) -> &'static str {
         match self {
-            Self::NewTerminal => "New terminal here",
-            Self::NewThread => "New thread here",
+            Self::NewThread => "New thread",
+            Self::NewTerminal => "New terminal",
             Self::Review => "Review",
             Self::CopyPath => "Copy path",
             Self::Settings => "Project settings…",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::NewThread => IconName::MessageSquarePlus,
+            Self::NewTerminal => IconName::SquareTerminal,
+            Self::Review => IconName::GitCommitHorizontal,
+            Self::CopyPath => IconName::Copy,
+            Self::Settings => IconName::FolderCog,
         }
     }
 }
@@ -627,12 +660,11 @@ fn card_menu_rows(
 fn project_menu_rows(has_workspace: bool) -> MenuRows<ProjectAction> {
     let reason = (!has_workspace).then_some("Open a workspace first");
     vec![
-        Some((ProjectAction::NewTerminal, reason)),
         Some((ProjectAction::NewThread, reason)),
+        Some((ProjectAction::NewTerminal, reason)),
         Some((ProjectAction::Review, reason)),
         None,
         Some((ProjectAction::CopyPath, None)),
-        None,
         Some((ProjectAction::Settings, None)),
     ]
 }
@@ -841,7 +873,7 @@ impl CompiApp {
             pinned: self.state.pinned_tabs.contains(&tab.id),
             selected: selected_tab == Some(&tab.id),
             count: pane_count(&panes.iter().map(|(kind, _)| *kind).collect::<Vec<_>>()),
-            panes: panes.into_iter().map(|(_, line)| line).collect(),
+            panes: panes.into_iter().map(|(_, summary)| summary).collect(),
         }
     }
 
@@ -856,9 +888,8 @@ impl CompiApp {
         })
     }
 
-    /// Each of the tab's panes, in layout order: its kind, and a line naming it and what
-    /// runs in it ("OMP · fix login · Working", "Terminal · npm run dev").
-    fn tab_pane_lines(&self, tab: &WorkspaceTab) -> Vec<(PaneKind, String)> {
+    /// Each of the tab's panes, in layout order: its kind, icon, and summary line.
+    fn tab_pane_lines(&self, tab: &WorkspaceTab) -> Vec<(PaneKind, PaneSummary)> {
         crate::arrangement::leaves(&tab.layout)
             .into_iter()
             .zip(self.tab_panes(tab))
@@ -868,40 +899,76 @@ impl CompiApp {
                     .filter(|state| *state != ProgramState::Idle)
                     .map(crate::program_status::state_label);
                 // A terminal showing a chat (its view) counts as the thread it shows.
-                let (kind, mut line) = match leaf.shown_content() {
+                let (kind, icon, mut line) = match leaf.shown_content() {
                     Some(PaneContent::Chat(chat)) => {
                         let title = self
                             .thread_name(&chat.id)
                             .unwrap_or_else(|| "New thread".to_owned());
                         let mut line = format!("{} · {title}", chat.harness.name());
-                        if let Some(model) = self.sidebar_chat_model(&chat.id) {
+                        let model = self.sidebar_chat_model(&chat.id);
+                        let icon = model
+                            .as_ref()
+                            .and_then(|model| {
+                                let provider = model.group.as_deref().or_else(|| {
+                                    model.value.split_once('/').map(|(provider, _)| provider)
+                                });
+                                crate::gui::model_icons::for_model(&model.value, &model.name)
+                                    .or_else(|| {
+                                        provider.and_then(crate::gui::model_icons::for_provider)
+                                    })
+                            })
+                            .or_else(|| {
+                                chat.harness
+                                    .entry()
+                                    .own_models
+                                    .then(|| crate::gui::model_icons::for_harness(chat.harness))
+                                    .flatten()
+                            })
+                            .map(controls::TooltipIcon::Svg)
+                            .unwrap_or_else(|| {
+                                controls::TooltipIcon::Image(super::chat::harness_mark(
+                                    chat.harness,
+                                ))
+                            });
+                        if let Some(model) = model {
                             line.push_str(" · ");
                             line.push_str(&model.name);
                         }
-                        (PaneKind::Thread, line)
+                        (PaneKind::Thread, icon, line)
                     }
                     Some(content) => {
                         let label = content.label();
+                        let icon = match content {
+                            PaneContent::Files(_) => controls::TooltipIcon::Glyph(IconName::Folder),
+                            PaneContent::Review(_) => {
+                                controls::TooltipIcon::Glyph(IconName::FileDiff)
+                            }
+                            _ => controls::TooltipIcon::Glyph(IconName::List),
+                        };
                         let line = if pane.title == label {
                             label.to_owned()
                         } else {
                             format!("{label} · {}", pane.title)
                         };
-                        (PaneKind::Other, line)
+                        (PaneKind::Other, icon, line)
                     }
-                    None => (PaneKind::Terminal, format!("Terminal · {}", pane.title)),
+                    None => (
+                        PaneKind::Terminal,
+                        controls::TooltipIcon::Glyph(IconName::SquareTerminal),
+                        format!("Terminal · {}", pane.title),
+                    ),
                 };
                 if let Some(state) = state {
                     line.push_str(" · ");
                     line.push_str(state);
                 }
-                (kind, line)
+                (kind, PaneSummary { icon, line })
             })
             .collect()
     }
 
     /// The chat the tab shows: a chat pane's, or a terminal's showing its chat view.
-    fn tab_chat_content<'a>(&self, tab: &'a WorkspaceTab) -> Option<&'a ChatContent> {
+    pub(super) fn tab_chat_content<'a>(&self, tab: &'a WorkspaceTab) -> Option<&'a ChatContent> {
         let mut found = Vec::new();
         leaves(&tab.layout, &mut found);
         found
@@ -1671,13 +1738,16 @@ impl CompiApp {
         let entries = menu_entries(rows, |action, reason| match action {
             CardAction::CopyPath => copy_entry(action.label(), path.clone(), reason),
             CardAction::CopyThreadId => copy_entry(action.label(), chat.clone(), reason),
-            CardAction::MoveToWorkspace => controls::submenu(
+            CardAction::MoveToWorkspace => controls::submenu_with_icon(
+                action.icon(),
                 action.label(),
                 self.move_to_workspace_entries(&id, &session, cx),
             ),
-            CardAction::AddToTabGroup => {
-                controls::submenu(action.label(), self.tab_group_entries(&id, cx))
-            }
+            CardAction::AddToTabGroup => controls::submenu_with_icon(
+                action.icon(),
+                action.label(),
+                self.tab_group_entries(&id, cx),
+            ),
             _ => {
                 let id = id.clone();
                 let chat_content = chat_content.clone();
@@ -1724,6 +1794,7 @@ impl CompiApp {
                         cx.notify();
                     }),
                 )
+                .icon(action.icon())
                 .disabled_because(reason)
                 .into()
             }
@@ -1766,6 +1837,7 @@ impl CompiApp {
                     this.new_workspace(vec![tab.clone()], window, cx);
                 }),
             )
+            .icon(IconName::Plus)
             .into(),
         );
         entries
@@ -1792,6 +1864,7 @@ impl CompiApp {
                     cx.notify();
                 }),
             )
+            .icon(IconName::FolderPlus)
             .into(),
         ];
         for group in self.project_groups() {
@@ -1821,10 +1894,11 @@ impl CompiApp {
                         cx.notify();
                     }),
                 )
+                .icon(IconName::X)
                 .into(),
             );
         }
-        controls::submenu("Group", entries)
+        controls::submenu_with_icon(IconName::FolderOpen, "Group", entries)
     }
 
     /// Project actions keep the workspace selection separate from the project folder.
@@ -1869,11 +1943,13 @@ impl CompiApp {
                     cx.notify();
                 }),
             )
+            .icon(action.icon())
             .disabled_because(reason)
             .into()
         });
-        entries.push(MenuEntry::Separator);
-        entries.push(self.project_group_entries(project, cx));
+        // Tuck `Group ›` into the management group right before `Project settings…`.
+        let insert_at = entries.len().saturating_sub(1);
+        entries.insert(insert_at, self.project_group_entries(project, cx));
         self.open_menu(position, Anchor::TopLeft, entries, window, cx);
     }
 
@@ -2580,17 +2656,22 @@ impl CompiApp {
         let muted = modal_text_color(colors.muted, &colors);
         let fold = group.to_owned();
         let menu = group.to_owned();
-        let tooltip = controls::tooltip(
-            group.to_owned(),
-            Some(
-                if folded {
-                    "Click to unfold this group"
-                } else {
-                    "Click to fold this group"
-                }
-                .into(),
-            ),
-            None,
+        let sidebar_right = self.sidebar_full_extent();
+        let tooltip = controls::tooltip_card_beside_x(
+            sidebar_right,
+            controls::TooltipCard {
+                leading: Some(controls::TooltipIcon::Glyph(IconName::ListTree)),
+                title: group.to_owned().into(),
+                badge: None,
+                rows: vec![controls::TooltipRow::new(
+                    None,
+                    if folded {
+                        "Click to unfold this group"
+                    } else {
+                        "Click to fold this group"
+                    },
+                )],
+            },
         );
         div()
             .id(("sidebar-group", row))
@@ -2709,36 +2790,125 @@ impl CompiApp {
         drop_target: bool,
         line: Option<bool>,
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> AnyElement {
         let colors = *self.colors();
         let muted = modal_text_color(colors.muted, &colors);
         let icon = self.project_icon(Some(&section.project), ICON_MARK);
         let name = self.project_name(&section.project);
-        let tooltip = controls::tooltip(
-            name.clone(),
-            Some(section.project.root.clone().into()),
-            None,
+        let sidebar_right = self.sidebar_full_extent();
+        let tooltip = controls::tooltip_card_beside_x(
+            sidebar_right,
+            controls::TooltipCard {
+                leading: Some(controls::TooltipIcon::Glyph(IconName::Folder)),
+                title: name.clone().into(),
+                badge: section.state().filter(|_| section.folded).map(|state| {
+                    (
+                        crate::program_status::state_label(state).into(),
+                        self.program_state_color(state),
+                    )
+                }),
+                rows: vec![controls::TooltipRow::new(
+                    Some(controls::TooltipIcon::Glyph(IconName::Folder)),
+                    super::chat::folder_label(&section.project.root),
+                )],
+            },
         );
         let dot = section.state().filter(|_| section.folded).map(|state| {
+            let state_rgb = self.program_state_color(state);
+            let active_rows: Vec<controls::TooltipRow> = section
+                .cards
+                .iter()
+                .filter_map(|card| {
+                    let card_state = card.state?;
+                    let card_rgb = self.program_state_color(card_state);
+                    Some(controls::TooltipRow::new(
+                        Some(controls::TooltipIcon::Dot(card_rgb)),
+                        format!(
+                            "{} · {}",
+                            card.title,
+                            crate::program_status::state_label(card_state)
+                        ),
+                    ))
+                })
+                .take(4)
+                .collect();
+            let status_card = controls::TooltipCard {
+                leading: Some(controls::TooltipIcon::Dot(state_rgb)),
+                title: crate::program_status::state_label(state).into(),
+                badge: None,
+                rows: active_rows,
+            };
             div()
                 .id(("sidebar-project-status", row))
                 .flex_none()
-                .size(ui_rems(DOT))
-                .rounded_full()
-                .bg(color(self.program_state_color(state)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(controls::status_indicator(state, color(state_rgb)))
                 .tooltip_show_delay(controls::tooltip_delay())
-                .tooltip(controls::tooltip(
-                    crate::program_status::state_label(state),
-                    None,
-                    None,
-                ))
+                .tooltip(controls::tooltip_card_beside_x(sidebar_right, status_card))
         });
         let fold_project = section.project.clone();
         let menu_project = section.project.clone();
         let drop_project = section.project.clone();
         let over_project = section.project.clone();
         let dragged = self.project_drag(&section.project);
-        div()
+        let active_session = self
+            .workspace
+            .as_ref()
+            .and_then(|workspace| self.state.selected_session(workspace))
+            .map(|session| session.id.clone());
+        let no_workspace = active_session
+            .is_none()
+            .then_some("Open a workspace first");
+        let thread_project = section.project.clone();
+        let thread_session = active_session.clone();
+        let quick_thread = controls::icon_button(
+            ("sidebar-project-new-thread", row),
+            IconName::MessageSquarePlus,
+            "New thread here",
+        )
+        .disabled_because(no_workspace)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if let Some(session) = &thread_session {
+                this.new_project_thread(session.clone(), &thread_project);
+                cx.notify();
+            }
+            cx.stop_propagation();
+        }));
+        let term_project = section.project.clone();
+        let term_session = active_session;
+        let quick_terminal = controls::icon_button(
+            ("sidebar-project-new-terminal", row),
+            IconName::SquareTerminal,
+            "New terminal here",
+        )
+        .disabled_because(no_workspace)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if let Some(session) = &term_session {
+                this.new_project_terminal(session.clone(), &term_project);
+                cx.notify();
+            }
+            cx.stop_propagation();
+        }));
+        let actions_project = section.project.clone();
+        let actions_button = controls::icon_button(
+            ("sidebar-project-actions", row),
+            IconName::Ellipsis,
+            "Project actions",
+        )
+        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            // Open beside the sidebar seam so the menu never covers the header or cards.
+            let y = (event.position().y - px(10.0)).max(px(CHROME_HEIGHT + 6.0));
+            let pos = Point::new(px(sidebar_right + 6.0), y);
+            this.open_project_menu(actions_project.clone(), pos, window, cx);
+            cx.stop_propagation();
+        }));
+        let has_cards = !section.cards.is_empty();
+        let folded = section.folded;
+        let count_text = (folded && has_cards).then(|| section.cards.len().to_string());
+        let hover_bg = color(colors.surface_hover);
+        let row_shell = div()
             .id(("sidebar-project", row))
             .relative()
             .mx_2()
@@ -2752,12 +2922,8 @@ impl CompiApp {
             .gap_2()
             .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(color(if section.folded {
-                muted
-            } else {
-                colors.foreground
-            }))
-            .when(!section.cards.is_empty(), |header| {
+            .text_color(color(if folded { muted } else { colors.foreground }))
+            .when(has_cards, |header| {
                 header
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2815,40 +2981,51 @@ impl CompiApp {
                     .child(name),
             )
             .children(dot)
-            .when(section.folded && !section.cards.is_empty(), |header| {
-                header.child(
-                    div()
-                        .flex_none()
-                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(color(muted))
-                        .child(section.cards.len().to_string()),
-                )
-            })
-            .when(!section.cards.is_empty(), |header| {
+            .children(count_text.map(|count| {
+                div()
+                    .flex_none()
+                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(color(muted))
+                    .child(count)
+            }))
+            .when(has_cards, |header| {
                 header.child(controls::glyph(
-                    if section.folded {
+                    if folded {
                         IconName::ChevronRight
                     } else {
                         IconName::ChevronDown
                     },
                     color(muted),
                 ))
-            })
-            .child({
-                let project = section.project.clone();
-                controls::icon_button(
-                    ("sidebar-project-actions", row),
-                    IconName::Ellipsis,
-                    "Project actions",
+            });
+        controls::hover_fade(("sidebar-project-fade", row), move |fade, _, _| {
+            row_shell
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right(px(28.0))
+                        .flex()
+                        .items_center()
+                        .opacity(fade.hover)
+                        .when(fade.hover == 0.0, |strip| strip.invisible())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .pl_1()
+                                .rounded(ui_rems(RADIUS_CONTROL))
+                                .bg(hover_bg)
+                                .child(quick_thread)
+                                .child(quick_terminal),
+                        ),
                 )
-                .on_click(cx.listener(
-                    move |this, event: &ClickEvent, window, cx| {
-                        this.open_project_menu(project.clone(), event.position(), window, cx);
-                        cx.stop_propagation();
-                    },
-                ))
-            })
+                .child(actions_button)
+        })
+        .into_any_element()
     }
 
     fn render_card(
@@ -2880,46 +3057,70 @@ impl CompiApp {
         } else {
             controls::glyph(IconName::SquareTerminal, muted).into_any_element()
         };
+        let sidebar_right = self.sidebar_full_extent();
         let dot = card.state.map(|state| {
+            let state_rgb = self.program_state_color(state);
+            let label = crate::program_status::state_label(state);
+            let detail_rows: Vec<controls::TooltipRow> = self
+                .tab_by_id(&card.tab)
+                .map(|tab| self.tab_program_detail(tab))
+                .unwrap_or_default()
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.eq_ignore_ascii_case(label))
+                .take(4)
+                .map(|line| {
+                    controls::TooltipRow::new(
+                        Some(controls::TooltipIcon::Dot(state_rgb)),
+                        line.to_owned(),
+                    )
+                })
+                .collect();
+            let status_card = controls::TooltipCard {
+                leading: Some(controls::TooltipIcon::Dot(state_rgb)),
+                title: label.into(),
+                badge: None,
+                rows: detail_rows,
+            };
             div()
                 .id(("sidebar-card-status", index))
                 .flex_none()
-                .size(ui_rems(DOT))
-                .rounded_full()
-                .bg(color(self.program_state_color(state)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(controls::status_indicator(state, color(state_rgb)))
                 .tooltip_show_delay(controls::tooltip_delay())
-                .tooltip(controls::tooltip(
-                    crate::program_status::state_label(state),
-                    None,
-                    None,
-                ))
+                .tooltip(controls::tooltip_card_beside_x(sidebar_right, status_card))
         });
-        let mut detail = vec![format!(
-            "{} · {}",
-            self.project_name(&card.project),
-            card.folder.as_deref().unwrap_or(&card.project.root)
-        )];
-        if let Some(branch) = &card.worktree {
-            detail.insert(0, format!("Worktree · {branch}"));
-        }
-        if card.pinned {
-            detail.push("Pinned".to_owned());
-        }
-        if card.hidden {
-            detail.push("Hidden".to_owned());
-        }
-        // What runs in each pane comes first, then where the tab is.
-        let hover: Vec<String> = card
-            .panes
-            .iter()
-            .cloned()
-            .chain(std::iter::once(String::new()))
-            .chain(detail)
-            .collect();
+        let hover_badge = card
+            .state
+            .map(|state| {
+                (
+                    crate::program_status::state_label(state),
+                    self.program_state_color(state),
+                )
+            })
+            .or_else(|| card.draft.then_some(("Draft", colors.muted)));
+        let hover_leading = card
+            .chat
+            .map(|harness| controls::TooltipIcon::Image(super::chat::harness_mark(harness)))
+            .unwrap_or(controls::TooltipIcon::Glyph(IconName::SquareTerminal));
+        let hover_card = sidebar_card_tooltip_card(
+            hover_leading,
+            &card.title,
+            hover_badge,
+            &card.panes,
+            &self.project_name(&card.project),
+            &card.project.root,
+            card.folder.as_deref(),
+            card.worktree.as_deref(),
+            card.pinned,
+            card.hidden,
+        );
         let tooltip = self
             .context_menu
             .is_none()
-            .then(|| controls::tooltip(card.title.clone(), Some(hover.join("\n").into()), None));
+            .then(|| controls::tooltip_card_beside_x(sidebar_right, hover_card));
         // The title has the card's whole width on its own line; the model, worktree,
         // count, note and status follow, muted, on the line under it. A card with only
         // a count, note or status keeps them beside its title on one line.
@@ -3167,6 +3368,90 @@ impl CompiApp {
             )
             .child(row)
             .into_any_element()
+    }
+}
+
+/// Compact, icon-aligned hover card for a sidebar tab/thread:
+/// strips any pane segment repeating `title` or the header status badge, pairs each pane
+/// with its real model/terminal icon, shows worktree branch with a branch glyph, and
+/// shortens filesystem paths.
+#[allow(clippy::too_many_arguments)]
+fn sidebar_card_tooltip_card(
+    leading: controls::TooltipIcon,
+    title: &str,
+    badge: Option<(&'static str, u32)>,
+    panes: &[PaneSummary],
+    project_name: &str,
+    project_root: &str,
+    folder: Option<&str>,
+    worktree: Option<&str>,
+    pinned: bool,
+    hidden: bool,
+) -> controls::TooltipCard {
+    let trimmed_title = title.trim();
+    let badge_label = badge.map(|(label, _)| label);
+    let mut rows: Vec<controls::TooltipRow> = Vec::new();
+    let max_panes = 4;
+    for pane in panes.iter().take(max_panes) {
+        let cleaned: Vec<&str> = pane
+            .line
+            .split(" · ")
+            .map(str::trim)
+            .filter(|part| {
+                !part.is_empty()
+                    && !part.eq_ignore_ascii_case(trimmed_title)
+                    && !(panes.len() == 1
+                        && badge_label
+                            .is_some_and(|label| part.eq_ignore_ascii_case(label)))
+            })
+            .collect();
+        if !cleaned.is_empty() {
+            rows.push(controls::TooltipRow::new(
+                Some(pane.icon),
+                cleaned.join(" · "),
+            ));
+        }
+    }
+    if panes.len() > max_panes {
+        rows.push(controls::TooltipRow::new(
+            None,
+            format!("+{} more panes", panes.len() - max_panes),
+        ));
+    }
+    if let Some(branch) = worktree.map(str::trim).filter(|branch| !branch.is_empty()) {
+        rows.push(controls::TooltipRow::new(
+            Some(controls::TooltipIcon::Glyph(IconName::GitBranch)),
+            branch.to_owned(),
+        ));
+    }
+    let mut meta: Vec<String> = Vec::new();
+    if !project_name.trim().is_empty() {
+        meta.push(project_name.trim().to_owned());
+    }
+    let location = folder.unwrap_or(project_root).trim();
+    if !location.is_empty() {
+        let short = super::chat::folder_label(location);
+        if !short.is_empty() && !short.eq_ignore_ascii_case(project_name.trim()) {
+            meta.push(short.to_string());
+        }
+    }
+    if pinned {
+        meta.push("Pinned".to_owned());
+    }
+    if hidden {
+        meta.push("Hidden".to_owned());
+    }
+    if !meta.is_empty() {
+        rows.push(controls::TooltipRow::new(
+            Some(controls::TooltipIcon::Glyph(IconName::Folder)),
+            meta.join(" · "),
+        ));
+    }
+    controls::TooltipCard {
+        leading: Some(leading),
+        title: title.to_owned().into(),
+        badge: badge.map(|(label, rgb)| (label.into(), rgb)),
+        rows,
     }
 }
 
@@ -3440,12 +3725,11 @@ mod tests {
         assert_eq!(
             rows,
             [
-                Some((ProjectAction::NewTerminal, None)),
                 Some((ProjectAction::NewThread, None)),
+                Some((ProjectAction::NewTerminal, None)),
                 Some((ProjectAction::Review, None)),
                 None,
                 Some((ProjectAction::CopyPath, None)),
-                None,
                 Some((ProjectAction::Settings, None)),
             ]
         );
@@ -3455,8 +3739,8 @@ mod tests {
                 .map(|(action, _)| action.label())
                 .collect::<Vec<_>>(),
             [
-                "New terminal here",
-                "New thread here",
+                "New thread",
+                "New terminal",
                 "Review",
                 "Copy path",
                 "Project settings…"
@@ -3470,8 +3754,8 @@ mod tests {
         assert_eq!(
             unavailable,
             [
-                ProjectAction::NewTerminal,
                 ProjectAction::NewThread,
+                ProjectAction::NewTerminal,
                 ProjectAction::Review
             ]
         );
@@ -3633,6 +3917,42 @@ mod tests {
         assert_eq!(
             new_workspace_label(["Main", "Workspace 3", "Workspace 4"]),
             "Workspace 5"
+        );
+    }
+
+    #[test]
+    fn sidebar_hover_deduplicates_title_and_shortens_worktree_path() {
+        let pane_icon = controls::TooltipIcon::Glyph(IconName::Bot);
+        let card = sidebar_card_tooltip_card(
+            controls::TooltipIcon::Glyph(IconName::SquareTerminal),
+            "Haste Layer 2 — Windows Activity & iPhone Duo",
+            Some(("Done", 0x3b82f6ff)),
+            &[PaneSummary {
+                icon: pane_icon,
+                line: "OMP · Haste Layer 2 — Windows Activity & iPhone Duo · GPT-6.3 Astra · Done"
+                    .to_owned(),
+            }],
+            "haste",
+            r"C:\Users\johns\OneDrive\Desktop\Proj\haste",
+            Some(r"C:\Users\johns\.compi\worktrees\haste\31380c"),
+            Some("compi/haste-layer-2-windows-activity-iphone"),
+            true,
+            false,
+        );
+        assert_eq!(card.badge, Some(("Done".into(), 0x3b82f6ff)));
+        assert_eq!(
+            card.rows,
+            vec![
+                controls::TooltipRow::new(Some(pane_icon), "OMP · GPT-6.3 Astra"),
+                controls::TooltipRow::new(
+                    Some(controls::TooltipIcon::Glyph(IconName::GitBranch)),
+                    "compi/haste-layer-2-windows-activity-iphone",
+                ),
+                controls::TooltipRow::new(
+                    Some(controls::TooltipIcon::Glyph(IconName::Folder)),
+                    "haste · …/haste/31380c · Pinned",
+                ),
+            ]
         );
     }
 }

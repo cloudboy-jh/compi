@@ -50,6 +50,7 @@ use super::{
 };
 use crate::theme::{SpinnerStyle, ThemeColors};
 use compi_protocol::chat::{AgentMark, ChatHarness};
+use compi_protocol::program_status::ProgramState;
 use gpui::{
     Anchor, AnyElement, AnyView, App, AssetSource, Bounds, ClickEvent, Context, DismissEvent, Div,
     ElementId, Entity, FocusHandle, Focusable as _, FontWeight, Global, IntoElement, KeyDownEvent,
@@ -65,7 +66,6 @@ use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::popover::Popover;
 use gpui_component::tag::Tag;
 use gpui_component::theme::Theme;
-use gpui_component::tooltip::Tooltip;
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable, Sizable as _, Size, ThemeStyled as _,
 };
@@ -1497,6 +1497,125 @@ pub(super) fn spinner_still(style: SpinnerStyle, tint: gpui::Hsla, size: f32) ->
     .into_any_element()
 }
 
+/// Living status indicator for sidebar rows and terminal panes:
+/// - `Working`: mini Compi spinner (uses the user's chosen `SpinnerStyle`, static when
+///   motion is reduced).
+/// - `Blocked` ("Needs you"): amber dot with a breathing outer pulse ring.
+/// - `Done`: calm green dot with a subtle translucent halo.
+/// - `Error`: crisp red dot with a subtle danger halo.
+/// - `Idle`: quiet muted micro-dot.
+pub(super) fn status_indicator(state: ProgramState, tint: gpui::Hsla) -> AnyElement {
+    const BOX: f32 = 12.0;
+    match state {
+        ProgramState::Working => {
+            let icon = if motion::reduced() {
+                spinner_still(spinner_style(), tint, 11.0)
+            } else {
+                spinner_at(spinner_style(), tint, 11.0)
+            };
+            div()
+                .flex_none()
+                .size(ui_rems(BOX))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon)
+                .into_any_element()
+        }
+        ProgramState::Blocked => {
+            let reduced = motion::reduced();
+            gpui::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    let cx_pt = bounds.origin.x + bounds.size.width * 0.5;
+                    let cy_pt = bounds.origin.y + bounds.size.height * 0.5;
+                    let (ring_r, ring_alpha) = if reduced {
+                        (px(4.75), 0.30_f32)
+                    } else {
+                        let phase = ((SPINNER_EPOCH.elapsed().as_millis() % 1800) as f32) / 1800.0;
+                        // Smooth expand-and-fade pulse ring.
+                        let eased = 1.0 - (1.0 - phase).powi(2);
+                        let r = 3.2 + 2.6 * eased;
+                        let a = 0.46 * (1.0 - eased);
+                        (px(r), a)
+                    };
+                    if ring_alpha > 0.01 {
+                        window.paint_quad(gpui::outline(
+                            gpui::Bounds::new(
+                                gpui::point(cx_pt - ring_r, cy_pt - ring_r),
+                                gpui::size(ring_r * 2.0, ring_r * 2.0),
+                            ),
+                            tint.opacity(ring_alpha),
+                            gpui::BorderStyle::Solid,
+                        ).corner_radii(ring_r));
+                    }
+                    let core_r = px(2.75);
+                    window.paint_quad(gpui::fill(
+                        gpui::Bounds::new(
+                            gpui::point(cx_pt - core_r, cy_pt - core_r),
+                            gpui::size(core_r * 2.0, core_r * 2.0),
+                        ),
+                        tint,
+                    ).corner_radii(core_r));
+                    if !reduced {
+                        next_spinner_step(60, window, cx);
+                    }
+                },
+            )
+            .flex_none()
+            .size(ui_rems(BOX))
+            .into_any_element()
+        }
+        ProgramState::Done => div()
+            .flex_none()
+            .size(ui_rems(BOX))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .size(ui_rems(9.5))
+                    .rounded_full()
+                    .bg(tint.opacity(0.14))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(ui_rems(5.5)).rounded_full().bg(tint)),
+            )
+            .into_any_element(),
+        ProgramState::Error => div()
+            .flex_none()
+            .size(ui_rems(BOX))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .size(ui_rems(10.0))
+                    .rounded_full()
+                    .bg(tint.opacity(0.20))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(ui_rems(6.0)).rounded_full().bg(tint)),
+            )
+            .into_any_element(),
+        ProgramState::Idle => div()
+            .flex_none()
+            .size(ui_rems(BOX))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .size(ui_rems(5.0))
+                    .rounded_full()
+                    .bg(tint.opacity(0.55)),
+            )
+            .into_any_element(),
+    }
+}
+
 /// A discrete effort ring (`None` draws a dashed `auto` ring; `Some(fraction)` fills
 /// clockwise from 12 o'clock). Reuses the spinner's vector arc geometry.
 pub(super) fn effort_ring(fraction: Option<f32>, tint: gpui::Hsla, size: f32) -> AnyElement {
@@ -1816,23 +1935,208 @@ fn next_spinner_step(step: u64, window: &mut Window, cx: &mut App) {
         .detach();
 }
 
+/// Where a tooltip anchors relative to the pointer or chrome edge so it stays clear
+/// of the hovered item.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TooltipPlacement {
+    /// Below the pointer (flips above near the window's bottom edge).
+    Cursor,
+    /// Just outside the right edge of a vertical column (such as the sidebar).
+    RightOf(f32),
+    /// Just underneath a horizontal bar (such as the top tab strip).
+    BelowY(f32),
+}
+
+/// Computes the window-space anchor corner and origin for a tooltip so it never covers
+/// the element under the pointer.
+fn tooltip_anchor_point(
+    placement: TooltipPlacement,
+    mouse: Point<Pixels>,
+    viewport: gpui::Size<Pixels>,
+) -> (Anchor, Point<Pixels>) {
+    let mx = f32::from(mouse.x);
+    let my = f32::from(mouse.y);
+    let vh = f32::from(viewport.height);
+    match placement {
+        TooltipPlacement::Cursor => {
+            if my + 96.0 > vh {
+                (Anchor::BottomLeft, gpui::point(px(mx), px((my - 12.0).max(8.0))))
+            } else {
+                (Anchor::TopLeft, gpui::point(px(mx), px(my + 18.0)))
+            }
+        }
+        TooltipPlacement::RightOf(right_x) => {
+            let x = right_x + 8.0;
+            if my + 96.0 > vh {
+                (
+                    Anchor::BottomLeft,
+                    gpui::point(px(x), px((my + 14.0).min(vh - 8.0))),
+                )
+            } else {
+                let top_floor = super::CHROME_HEIGHT + 6.0;
+                (
+                    Anchor::TopLeft,
+                    gpui::point(px(x), px((my - 14.0).max(top_floor))),
+                )
+            }
+        }
+        TooltipPlacement::BelowY(bottom_y) => (
+            Anchor::TopLeft,
+            gpui::point(px((mx - 16.0).max(8.0)), px(bottom_y + 6.0)),
+        ),
+    }
+}
+
 /// A tooltip with `title`, an optional muted `detail` line and an optional `key`
-/// (GPUI keystroke syntax) as Kit's `Kbd`, for GPUI's `tooltip`.
+/// (GPUI keystroke syntax) as Kit's `Kbd`, anchored clear of the pointer.
 pub(super) fn tooltip(
+    title: impl Into<SharedString>,
+    detail: Option<SharedString>,
+    key: Option<&'static str>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    tooltip_placed(TooltipPlacement::Cursor, title, detail, key)
+}
+
+/// An icon displayed beside a tooltip title or detail row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TooltipIcon {
+    Glyph(IconName),
+    Svg(&'static str),
+    Image(&'static str),
+    Dot(u32),
+}
+
+/// One structured metadata row inside a [`TooltipCard`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TooltipRow {
+    pub(super) icon: Option<TooltipIcon>,
+    pub(super) text: SharedString,
+}
+
+impl TooltipRow {
+    pub(super) fn new(icon: Option<TooltipIcon>, text: impl Into<SharedString>) -> Self {
+        Self {
+            icon,
+            text: text.into(),
+        }
+    }
+}
+
+/// A rich structured hover card with an optional leading icon, live status badge,
+/// and icon-aligned detail rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TooltipCard {
+    pub(super) leading: Option<TooltipIcon>,
+    pub(super) title: SharedString,
+    pub(super) badge: Option<(SharedString, u32)>,
+    pub(super) rows: Vec<TooltipRow>,
+}
+
+/// A tooltip anchored cleanly below `bottom_y` (for tab bar items and top-bar icons),
+/// so hovering never covers the chip or button.
+pub(super) fn tooltip_below_y(
+    bottom_y: f32,
+    title: impl Into<SharedString>,
+    detail: Option<SharedString>,
+    key: Option<&'static str>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    tooltip_placed(TooltipPlacement::BelowY(bottom_y), title, detail, key)
+}
+
+/// A rich icon-aligned hover card positioned near the cursor.
+pub(super) fn tooltip_card_cursor(
+    card: TooltipCard,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    tooltip_card_placed(TooltipPlacement::Cursor, card)
+}
+
+/// A rich icon-aligned hover card anchored to the right of `right_x` (for sidebar cards
+/// and headers).
+pub(super) fn tooltip_card_beside_x(
+    right_x: f32,
+    card: TooltipCard,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    tooltip_card_placed(TooltipPlacement::RightOf(right_x), card)
+}
+
+/// A rich icon-aligned hover card anchored cleanly below `bottom_y` (for tab chips).
+pub(super) fn tooltip_card_below_y(
+    bottom_y: f32,
+    card: TooltipCard,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    tooltip_card_placed(TooltipPlacement::BelowY(bottom_y), card)
+}
+
+fn tooltip_placed(
+    placement: TooltipPlacement,
     title: impl Into<SharedString>,
     detail: Option<SharedString>,
     key: Option<&'static str>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let title = title.into();
     tooltip_until_press(move |window, cx| {
+        let mouse = window.mouse_position();
+        let viewport = window.viewport_size();
+        let (anchor, position) = tooltip_anchor_point(placement, mouse, viewport);
         let (title, detail) = (title.clone(), detail.clone());
-        Tooltip::element(move |window, cx| {
-            tooltip_text(title.clone(), detail.clone(), key, window, cx)
+        cx.new(move |_| CompiTooltip {
+            body: CompiTooltipBody::Text { title, detail, key },
+            anchor,
+            position,
         })
-        .text_size(px(UI_SMALL_TEXT_SIZE))
-        .rounded(px(RADIUS_CONTROL))
-        .build(window, cx)
+        .into()
     })
+}
+
+fn tooltip_card_placed(
+    placement: TooltipPlacement,
+    card: TooltipCard,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    tooltip_until_press(move |window, cx| {
+        let mouse = window.mouse_position();
+        let viewport = window.viewport_size();
+        let (anchor, position) = tooltip_anchor_point(placement, mouse, viewport);
+        let card = card.clone();
+        cx.new(move |_| CompiTooltip {
+            body: CompiTooltipBody::Card(card),
+            anchor,
+            position,
+        })
+        .into()
+    })
+}
+
+enum CompiTooltipBody {
+    Text {
+        title: SharedString,
+        detail: Option<SharedString>,
+        key: Option<&'static str>,
+    },
+    Card(TooltipCard),
+}
+
+/// Compi's elevated tooltip view, anchored in window space so it stays clear of the
+/// hovered item and wraps cleanly inside a bounded width.
+struct CompiTooltip {
+    body: CompiTooltipBody,
+    anchor: Anchor,
+    position: Point<Pixels>,
+}
+
+impl gpui::Render for CompiTooltip {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match &self.body {
+            CompiTooltipBody::Text { title, detail, key } => {
+                tooltip_text(title.clone(), detail.clone(), *key, window, cx)
+            }
+            CompiTooltipBody::Card(card) => tooltip_card(card, window, cx),
+        };
+        anchored()
+            .anchor(self.anchor)
+            .position(self.position)
+            .snap_to_window_with_margin(px(8.0))
+            .child(content)
+    }
 }
 
 thread_local! {
@@ -1939,13 +2243,14 @@ impl gpui::Render for TooltipFade {
     }
 }
 
-/// How far Kit's tooltip popup (gpui-component 0.7.1) reaches past its content: its
-/// `px_2`/`py_0p5` padding and 1 px border.
-const TOOLTIP_INSET: (f32, f32) = (9.0, 3.0);
+/// Cutout inset around Compi's own tooltip card over WebView2 browser panes.
+const TOOLTIP_INSET: (f32, f32) = (1.0, 1.0);
+/// Maximum width of a tooltip card so long paths or branch names wrap cleanly instead
+/// of stretching across adjacent panes.
+const TOOLTIP_MAX_WIDTH: f32 = 300.0;
 
-/// The tooltip's lines, cut out of any web page they are drawn over. The key is drawn
-/// here rather than by Kit's tooltip, which paints it in the theme's dimmed line-number
-/// color; here it keeps AA contrast.
+/// Compi's elevated tooltip surface: compact width, crisp rim, soft shadow, and browser
+/// cutout so tooltips float cleanly above every pane.
 fn tooltip_text(
     title: SharedString,
     detail: Option<SharedString>,
@@ -1955,9 +2260,26 @@ fn tooltip_text(
 ) -> AnyElement {
     let (colors, _) = control_theme(cx);
     let muted = color(super::modal_text_color(colors.muted, &colors));
+    let lines: Vec<String> = detail
+        .as_deref()
+        .into_iter()
+        .flat_map(|text| text.lines())
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
     div()
         .relative()
-        .py_0p5()
+        .max_w(px(TOOLTIP_MAX_WIDTH))
+        .px_2p5()
+        .py_1p5()
+        .rounded(px(RADIUS_CARD))
+        .bg(color(colors.overlay()))
+        .border_1()
+        .border_color(color(colors.line_strong()))
+        .shadow(overlay_shadow(colors.is_dark()))
+        .text_size(px(UI_SMALL_TEXT_SIZE))
+        .text_color(color(colors.foreground))
         .flex()
         .flex_col()
         .gap_0p5()
@@ -1973,16 +2295,171 @@ fn tooltip_text(
                 .justify_between()
                 .gap_3()
                 .font_weight(FontWeight::MEDIUM)
-                .child(title)
+                .line_height(px(16.0))
+                .child(div().min_w_0().child(title))
                 .children(key.and_then(kbd).map(|key| {
                     key.outline()
+                        .flex_none()
                         .text_color(muted)
                         .text_size(px(UI_MICRO_TEXT_SIZE))
                         .font_weight(FontWeight::NORMAL)
                 })),
         )
-        .when_some(detail, |text, detail| {
-            text.child(div().text_color(muted).child(detail))
+        .when(!lines.is_empty(), |card| {
+            card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .text_size(px(UI_MICRO_TEXT_SIZE))
+                    .line_height(px(15.0))
+                    .text_color(muted)
+                    .children(lines.into_iter().map(|line| div().min_w_0().child(line))),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_tooltip_icon(icon: TooltipIcon, size: f32, tint: gpui::Hsla) -> AnyElement {
+    match icon {
+        TooltipIcon::Glyph(name) => Icon::new(name)
+            .size(px(size))
+            .text_color(tint)
+            .into_any_element(),
+        TooltipIcon::Svg(path) => gpui::svg()
+            .path(path)
+            .flex_none()
+            .size(px(size))
+            .text_color(tint)
+            .into_any_element(),
+        TooltipIcon::Image(path) => gpui::img(path)
+            .flex_none()
+            .size(px(size))
+            .into_any_element(),
+        TooltipIcon::Dot(rgb) => div()
+            .flex_none()
+            .size(px((size * 0.55).max(6.0)))
+            .rounded_full()
+            .bg(color(rgb))
+            .into_any_element(),
+    }
+}
+
+/// Compi's structured hover card with leading icon, live status pill, and icon-aligned
+/// metadata rows.
+fn tooltip_card(card: &TooltipCard, window: &Window, cx: &App) -> AnyElement {
+    let (colors, _) = control_theme(cx);
+    let muted = color(super::modal_text_color(colors.muted, &colors));
+    let fg = color(colors.foreground);
+    let lead_w = 15.0;
+    div()
+        .relative()
+        .max_w(px(TOOLTIP_MAX_WIDTH))
+        .px_2p5()
+        .py_2()
+        .rounded(px(RADIUS_CARD))
+        .bg(color(colors.overlay()))
+        .border_1()
+        .border_color(color(colors.line_strong()))
+        .shadow(overlay_shadow(colors.is_dark()))
+        .text_size(px(UI_SMALL_TEXT_SIZE))
+        .text_color(fg)
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .children(super::workspace::browser::above_pages(
+            TOOLTIP_INSET,
+            window,
+            cx,
+        ))
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap_2p5()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .children(card.leading.map(|icon| {
+                            div()
+                                .flex_none()
+                                .w(px(lead_w))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(render_tooltip_icon(icon, 14.0, fg))
+                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .font_weight(FontWeight::MEDIUM)
+                                .line_height(px(16.0))
+                                .child(card.title.clone()),
+                        ),
+                )
+                .children(card.badge.as_ref().map(|(label, badge_rgb)| {
+                    let badge_bg = blend_rgb(colors.overlay(), *badge_rgb, 0.16);
+                    let badge_border = blend_rgb(colors.overlay(), *badge_rgb, 0.36);
+                    let badge_ink = color(super::modal_text_color(*badge_rgb, &colors));
+                    div()
+                        .flex_none()
+                        .px_1p5()
+                        .py(px(1.0))
+                        .rounded(px(RADIUS_CONTROL))
+                        .bg(color(badge_bg))
+                        .border_1()
+                        .border_color(color(badge_border))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(UI_MICRO_TEXT_SIZE))
+                        .line_height(px(14.0))
+                        .text_color(badge_ink)
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(5.5))
+                                .rounded_full()
+                                .bg(color(*badge_rgb)),
+                        )
+                        .child(label.clone())
+                })),
+        )
+        .when(!card.rows.is_empty(), |surface| {
+            surface.child(
+                div()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(color(colors.line_subtle()))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_size(px(UI_MICRO_TEXT_SIZE))
+                    .line_height(px(15.0))
+                    .text_color(muted)
+                    .children(card.rows.iter().map(|row| {
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .children(row.icon.map(|icon| {
+                                div()
+                                    .flex_none()
+                                    .w(px(lead_w))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(render_tooltip_icon(icon, 12.0, muted))
+                            }))
+                            .child(div().min_w_0().flex_1().child(row.text.clone()))
+                    })),
+            )
         })
         .into_any_element()
 }
@@ -3023,7 +3500,11 @@ pub(super) enum MenuEntry {
     /// A group's heading.
     Label(SharedString),
     /// A row opening more entries beside the menu.
-    Submenu(SharedString, Rc<[MenuEntry]>),
+    Submenu {
+        label: SharedString,
+        icon: Option<IconName>,
+        entries: Rc<[MenuEntry]>,
+    },
 }
 
 impl From<MenuItem> for MenuEntry {
@@ -3037,7 +3518,24 @@ pub(super) fn submenu(
     label: impl Into<SharedString>,
     entries: impl IntoIterator<Item = MenuEntry>,
 ) -> MenuEntry {
-    MenuEntry::Submenu(label.into(), entries.into_iter().collect())
+    MenuEntry::Submenu {
+        label: label.into(),
+        icon: None,
+        entries: entries.into_iter().collect(),
+    }
+}
+
+/// A row with a leading `icon` opening `entries` beside the menu.
+pub(super) fn submenu_with_icon(
+    icon: IconName,
+    label: impl Into<SharedString>,
+    entries: impl IntoIterator<Item = MenuEntry>,
+) -> MenuEntry {
+    MenuEntry::Submenu {
+        label: label.into(),
+        icon: Some(icon),
+        entries: entries.into_iter().collect(),
+    }
 }
 
 /// Kit's menu row for `item`: a plain label, or the label with its colour dot,
@@ -3074,7 +3572,7 @@ fn popup_menu_item(item: &MenuItem) -> PopupMenuItem {
     };
     let on_select = item.on_select.clone();
     let row = match item.icon {
-        Some(icon) => row.icon(Icon::new(icon)),
+        Some(icon) => row.icon(Icon::new(icon).xsmall()),
         None => row,
     };
     row.disabled(item.disabled)
@@ -3124,17 +3622,25 @@ fn fill_menu(
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    menu = menu.max_w(px(POPUP_MAX_WIDTH));
+    menu = menu.min_w(px(176.0)).max_w(px(POPUP_MAX_WIDTH));
     for entry in entries {
         menu = match entry {
             MenuEntry::Item(item) => menu.item(popup_menu_item(item)),
             MenuEntry::Separator => menu.separator(),
             MenuEntry::Label(label) => menu.label(label.clone()),
-            MenuEntry::Submenu(label, entries) => {
+            MenuEntry::Submenu {
+                label,
+                icon,
+                entries,
+            } => {
                 let entries = entries.clone();
-                menu.submenu(label.clone(), window, cx, move |menu, window, cx| {
-                    fill_menu(menu, &entries, window, cx)
-                })
+                menu.submenu_with_icon(
+                    icon.map(|icon| Icon::new(icon).xsmall()),
+                    label.clone(),
+                    window,
+                    cx,
+                    move |menu, window, cx| fill_menu(menu, &entries, window, cx),
+                )
             }
         };
     }
@@ -3248,6 +3754,7 @@ impl RenderOnce for Menu {
                 }
             };
             div()
+                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                 .on_key_down(|_, _, cx| cx.stop_propagation())
                 .child(menu)
         })
@@ -3339,6 +3846,7 @@ impl ContextMenu {
                         .left(shift.x)
                         .top(shift.y)
                         .opacity(progress)
+                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                         .on_key_down(|_, _, cx| cx.stop_propagation())
                         .child(self.menu.clone())
                         .child(
@@ -3571,6 +4079,36 @@ mod tests {
         assert_eq!(jump_target(&labels, 2, "io"), Some(4));
         assert_eq!(jump_target(&labels, 2, "ib"), Some(2));
         assert_eq!(jump_target(&labels, 0, "x"), None);
+    }
+
+    #[test]
+    fn tooltip_anchors_stay_clear_of_cursor_sidebar_and_tab_bar() {
+        let viewport = gpui::size(px(1280.0), px(800.0));
+        // Normal hover sits below the pointer and flips above near the bottom edge.
+        let (anchor, pos) =
+            tooltip_anchor_point(TooltipPlacement::Cursor, gpui::point(px(400.0), px(200.0)), viewport);
+        assert_eq!(anchor, Anchor::TopLeft);
+        assert!(f32::from(pos.y) >= 216.0);
+        let (anchor, pos) =
+            tooltip_anchor_point(TooltipPlacement::Cursor, gpui::point(px(400.0), px(760.0)), viewport);
+        assert_eq!(anchor, Anchor::BottomLeft);
+        assert!(f32::from(pos.y) <= 750.0);
+        // Sidebar hover clears the sidebar right edge.
+        let (anchor, pos) = tooltip_anchor_point(
+            TooltipPlacement::RightOf(280.0),
+            gpui::point(px(120.0), px(260.0)),
+            viewport,
+        );
+        assert_eq!(anchor, Anchor::TopLeft);
+        assert!(f32::from(pos.x) > 280.0);
+        // Tab bar hover clears the tab strip bottom edge.
+        let (anchor, pos) = tooltip_anchor_point(
+            TooltipPlacement::BelowY(crate::gui::CHROME_HEIGHT),
+            gpui::point(px(240.0), px(18.0)),
+            viewport,
+        );
+        assert_eq!(anchor, Anchor::TopLeft);
+        assert!(f32::from(pos.y) > crate::gui::CHROME_HEIGHT);
     }
 
     #[test]

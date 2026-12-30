@@ -487,35 +487,52 @@ impl CompiApp {
         (title, (!detail.is_empty()).then(|| detail.into()))
     }
 
-    /// The tiled pane's status: a dot in the top padding band, which never covers a
-    /// cell, with the pane's records on hover.
+    /// The tiled pane's status indicator for terminal panes (dropped on chat panes,
+    /// which surface their own live working state in the thread and header).
     pub(super) fn render_pane_program_status(
         &self,
         index: usize,
         pane_id: &PaneId,
     ) -> Option<AnyElement> {
+        if self
+            .workspace
+            .as_ref()
+            .and_then(|workspace| content::find_pane_content(workspace, pane_id))
+            .is_some_and(|shown| matches!(shown, PaneContent::Chat(_)))
+        {
+            return None;
+        }
         let records = self.pane_records(pane_id);
         let headline = records.headline()?;
         let (title, _) = self.floating_caption(pane_id);
-        let tint = color(self.program_state_color(headline.state));
+        let state_rgb = self.program_state_color(headline.state);
+        let tint = color(state_rgb);
+        let rows: Vec<controls::TooltipRow> = records
+            .lines()
+            .into_iter()
+            .map(|line| {
+                controls::TooltipRow::new(Some(controls::TooltipIcon::Dot(state_rgb)), line)
+            })
+            .collect();
+        let card = controls::TooltipCard {
+            leading: Some(controls::TooltipIcon::Glyph(IconName::SquareTerminal)),
+            title: status::display_text(&title).into(),
+            badge: Some((status::state_label(headline.state).into(), state_rgb)),
+            rows,
+        };
         Some(
             div()
                 .id(("pane-program-status", index))
                 .absolute()
-                .top_0()
-                .right(px(2.0 * PANE_RADIUS))
-                .w(px(3.0 * TERMINAL_PADDING))
-                .h(px(TERMINAL_PADDING))
+                .top(px(6.0))
+                .right(px(10.0))
+                .size(px(16.0))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().size(px(DOT)).rounded_full().bg(tint))
+                .child(controls::status_indicator(headline.state, tint))
                 .tooltip_show_delay(controls::tooltip_delay())
-                .tooltip(controls::tooltip(
-                    status::display_text(&title),
-                    Some(records.lines().join("\n").into()),
-                    None,
-                ))
+                .tooltip(controls::tooltip_card_cursor(card))
                 .into_any_element(),
         )
     }

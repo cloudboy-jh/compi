@@ -88,6 +88,25 @@ impl PaneAction {
             Self::Close => "Close pane",
         }
     }
+
+    fn icon(self, facts: &PaneFacts) -> IconName {
+        match self {
+            Self::Focus => IconName::Eye,
+            Self::ShowSide if facts.view_shown => IconName::SquareTerminal,
+            Self::ShowSide => match facts.view {
+                Some("Settings") => IconName::Settings,
+                Some("Monitor") => IconName::Gauge,
+                Some("Review") => IconName::GitCommitHorizontal,
+                Some("Browser") => IconName::Globe,
+                _ => IconName::Folder,
+            },
+            Self::MoveToNewTab => IconName::MoveRight,
+            Self::MoveToOwnPane => IconName::Columns2,
+            Self::Float => IconName::Monitor,
+            Self::EndProcess => IconName::Square,
+            Self::CloseView | Self::Close => IconName::X,
+        }
+    }
 }
 
 /// What decides a pane's actions.
@@ -252,7 +271,11 @@ impl CompiApp {
 
     /// The pane action set as a "Pane" submenu, after a row's own actions.
     pub(super) fn pane_submenu(&self, pane_id: &PaneId, cx: &Context<Self>) -> MenuEntry {
-        controls::submenu("Pane", self.pane_action_entries(pane_id, cx))
+        controls::submenu_with_icon(
+            IconName::Columns2,
+            "Pane",
+            self.pane_action_entries(pane_id, cx),
+        )
     }
 
     /// The pane action set for `pane_id` as menu entries, after its paths to copy;
@@ -275,6 +298,7 @@ impl CompiApp {
                 menu_item(*label, move |_, _, cx: &mut App| {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.clone()));
                 })
+                .icon(IconName::Copy)
                 .into()
             })
             .collect();
@@ -289,6 +313,7 @@ impl CompiApp {
                     this.run_pane_action(&pane_id, action, window, cx);
                 }),
             )
+            .icon(action.icon(&facts))
             .key(
                 action
                     .command()
