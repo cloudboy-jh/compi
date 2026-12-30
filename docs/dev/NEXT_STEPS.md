@@ -2,7 +2,9 @@
 
 Product backlog: the vault's `feat and bugs.md`. Shipped work and checks: [Completed work](COMPLETED.md) and [release notes](../user/release-notes.md). Release steps: [Release flow](RELEASE-FLOW.md).
 
-Latest public release: [0.10.3](https://github.com/cloudboy-jh/compi/releases/tag/v0.10.3), daemon protocol 50, workspace format 12. Updating requires consent to restart the local daemon and end its running shells and chats.
+Latest public release: [0.12.0](https://github.com/cloudboy-jh/compi/releases/tag/v0.12.0) (`037ebea`). Both native packages qualify only daemon 0.12.0, protocol 52. Updating requires consent to restart the local daemon and end its running shells and chats.
+
+[Release checks](https://github.com/cloudboy-jh/compi/actions/runs/52825238304) passed. Read back all 12 assets, nine checksums, both signed updates and the signed repair installer. The 0.11.0 Windows client discovered 0.12.0 and displayed its signed summary without downloading it.
 
 ## Next
 
