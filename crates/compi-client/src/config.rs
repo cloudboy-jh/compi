@@ -215,7 +215,7 @@ pub const MAX_FONT_SIZE: f32 = 72.0;
 
 /// Chat text size, `[chat] text_size`, in logical pixels: the size of message text. The
 /// rest of a chat (headers, cards, the composer, its spacing) scales with it.
-pub const DEFAULT_CHAT_TEXT_SIZE: f32 = 15.0;
+pub const DEFAULT_CHAT_TEXT_SIZE: f32 = 14.0;
 pub const MIN_CHAT_TEXT_SIZE: f32 = 10.0;
 pub const MAX_CHAT_TEXT_SIZE: f32 = 32.0;
 
@@ -226,7 +226,7 @@ fn default_chat_text_size() -> f32 {
 /// Sidebar size, `[sidebar] text_size`, and interface size, `[interface] text_size`, in
 /// logical pixels: the body text of the sidebar, and of Settings, Files' header and tabs
 /// and dialogs. Their icons, rows and spacing scale with it.
-pub const DEFAULT_UI_TEXT_SIZE: f32 = 15.0;
+pub const DEFAULT_UI_TEXT_SIZE: f32 = 14.0;
 pub const MIN_UI_TEXT_SIZE: f32 = 11.0;
 pub const MAX_UI_TEXT_SIZE: f32 = 20.0;
 

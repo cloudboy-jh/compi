@@ -26,9 +26,7 @@ use std::cell::Cell;
 const STRIP_WIDTH: f32 = 44.0;
 const NAMED_STRIP_WIDTH: f32 = 148.0;
 const LIST_WIDTH: f32 = 340.0;
-const THINKING_WIDTH: f32 = 176.0;
-/// The strip, list and thinking levels keep this height, so switching tabs or models
-/// never resizes the popover.
+/// The strip, list and thinking levels keep this height in the project picker.
 const BODY_HEIGHT: f32 = 336.0;
 /// A row and the gap under it.
 const ROW_PITCH: f32 = HEIGHT_ROW + ROW_GAP;
@@ -83,8 +81,20 @@ pub(super) struct ModelPicker {
     claim_keyboard: u8,
     /// A draft's strip shows every installed agent, not just its own.
     agents_open: bool,
+    /// Focus handle for the window-level chat model overlay.
+    focus: FocusHandle,
+    /// When it opened: fades in for [`motion::overlay_in()`].
+    opened: Instant,
     /// When it closed: it fades out for [`motion::overlay_out()`], then goes.
     closed: Option<Instant>,
+    /// The thinking slider track's `(left_x, width)` in window pixels as last drawn.
+    slider_bounds: Rc<Cell<Option<(f32, f32)>>>,
+    /// Continuous `0.0..=1.0` position while the user is actively dragging the slider.
+    slider_drag: Option<f32>,
+    /// Whether the pointer is currently over the thinking slider track.
+    slider_hovered: bool,
+    /// Smooth `0.0..=1.0` circle-thumb expansion state and last frame timestamp.
+    slider_scale: Rc<Cell<(f32, Instant)>>,
 }
 
 impl ModelPicker {
@@ -151,11 +161,114 @@ fn project_choices(
     choices
 }
 
-/// The composer card's width as last drawn: the picker, which opens above the card from
-/// its left edge, is as wide.
+/// The composer card's window rect as last drawn, for anchoring the model picker to it.
 #[derive(Default)]
 pub(super) struct PickerAnchor {
-    pub(super) card_width: Cell<Pixels>,
+    pub(super) card_bounds: Cell<Option<Bounds<Pixels>>>,
+}
+
+/// Which side of the composer card the anchored picker rises on (mirrors Tern's `Toward`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickerSide {
+    Above,
+    Below,
+    Over,
+}
+
+/// Composer-anchored, window-adaptive layout for the chat model picker (Tern's `Rise::beside`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PickerGeometry {
+    left: f32,
+    top: f32,
+    width: f32,
+    body_height: f32,
+    side: PickerSide,
+    compact_strip: bool,
+}
+
+/// Places the model picker attached to the chat composer card while adapting its width,
+/// height, and side (above / below / over) to the window viewport so it never overlaps
+/// the tab bar, never clips off-screen, and stays legible in narrow splits.
+fn place_picker_beside_composer(
+    viewport_w: f32,
+    viewport_h: f32,
+    scale: f32,
+    card: Option<(f32, f32, f32, f32)>,
+    has_models: bool,
+    has_thinking: bool,
+) -> PickerGeometry {
+    const RISE_GAP: f32 = 8.0;
+    const RISE_MIN_W: f32 = 500.0;
+    const RISE_MAX_W: f32 = 640.0;
+    const RISE_MAX_H: f32 = 380.0;
+    const RISE_MIN_H: f32 = 220.0;
+
+    let scale = scale.max(0.5);
+    let max_w = (viewport_w - 2.0 * RISE_GAP).max(260.0);
+    let chrome_h = (if has_thinking { 80.0 } else { 0.0 } + 42.0) * scale;
+    let top_safe = CHROME_HEIGHT + RISE_GAP;
+    let bottom_safe = (viewport_h - RISE_GAP).max(top_safe + chrome_h + 96.0);
+    let want_h = (RISE_MAX_H * scale).min(bottom_safe - top_safe);
+    let min_side_h = (RISE_MIN_H * scale).min(want_h);
+
+    let (card_x, card_y, card_w, card_h) = card.unwrap_or((
+        (viewport_w - RISE_MIN_W * scale).max(RISE_GAP) * 0.5,
+        (bottom_safe - 96.0 * scale).max(top_safe),
+        RISE_MIN_W * scale,
+        96.0 * scale,
+    ));
+    let card_bottom = card_y + card_h;
+
+    let width = if has_models {
+        card_w
+            .clamp(RISE_MIN_W * scale, RISE_MAX_W * scale)
+            .min(max_w)
+    } else {
+        card_w.clamp(340.0 * scale, 420.0 * scale).min(max_w)
+    };
+    let left = card_x
+        .min(viewport_w - RISE_GAP - width)
+        .max(RISE_GAP);
+
+    let room_above = (card_y - RISE_GAP - top_safe).max(0.0);
+    let room_below = (bottom_safe - (card_bottom + RISE_GAP)).max(0.0);
+    let room_over = (card_bottom - RISE_GAP - top_safe).max(chrome_h + 96.0);
+
+    let (side, room) = if room_above < want_h && room_below > room_above {
+        (PickerSide::Below, room_below)
+    } else {
+        (PickerSide::Above, room_above)
+    };
+    let (side, room) = if room < min_side_h && room_over > room {
+        (PickerSide::Over, room_over)
+    } else {
+        (side, room)
+    };
+
+    let total_h = want_h.min(room).max(chrome_h + 96.0 * scale).min(bottom_safe - top_safe);
+    let body_height = (total_h - chrome_h).max(96.0 * scale);
+    let top = match side {
+        PickerSide::Above => (card_y - RISE_GAP - total_h).max(top_safe),
+        PickerSide::Below => (card_bottom + RISE_GAP).min(bottom_safe - total_h).max(top_safe),
+        PickerSide::Over => (card_bottom - RISE_GAP - total_h).max(top_safe),
+    };
+
+    PickerGeometry {
+        left,
+        top,
+        width,
+        body_height,
+        side,
+        compact_strip: width < 460.0 * scale,
+    }
+}
+
+/// Maps a continuous `0.0..=1.0` slider ratio to the nearest detent index in `0..count`.
+fn slider_step_for_ratio(ratio: f32, count: usize) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    ((ratio.clamp(0.0, 1.0) * (count - 1) as f32).round() as usize).min(count - 1)
 }
 
 /// A row of the model list.
@@ -786,6 +899,7 @@ impl CompiApp {
         if !picker {
             return shield.into_iter().collect();
         }
+        let colors = *self.colors();
         let open = model.menu == Some(ChatMenu::Models);
         let label = match (models, thinking) {
             (Some(models), _) => current_model_label(models, chat.harness),
@@ -807,9 +921,6 @@ impl CompiApp {
         } else if models.is_none() && thinking.is_some() {
             button = button.icon(IconName::Brain);
         }
-        if let (Some(_), Some(thinking)) = (models, thinking) {
-            button = button.trailing(IconName::Brain, thinking.current_name().to_owned());
-        }
         // The picker opens from the card's top edge (`render_chat_model_popover`). A
         // press while it is open only closes it, as pressing anywhere outside it does.
         let id = chat.id.clone();
@@ -824,6 +935,56 @@ impl CompiApp {
             }),
         );
         let mut shown = vec![trigger.into_any_element()];
+        if let (Some(_), Some(thinking)) = (models, thinking)
+            && thinking.choices.len() >= 2
+        {
+            let fraction = effort_fraction(&thinking.current, thinking);
+            let tier = thinking_heat_tier(fraction);
+            let tint = effort_tint(fraction, &colors);
+            let dark = colors.is_dark();
+            let effort_name = thinking.current_name().to_owned();
+            let cycle_id = chat.id.clone();
+            let chip = div()
+                .id("chat-effort-chip")
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.cycle_chat_thinking(&cycle_id, window, cx);
+                        cx.notify();
+                    }),
+                )
+                .tooltip_show_delay(controls::tooltip_delay())
+                .tooltip(controls::tooltip(
+                    format!("Thinking: {}", thinking.current_name()),
+                    Some("Click or Alt+T to cycle effort".into()),
+                    None,
+                ))
+                .child(controls::hover_fade("chat-effort-cycle", move |fade, _, _| {
+                    let fill = fade.mix(controls::CLEAR, colors.surface_hover, colors.pressed);
+                    div()
+                        .id("chat-effort-fade")
+                        .h(ui_rems(HEIGHT_CONTROL))
+                        .px_2()
+                        .rounded(ui_rems(RADIUS_CONTROL))
+                        .bg(color(fill))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                        .text_color(color(fade.mix(
+                            colors.muted,
+                            colors.foreground,
+                            colors.foreground,
+                        )))
+                        .child(controls::effort_ring_tier(
+                            fraction, tint, 12.0, tier, 0.85, dark,
+                        ))
+                        .child(effort_name.clone())
+                }));
+            shown.push(chip.into_any_element());
+        }
         if let Some(mode) = mode.filter(|mode| {
             mode.choices
                 .first()
@@ -845,62 +1006,182 @@ impl CompiApp {
         shown
     }
 
-    /// The model picker, anchored to the composer card's top edge (an invisible full-width
-    /// line across it), so it opens above the card from its left edge; `None` while the
-    /// agent has nothing to pick. The model button opens it (`render_chat_models`).
-    pub(super) fn render_chat_model_popover(
+    /// Window-adaptive floating model picker overlay: sizes and positions itself from the
+    /// window viewport rather than being cramped into or overflowing out of a chat pane.
+    pub(in crate::gui::workspace) fn render_chat_model_overlay(
         &self,
-        chat: &ChatContent,
-        model: &ChatModel,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
+        let chat_id = self
+            .chat
+            .chats
+            .iter()
+            .find(|(_, model)| model.menu == Some(ChatMenu::Models) && model.picker.is_some())
+            .or_else(|| {
+                self.chat
+                    .chats
+                    .iter()
+                    .find(|(_, model)| model.picker.is_some())
+            })
+            .map(|(id, _)| id.clone())?;
+        let (_, chat) = self.chat_pane(&chat_id)?;
+        let model = self.chat.chats.get(&chat_id)?;
+        let picker = model.picker.as_ref()?;
         if model.picker_options().iter().all(Option::is_none) {
             return None;
         }
-        let open = model.menu == Some(ChatMenu::Models);
-        let id = chat.id.clone();
-        let on_open_change = cx.listener(move |this, open: &bool, window, cx| {
-            if *open {
-                this.open_model_picker(&id, PickerColumn::Models, window, cx);
-            } else {
-                this.set_chat_menu(&id, ChatMenu::Models, false);
+        let now = Instant::now();
+        let open = model.menu == Some(ChatMenu::Models) && picker.closed.is_none();
+        let progress = if motion::reduced() {
+            if open { 1.0 } else { 0.0 }
+        } else if let Some(closed) = picker.closed {
+            let dur = motion::overlay_out().as_secs_f32().max(0.001);
+            let t = (now.saturating_duration_since(closed).as_secs_f32() / dur).clamp(0.0, 1.0);
+            if t < 1.0 {
+                window.request_animation_frame();
             }
-            cx.notify();
+            1.0 - motion::ease_out_cubic(t)
+        } else {
+            let dur = motion::overlay_in().as_secs_f32().max(0.001);
+            let t = (now.saturating_duration_since(picker.opened).as_secs_f32() / dur)
+                .clamp(0.0, 1.0);
+            if t < 1.0 {
+                window.request_animation_frame();
+            }
+            motion::ease_out_cubic(t)
+        };
+        if progress <= 0.001 {
+            return None;
+        }
+
+        let (viewport_w, viewport_h) = overlay_viewport_size(window);
+        let scale = self.ui_scale(crate::config::UiTextArea::Interface);
+        let [models, thinking, _] = model.picker_options();
+        let card = model.picker_anchor.card_bounds.get().map(|bounds| {
+            (
+                f32::from(bounds.origin.x),
+                f32::from(bounds.origin.y),
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height),
+            )
         });
-        let keys = {
-            let (app, owner) = (cx.entity().downgrade(), PickerOwner::Chat(chat.id.clone()));
-            move |key: &Keystroke, window: &mut Window, cx: &mut App| {
-                if let Some(app) = app.upgrade() {
-                    app.update(cx, |this, cx| {
-                        this.model_picker_key(&owner, key, window, cx)
-                    });
-                }
-            }
+        let geom = place_picker_beside_composer(
+            viewport_w,
+            viewport_h,
+            scale,
+            card,
+            models.is_some(),
+            thinking.is_some_and(|option| option.choices.len() >= 2),
+        );
+        let panel = self.render_model_picker(&chat, model, picker, geom, window, cx);
+        let close_id = chat_id.clone();
+        let move_id = chat_id.clone();
+        let up_id = chat_id.clone();
+        let up_out_id = chat_id.clone();
+        let key_id = chat_id.clone();
+        let own = picker.focus.clone();
+        let shift_y = match geom.side {
+            PickerSide::Below => -6.0 * (1.0 - progress),
+            PickerSide::Above | PickerSide::Over => 6.0 * (1.0 - progress),
         };
-        // Given while it fades out too, so it goes with an overlay's exit.
-        let content = model
-            .picker
-            .as_ref()
-            .map(|picker| self.render_model_picker(chat, model, picker, cx));
-        let edge = div().w_full().h_0();
-        let popover = controls::popover("chat-models-menu", edge, open)
-            .anchor(Anchor::BottomLeft)
-            .offset(px(GAP))
-            .full_width()
-            .on_open_change(on_open_change)
-            .on_key(keys);
-        let popover = match content {
-            Some(content) => popover.content(content).into_any_element(),
-            None => popover.into_any_element(),
-        };
+
         Some(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .w_full()
-                .child(popover)
-                .into_any_element(),
+            self.scaled(
+                crate::config::UiTextArea::Interface,
+                div()
+                    .id("chat-model-overlay-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(viewport_w))
+                    .h(px(viewport_h.max(1.0)))
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.set_chat_menu(&close_id, ChatMenu::Models, false);
+                            if let Some(model) = this.chat.chats.get(&close_id) {
+                                window.focus(&model.composer.focus_handle(cx), cx);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
+                        let dragging = this
+                            .chat
+                            .chats
+                            .get(&move_id)
+                            .and_then(|model| model.picker.as_ref())
+                            .is_some_and(|picker| picker.slider_drag.is_some());
+                        if !dragging {
+                            return;
+                        }
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            this.scrub_thinking_slider(
+                                &move_id,
+                                f32::from(event.position.x),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.finish_thinking_drag(&move_id);
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if this.finish_thinking_drag(&up_id) {
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if this.finish_thinking_drag(&up_out_id) {
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(geom.left))
+                            .top(px(geom.top + shift_y))
+                            .track_focus(&picker.focus)
+                            .opacity(progress)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                                if event.keystroke.key == "escape" {
+                                    cx.stop_propagation();
+                                    this.set_chat_menu(&key_id, ChatMenu::Models, false);
+                                    if let Some(model) = this.chat.chats.get(&key_id) {
+                                        window.focus(&model.composer.focus_handle(cx), cx);
+                                    }
+                                    cx.notify();
+                                    return;
+                                }
+                                let modifiers = &event.keystroke.modifiers;
+                                let types = event.keystroke.key_char.is_some()
+                                    && !modifiers.control
+                                    && !modifiers.alt
+                                    && !modifiers.platform;
+                                if types
+                                    && own.contains_focused(window, cx)
+                                    && !own.is_focused(window)
+                                {
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                let owner = PickerOwner::Chat(key_id.clone());
+                                this.model_picker_key(&owner, &event.keystroke, window, cx);
+                            }))
+                            .child(panel),
+                    )
+                    .into_any_element(),
+            ),
         )
     }
 
@@ -1009,7 +1290,13 @@ impl CompiApp {
             scroll: UniformListScrollHandle::new(),
             claim_keyboard: CLAIM_FRAMES,
             agents_open: false,
+            focus: cx.focus_handle(),
+            opened: Instant::now(),
             closed: None,
+            slider_bounds: Rc::default(),
+            slider_drag: None,
+            slider_hovered: false,
+            slider_scale: Rc::new(Cell::new((0.0, Instant::now()))),
         });
         self.show_model_tab(&owner, Some(tab), cx);
     }
@@ -1246,6 +1533,26 @@ impl CompiApp {
         };
         match (column, key.key.as_str(), move_by) {
             (_, "tab", _) => picker.column = step_column(!modifiers.shift),
+            (PickerColumn::Thinking, "left", _) => {
+                if let PickerOwner::Chat(chat) = owner {
+                    self.step_thinking_slider(chat, -1, window, cx);
+                } else {
+                    picker.thinking = step(picker.thinking, thinking_count, -1);
+                }
+            }
+            (PickerColumn::Thinking, "right", _) => {
+                if let PickerOwner::Chat(chat) = owner {
+                    self.step_thinking_slider(chat, 1, window, cx);
+                } else {
+                    picker.thinking = step(picker.thinking, thinking_count, 1);
+                }
+            }
+            (PickerColumn::Thinking, "up", _) => {
+                picker.column = step_column(false);
+            }
+            (PickerColumn::Thinking, "down", _) => {
+                picker.column = step_column(true);
+            }
             (PickerColumn::Mode, "left", _) => picker.mode = step(picker.mode, mode_count, -1),
             (PickerColumn::Mode, "right", _) => picker.mode = step(picker.mode, mode_count, 1),
             (PickerColumn::Mode | PickerColumn::Approval, "up", _) => {
@@ -1259,9 +1566,6 @@ impl CompiApp {
             }
             (_, "right", _) => picker.column = step_column(true),
             (_, "left", _) => picker.column = step_column(false),
-            (PickerColumn::Thinking, _, Some(by)) => {
-                picker.thinking = step(picker.thinking, thinking_count, by);
-            }
             (PickerColumn::Models, _, Some(by)) => {
                 let Some((layout, _)) = layout else {
                     return;
@@ -1318,7 +1622,7 @@ impl CompiApp {
             }
             (PickerColumn::Thinking, PickerOwner::Chat(chat)) => {
                 if let Some((option, value)) = thinking {
-                    self.pick_thinking(chat, option, value, window, cx);
+                    self.pick_thinking(chat, option, value, None, true, window, cx);
                 }
             }
             (PickerColumn::Mode, PickerOwner::Chat(chat)) => {
@@ -1384,13 +1688,15 @@ impl CompiApp {
         self.set_project_model(&project, harness, model, cx);
     }
 
-    /// Sets the chat's thinking level to `value`, remembers it for new sessions, and
-    /// closes the picker.
+    /// Sets the chat's thinking level to `value` and remembers it for new sessions; keeps
+    /// the picker open when clicked directly on the slider (`close == false`).
     fn pick_thinking(
         &mut self,
         chat: &str,
         option: String,
         value: String,
+        step_index: Option<usize>,
+        close: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1398,13 +1704,134 @@ impl CompiApp {
             return;
         };
         let harness = model.harness();
-        model.menu = None;
+        if close {
+            model.menu = None;
+        } else if let Some(picker) = model.picker.as_mut() {
+            picker.column = PickerColumn::Thinking;
+            if let Some(index) = step_index {
+                picker.thinking = index;
+            }
+        }
         self.send_chat_option(chat, option, value.clone(), window, cx);
         self.remember_models(
             harness,
             |models| models.picks.thought_level = Some(value),
             cx,
         );
+    }
+
+    /// Updates the thinking fader continuously while dragging or clicking at window X
+    /// coordinate `mouse_x`, applying rung changes live without closing the picker.
+    fn scrub_thinking_slider(
+        &mut self,
+        chat: &str,
+        mouse_x: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let update = self.chat.chats.get_mut(chat).and_then(|model| {
+            let option = model.picker_options()[1]?;
+            let count = option.choices.len();
+            if count < 2 {
+                return None;
+            }
+            let (left, width) = model.picker.as_ref()?.slider_bounds.get()?;
+            let ratio = ((mouse_x - left) / width.max(1.0)).clamp(0.0, 1.0);
+            let step = slider_step_for_ratio(ratio, count);
+            let setting = option.id.clone();
+            let value = option.choices[step].value.clone();
+            let changed = option.current != value
+                || model
+                    .picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.thinking != step);
+            if let Some(picker) = model.picker.as_mut() {
+                picker.column = PickerColumn::Thinking;
+                picker.slider_drag = Some(ratio);
+                picker.thinking = step;
+            }
+            Some((setting, value, step, changed))
+        });
+        if let Some((setting, value, step, changed)) = update
+            && changed
+        {
+            self.pick_thinking(chat, setting, value, Some(step), false, window, cx);
+        }
+    }
+
+    /// Ends an active thinking fader drag so the thumb snaps onto its detent.
+    fn finish_thinking_drag(&mut self, chat: &str) -> bool {
+        let Some(picker) = self
+            .chat
+            .chats
+            .get_mut(chat)
+            .and_then(|model| model.picker.as_mut())
+        else {
+            return false;
+        };
+        picker.slider_drag.take().is_some()
+    }
+
+    /// Nudges the thinking fader by `delta` rungs (keyboard `←`/`→` or scroll wheel),
+    /// updating live without closing the picker.
+    fn step_thinking_slider(
+        &mut self,
+        chat: &str,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = self.chat.chats.get(chat).and_then(|model| {
+            let option = model.picker_options()[1]?;
+            let count = option.choices.len();
+            if count < 2 {
+                return None;
+            }
+            let current = model
+                .picker
+                .as_ref()
+                .filter(|picker| picker.column == PickerColumn::Thinking)
+                .map(|picker| picker.thinking.min(count - 1))
+                .unwrap_or_else(|| current_index(Some(option)).min(count - 1));
+            let target = (current as isize + delta).clamp(0, count as isize - 1) as usize;
+            Some((option.id.clone(), option.choices[target].value.clone(), target))
+        });
+        if let Some((setting, value, target)) = next {
+            self.pick_thinking(chat, setting, value, Some(target), false, window, cx);
+        }
+    }
+
+    /// Advances chat `chat`'s thinking level to the next choice without opening the
+    /// picker; returns `true` when the harness exposes at least two levels.
+    pub(super) fn cycle_chat_thinking(
+        &mut self,
+        chat: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let next = self.chat.chats.get(chat).and_then(|model| {
+            let option = model.picker_options()[1]?;
+            if option.choices.len() < 2 {
+                return None;
+            }
+            let current = current_index(Some(option));
+            let next_index = (current + 1) % option.choices.len();
+            Some((
+                model.harness(),
+                option.id.clone(),
+                option.choices[next_index].value.clone(),
+            ))
+        });
+        let Some((harness, option, value)) = next else {
+            return false;
+        };
+        self.send_chat_option(chat, option, value.clone(), window, cx);
+        self.remember_models(
+            harness,
+            |models| models.picks.thought_level = Some(value),
+            cx,
+        );
+        true
     }
 
     /// Gives chat `chat` the permissions `approval` and closes the picker: its watcher
@@ -1485,11 +1912,13 @@ impl CompiApp {
         chat: &ChatContent,
         model: &ChatModel,
         picker: &ModelPicker,
+        geom: PickerGeometry,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
-        let border = color(colors.border);
+        let border = color(colors.line_subtle());
         let selected = color(colors.selected);
         let [models, thinking, mode] = model.picker_options();
         let remembered = self.remembered_models(chat.harness);
@@ -1501,7 +1930,16 @@ impl CompiApp {
         let searching = !picker.search.read(cx).value().trim().is_empty();
         let owner = PickerOwner::Chat(chat.id.clone());
         let strip = models.filter(|_| !searching).map(|option| {
-            self.render_model_strip(&owner, chat.harness, option, plans, picker, Some(chat), cx)
+            self.render_model_strip(
+                &owner,
+                chat.harness,
+                option,
+                plans,
+                picker,
+                Some(chat),
+                geom.compact_strip,
+                cx,
+            )
         });
         let list = models.map(|option| {
             self.render_model_column(
@@ -1515,83 +1953,480 @@ impl CompiApp {
                 cx,
             )
         });
-        let thinking_column = thinking.map(|option| {
-            let rows = option.choices.iter().enumerate().map(|(index, choice)| {
+        let thinking_slider = thinking.filter(|option| option.choices.len() >= 2).map(|option| {
+            let count = option.choices.len();
+            let active = if picker.column == PickerColumn::Thinking {
+                picker.thinking.min(count - 1)
+            } else {
+                current_index(Some(option)).min(count - 1)
+            };
+            let dragging = picker.slider_drag.is_some();
+            let active_choice = &option.choices[active];
+            let fraction = effort_fraction(&active_choice.value, option);
+            let detent_pos = active as f32 / (count - 1) as f32;
+            let pos = picker.slider_drag.unwrap_or(detent_pos).clamp(0.0, 1.0);
+            let heat = thinking_heat_tier(fraction);
+            let now = Instant::now();
+            let expand_target =
+                if dragging || picker.slider_hovered || picker.column == PickerColumn::Thinking {
+                    1.0
+                } else {
+                    0.0
+                };
+            let (cur_scale, last_scale) = picker.slider_scale.get();
+            let expanded = if motion::reduced() {
+                expand_target
+            } else {
+                let dt = now.saturating_duration_since(last_scale).as_secs_f32().min(0.05);
+                let step = dt / 0.14;
+                let next = if expand_target > cur_scale {
+                    (cur_scale + step).min(expand_target)
+                } else {
+                    (cur_scale - step).max(expand_target)
+                };
+                if (next - expand_target).abs() > 0.002 && picker.closed.is_none() {
+                    window.request_animation_frame();
+                }
+                next
+            };
+            picker.slider_scale.set((expanded, now));
+            let eased_scale = motion::ease_out_cubic(expanded);
+            let (base_thumb, base_brain) = thinking_tier_sizes(heat);
+            let thumb_size = base_thumb + 2.0 * eased_scale;
+            let brain_size = base_brain + 1.5 * eased_scale;
+
+            let elapsed = picker.opened.elapsed().as_secs_f32();
+            let animate_glow = heat >= 3 && picker.closed.is_none() && !motion::reduced();
+            let breath = if animate_glow {
+                window.request_animation_frame();
+                let period = match heat {
+                    6 => 1.6,
+                    5 => 2.0,
+                    4 => 2.4,
+                    _ => 3.0,
+                };
+                let phase = elapsed * std::f32::consts::TAU / period;
+                0.5 + 0.5 * phase.sin()
+            } else {
+                0.82
+            };
+            // Subtle light shimmer sweep along the bar at Max (static when Motion = Off).
+            let shimmer = (heat >= 6 && animate_glow).then(|| (elapsed / 2.6).fract());
+            // Subtle concentric pulse ring around the Brain circle on XHigh and Max.
+            let pulse_ring = if heat >= 5 {
+                let cycle = if animate_glow {
+                    (elapsed / if heat >= 6 { 1.6 } else { 2.0 }).fract()
+                } else {
+                    0.35
+                };
+                Some(cycle)
+            } else {
+                None
+            };
+            let style = thinking_tier_style(heat, breath, &colors);
+            let bounds_cell = picker.slider_bounds.clone();
+            let down_id = chat.id.clone();
+            let wheel_id = chat.id.clone();
+            let hover_id = chat.id.clone();
+            let dark = colors.is_dark();
+            let readout_tint = if heat >= 3 {
+                style.ring_tint
+            } else {
+                color(colors.foreground)
+            };
+            // Subtle detent pips along the center of the 10 px glowing track.
+            let ticks = (1..count.saturating_sub(1)).map(|index| {
+                let tick_pos = index as f32 / (count - 1) as f32;
+                let inside = tick_pos <= pos;
+                div()
+                    .absolute()
+                    .left(gpui::relative(tick_pos))
+                    .ml(px(-1.0))
+                    .top(px(3.0))
+                    .w(px(2.0))
+                    .h(px(2.0))
+                    .rounded_full()
+                    .bg(if inside {
+                        gpui::hsla(0.0, 0.0, 1.0, if dark { 0.34 } else { 0.44 })
+                    } else {
+                        color(colors.muted).opacity(0.28)
+                    })
+            });
+            // Clickable stop labels positioned on the exact same `index / (count - 1)`
+            // coordinates as the ticks and fill edge so every label centers under its stop.
+            let stop_labels = option.choices.iter().enumerate().map(|(index, choice)| {
+                let is_active = index == active;
+                let tick_pos = index as f32 / (count - 1) as f32;
                 let (id, setting, value) =
                     (chat.id.clone(), option.id.clone(), choice.value.clone());
-                controls::menu_row(
-                    ("chat-thinking-row", index),
-                    picker.column == PickerColumn::Thinking && picker.thinking == index,
-                    false,
-                    cx,
-                )
-                .w_full()
-                .h(ui_rems(HEIGHT_ROW))
-                .gap_x_2()
-                .child(
+                let label = short_thinking_stop_label(&choice.name);
+                let active_color = if heat == 0 {
+                    color(colors.foreground)
+                } else {
+                    style.ring_tint
+                };
+                let chip = div()
+                    .id(("chat-thinking-stop", index))
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE - 0.5))
+                    .font_weight(if is_active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if is_active {
+                        active_color
+                    } else {
+                        muted.opacity(0.72)
+                    })
+                    .hover(|el| el.text_color(color(colors.foreground)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.pick_thinking(
+                            &id,
+                            setting.clone(),
+                            value.clone(),
+                            Some(index),
+                            false,
+                            window,
+                            cx,
+                        );
+                        cx.notify();
+                    }))
+                    .child(label);
+                if index == 0 {
                     div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .child(choice.name.clone()),
-                )
-                .when(choice.value == option.current, |row| {
-                    row.child(controls::glyph(IconName::Check, muted))
-                })
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.pick_thinking(&id, setting.clone(), value.clone(), window, cx);
-                    cx.notify();
-                }))
-            });
-            let model_name = models.map(|option| option.current_name().to_owned());
-            div()
-                .flex_none()
-                .w(ui_rems(THINKING_WIDTH))
-                .when(chat.harness == ChatHarness::Omp, |col| {
-                    col.max_w(gpui::relative(0.26))
-                })
-                .flex()
-                .flex_col()
-                .border_l_1()
-                .border_color(border)
-                .child(column_header(
-                    div()
-                        .flex_1()
-                        .min_w_0()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
                         .flex()
                         .items_center()
-                        .gap_2()
-                        .child(controls::glyph(IconName::Brain, muted))
+                        .child(chip)
+                } else if index + 1 == count {
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .child(chip)
+                } else {
+                    div()
+                        .absolute()
+                        .left(gpui::relative(tick_pos))
+                        .top_0()
+                        .bottom_0()
+                        .w_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(chip)
+                }
+            });
+            div()
+                .px_3()
+                .py_2()
+                .border_t_1()
+                .border_color(border)
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                // Compact stacked header: Thinking left, glowing effort readout right.
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
                         .child(
                             div()
-                                .flex_none()
+                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(muted)
                                 .child(option.name.clone()),
                         )
-                        .child(div().flex_1())
-                        .when_some(model_name, |header, name| {
-                            header.child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                                    .text_color(muted)
-                                    .child(name),
-                            )
-                        }),
-                    border,
-                ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(readout_tint)
+                                .child(controls::effort_ring_tier(
+                                    fraction,
+                                    style.ring_tint,
+                                    12.0,
+                                    heat,
+                                    breath,
+                                    dark,
+                                ))
+                                .child(active_choice.name.clone()),
+                        ),
+                )
+                // 100% full-width adaptive glowing track + growing circular Brain thumb.
                 .child(
                     div()
-                        .flex_1()
-                        .min_h_0()
-                        .px_2()
-                        .pt_1p5()
-                        .pb_1p5()
+                        .id("chat-thinking-slider")
+                        .relative()
+                        .w_full()
+                        .h(px(28.0))
                         .flex()
-                        .flex_col()
-                        .gap(ui_rems(ROW_GAP))
-                        .children(rows),
+                        .items_center()
+                        .cursor_ew_resize()
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if let Some(picker) = this
+                                .chat
+                                .chats
+                                .get_mut(&hover_id)
+                                .and_then(|model| model.picker.as_mut())
+                                && picker.slider_hovered != *hovered
+                            {
+                                picker.slider_hovered = *hovered;
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.scrub_thinking_slider(
+                                    &down_id,
+                                    f32::from(event.position.x),
+                                    window,
+                                    cx,
+                                );
+                                cx.notify();
+                            }),
+                        )
+                        .on_scroll_wheel(cx.listener(
+                            move |this, event: &ScrollWheelEvent, window, cx| {
+                                cx.stop_propagation();
+                                let delta = match event.delta {
+                                    gpui::ScrollDelta::Lines(lines) => lines.y + lines.x,
+                                    gpui::ScrollDelta::Pixels(pixels) => {
+                                        f32::from(pixels.y) + f32::from(pixels.x)
+                                    }
+                                };
+                                if delta.abs() > 0.01 {
+                                    let step = if delta > 0.0 { 1 } else { -1 };
+                                    this.step_thinking_slider(&wheel_id, step, window, cx);
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                        // Measure the full-width bar so pointer X maps cleanly to 0.0..=1.0.
+                        .child(
+                            gpui::canvas(
+                                move |bounds, _, _| {
+                                    bounds_cell.set(Some((
+                                        f32::from(bounds.origin.x),
+                                        f32::from(bounds.size.width),
+                                    )));
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        // Unclipped outer bloom radiating around the filled bar.
+                        .when(!style.glow.is_empty() && pos > 0.005, |slider| {
+                            slider.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(9.0))
+                                    .h(px(10.0))
+                                    .w(gpui::relative(pos))
+                                    .rounded_full()
+                                    .shadow(style.glow),
+                            )
+                        })
+                        // Clipped 10 px rounded track well + per-level gradient fill.
+                        .child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .h(px(10.0))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .bg(color(crate::color_math::blend_rgb(
+                                    colors.overlay(),
+                                    colors.sunken(),
+                                    0.65,
+                                )))
+                                .border_1()
+                                .border_color(color(colors.line_subtle()))
+                                .when(pos > 0.005, |track| {
+                                    track.child(
+                                        div()
+                                            .relative()
+                                            .h_full()
+                                            .w(gpui::relative(pos))
+                                            .rounded_full()
+                                            .overflow_hidden()
+                                            .bg(linear_gradient(
+                                                90.0,
+                                                linear_color_stop(style.fill_start, 0.0),
+                                                linear_color_stop(style.fill_end, 1.0),
+                                            ))
+                                            // Subtle traveling light glint along the bar on Max.
+                                            .when_some(shimmer, |fill, t| {
+                                                let sweep = -0.20 + 1.40 * t;
+                                                fill.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top_0()
+                                                        .bottom_0()
+                                                        .left(gpui::relative(sweep))
+                                                        .w(gpui::relative(0.24))
+                                                        .bg(linear_gradient(
+                                                            90.0,
+                                                            linear_color_stop(
+                                                                gpui::hsla(0.0, 0.0, 1.0, 0.0),
+                                                                0.0,
+                                                            ),
+                                                            linear_color_stop(
+                                                                gpui::hsla(
+                                                                    0.0,
+                                                                    0.0,
+                                                                    1.0,
+                                                                    if dark { 0.24 } else { 0.34 },
+                                                                ),
+                                                                0.5,
+                                                            ),
+                                                        )),
+                                                )
+                                            })
+                                            // Crisp 1 px top specular catchlight.
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .left_0()
+                                                    .right_0()
+                                                    .h(px(1.0))
+                                                    .bg(gpui::hsla(0.0, 0.0, 1.0, style.sheen)),
+                                            ),
+                                    )
+                                })
+                                .children(ticks),
+                        )
+                        // Subtle concentric pulsing aura ring around the Brain circle on XHigh / Max.
+                        .when_some(pulse_ring, |slider, cycle| {
+                            let ring_grow = motion::ease_out_cubic(cycle);
+                            let ring_size = thumb_size + 2.0 + ring_grow * if heat >= 6 { 10.0 } else { 7.0 };
+                            let ring_alpha = (1.0 - ring_grow)
+                                * if heat >= 6 { 0.55 } else { 0.38 }
+                                * if dark { 1.0 } else { 0.65 };
+                            slider.child(
+                                div()
+                                    .absolute()
+                                    .top(px((28.0 - ring_size) * 0.5))
+                                    .left(gpui::relative(pos))
+                                    .ml(px(-thumb_size * pos - (ring_size - thumb_size) * 0.5))
+                                    .w(px(ring_size))
+                                    .h(px(ring_size))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(style.ring_tint.opacity(ring_alpha)),
+                            )
+                        })
+                        // Progressive Brain circle thumb (16 -> 24 px by level + 2 px hover/drag pop).
+                        .child({
+                            let mut thumb_shadows = vec![
+                                gpui::BoxShadow::new(
+                                    px(0.0),
+                                    px(1.5),
+                                    gpui::hsla(0.0, 0.0, 0.0, if dark { 0.55 } else { 0.18 }),
+                                )
+                                .blur_radius(px(5.0)),
+                            ];
+                            if heat >= 3 || (heat > 0 && eased_scale > 0.05) {
+                                let base_halo = match heat {
+                                    0 => 0.0,
+                                    1..=2 => 0.18,
+                                    3 => 0.28,
+                                    4 => 0.38,
+                                    5 => 0.48,
+                                    _ => 0.60,
+                                };
+                                let halo_alpha = (base_halo + 0.22 * eased_scale)
+                                    * (0.78 + 0.22 * breath)
+                                    * if dark { 1.0 } else { 0.60 };
+                                thumb_shadows.push(
+                                    gpui::BoxShadow::new(
+                                        px(0.0),
+                                        px(0.0),
+                                        style.ring_tint.opacity(halo_alpha),
+                                    )
+                                    .blur_radius(px(7.0 + heat as f32 * 1.4 + 4.0 * eased_scale)),
+                                );
+                            }
+                            let thumb_bg = if heat == 0 {
+                                color(colors.raised())
+                            } else if heat >= 6 {
+                                color(crate::color_math::blend_rgb(
+                                    colors.overlay(),
+                                    style.tint_rgb,
+                                    if dark { 0.42 } else { 0.24 },
+                                ))
+                            } else {
+                                color(crate::color_math::blend_rgb(
+                                    colors.overlay(),
+                                    style.tint_rgb,
+                                    if dark {
+                                        0.14 + 0.05 * heat as f32
+                                    } else {
+                                        0.08 + 0.03 * heat as f32
+                                    },
+                                ))
+                            };
+                            let brain_tint = if heat == 0 {
+                                color(colors.muted)
+                            } else if heat >= 6 && dark {
+                                gpui::hsla(0.08, 0.25, 0.96, 1.0)
+                            } else {
+                                style.ring_tint
+                            };
+                            div()
+                                .absolute()
+                                .top(px((28.0 - thumb_size) * 0.5))
+                                .left(gpui::relative(pos))
+                                .ml(px(-thumb_size * pos))
+                                .w(px(thumb_size))
+                                .h(px(thumb_size))
+                                .rounded_full()
+                                .bg(thumb_bg)
+                                .border_1()
+                                .border_color(if heat == 0 {
+                                    color(colors.line_strong())
+                                } else {
+                                    style.ring_tint.opacity(0.72 + 0.28 * eased_scale)
+                                })
+                                .shadow(thumb_shadows)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    svg()
+                                        .path(IconName::Brain.path())
+                                        .size(px(brain_size))
+                                        .text_color(brain_tint),
+                                )
+                        }),
+                )
+                // Quiet clickable stop labels centered directly under each stop.
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(ui_rems(16.0))
+                        .children(stop_labels),
                 )
         });
         let modes = mode.map(|option| {
@@ -1668,37 +2503,34 @@ impl CompiApp {
             .py_2()
             .border_t_1()
             .border_color(border)
-            .child(picker_footnote(picker_keys(), muted))
+            .when(!geom.compact_strip, |footer| {
+                footer.child(picker_footnote(picker_keys(), muted))
+            })
+            .when(geom.compact_strip, |footer| footer.justify_between())
             .children(modes)
             // An agent that never asks (Pi) offers no permissions.
             .when(chat.harness.asks_approval(), |footer| {
                 footer.child(self.render_picker_approval(chat, model, picker, cx))
             });
-        // As wide as the composer card once it was drawn.
-        let card = model.picker_anchor.card_width.get();
-        let width: gpui::Length = match models {
-            Some(_) if card > px(0.) => card.into(),
-            Some(_) => ui_rems(STRIP_WIDTH + LIST_WIDTH + THINKING_WIDTH).into(),
-            None => ui_rems(THINKING_WIDTH * 2.0).into(),
-        };
-        // Kit's popover is the frame; its padding is undone so the strip, the columns
-        // and the footer reach its edges, as one panel.
         div()
-            .m(gpui::rems(-0.75))
-            .rounded(cx.theme().radius)
+            .rounded(ui_rems(RADIUS_CARD))
+            .bg(color(colors.overlay()))
+            .border_1()
+            .border_color(color(colors.line_strong()))
+            .shadow(controls::overlay_shadow(colors.is_dark()))
             .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-            .w(width)
+            .w(px(geom.width))
             .overflow_hidden()
             .flex()
             .flex_col()
             .child(
                 div()
                     .flex()
-                    .h(ui_rems(BODY_HEIGHT))
+                    .h(px(geom.body_height))
                     .children(strip)
-                    .children(list)
-                    .children(thinking_column),
+                    .children(list),
             )
+            .children(thinking_slider)
             .child(footer)
             .into_any_element()
     }
@@ -1972,6 +2804,7 @@ impl CompiApp {
         plans: &[ChatPlan],
         picker: &ModelPicker,
         draft: Option<&ChatContent>,
+        compact: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let colors = *self.colors();
@@ -1979,7 +2812,9 @@ impl CompiApp {
         let foreground = modal_text_color(colors.foreground, &colors);
         let accent = color(colors.accent);
         let keyboard = picker.column == PickerColumn::Strip;
-        let named = harness == ChatHarness::Omp && matches!(owner, PickerOwner::Chat(_));
+        let named = !compact
+            && harness == ChatHarness::Omp
+            && matches!(owner, PickerOwner::Chat(_));
         let caption = |text: &'static str| {
             div()
                 .px_2()
@@ -2460,7 +3295,13 @@ impl CompiApp {
                 scroll: UniformListScrollHandle::new(),
                 claim_keyboard: CLAIM_FRAMES,
                 agents_open: false,
+                focus: cx.focus_handle(),
+                opened: Instant::now(),
                 closed: None,
+                slider_bounds: Rc::default(),
+                slider_drag: None,
+                slider_hovered: false,
+                slider_scale: Rc::new(Cell::new((0.0, Instant::now()))),
             },
         });
         self.show_model_tab(&PickerOwner::Project, Some(tab), cx);
@@ -2626,6 +3467,7 @@ impl CompiApp {
                 &project.plans,
                 picker,
                 None,
+                false,
                 cx,
             )
         });
@@ -2690,10 +3532,266 @@ impl CompiApp {
     }
 }
 
+/// Effort ring fill for thinking value `value` inside `option`: `None` draws a dashed
+/// `auto` ring; `off` draws 0; known rungs map along the 6-step ladder, otherwise the
+/// choice's position in `option.choices`.
+fn effort_fraction(value: &str, option: &ChatOption) -> Option<f32> {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower == "auto" {
+        return None;
+    }
+    const LADDER: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    if let Some(step) = LADDER.iter().position(|&name| name == lower) {
+        return Some(step as f32 / (LADDER.len() - 1) as f32);
+    }
+    let last = option.choices.len().saturating_sub(1);
+    let at = option
+        .choices
+        .iter()
+        .position(|choice| choice.value == value)
+        .unwrap_or(0);
+    Some(if last == 0 {
+        0.0
+    } else {
+        at as f32 / last as f32
+    })
+}
+
+/// Theme-adaptive tint for an effort level across Compi's 7-tier progression (`0 = off ..
+/// 6 = max`), shared by the composer effort ring, picker header ring, and Brain slider.
+fn effort_tint(fraction: Option<f32>, colors: &ThemeColors) -> Hsla {
+    thinking_tier_tint(thinking_heat_tier(fraction), colors).0
+}
+
+/// Returns `(hsla, rgb)` for each of Compi's 7 thinking tiers (`0 = off .. 6 = max`),
+/// shifting adaptively through the active theme's `muted -> accent -> modified -> error`.
+fn thinking_tier_tint(tier: u8, colors: &ThemeColors) -> (Hsla, u32) {
+    let mix = crate::color_math::blend_rgb;
+    let dark = colors.is_dark();
+    let rgb = match tier {
+        0 => colors.muted,
+        1..=3 => colors.accent,
+        4 => mix(colors.accent, colors.modified, 0.58),
+        5 => mix(colors.modified, colors.error, 0.44),
+        _ => colors.error,
+    };
+    let mut c = color(rgb);
+    match tier {
+        0 => {}
+        1 => {
+            c.s = (c.s * 0.72).clamp(0.0, 1.0);
+            c.l = if dark {
+                (c.l - 0.04).max(0.42)
+            } else {
+                (c.l + 0.06).min(0.62)
+            };
+        }
+        2 => {
+            c.s = (c.s * 0.90).clamp(0.0, 1.0);
+        }
+        3 => {
+            c.s = (c.s * 1.08).min(1.0);
+        }
+        4 => {
+            c.s = (c.s * 1.12).min(1.0);
+            if dark {
+                c.l = (c.l + 0.04).min(0.76);
+            }
+        }
+        5 => {
+            c.s = (c.s * 1.18).min(1.0);
+            if dark {
+                c.l = (c.l + 0.05).min(0.74);
+            }
+        }
+        _ => {
+            c.s = (c.s * 1.24).min(1.0);
+            if dark {
+                c.l = (c.l + 0.06).min(0.72);
+            }
+        }
+    }
+    (c, rgb)
+}
+
+/// Progressive `(circle_diameter, brain_icon_size)` in pixels for each thinking tier.
+fn thinking_tier_sizes(tier: u8) -> (f32, f32) {
+    match tier {
+        0 => (16.0, 9.0),
+        1 => (18.0, 10.5),
+        2 => (18.5, 11.0),
+        3 => (19.5, 11.5),
+        4 => (21.0, 12.5),
+        5 => (22.5, 13.5),
+        _ => (24.0, 14.5),
+    }
+}
+
+/// Compact display label for a thinking slider stop underneath the bar.
+fn short_thinking_stop_label(name: &str) -> String {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "off" => "Off".to_owned(),
+        "auto" => "Auto".to_owned(),
+        "minimal" => "Min".to_owned(),
+        "low" => "Low".to_owned(),
+        "medium" => "Med".to_owned(),
+        "high" => "High".to_owned(),
+        "xhigh" => "XHigh".to_owned(),
+        "max" => "Max".to_owned(),
+        _ => name.to_owned(),
+    }
+}
+
+/// Maps effort fraction into Compi's 7-step thinking tier ladder:
+/// `0 = off`, `1 = auto`, `2 = minimal/low`, `3 = med`, `4 = high`, `5 = xhigh`, `6 = max`.
+fn thinking_heat_tier(fraction: Option<f32>) -> u8 {
+    match fraction {
+        None => 1,
+        Some(f) if f <= 0.01 => 0,
+        Some(f) if f < 0.38 => 2,
+        Some(f) if f < 0.58 => 3,
+        Some(f) if f < 0.78 => 4,
+        Some(f) if f < 0.95 => 5,
+        Some(_) => 6,
+    }
+}
+
+struct ThinkingHeatStyle {
+    fill_start: Hsla,
+    fill_end: Hsla,
+    ring_tint: Hsla,
+    tint_rgb: u32,
+    sheen: f32,
+    glow: Vec<gpui::BoxShadow>,
+}
+
+/// Per-level theme-adaptive gradient + breathing outer bloom across all 7 thinking tiers.
+fn thinking_tier_style(tier: u8, breath: f32, colors: &ThemeColors) -> ThinkingHeatStyle {
+    let dark = colors.is_dark();
+    let mix = crate::color_math::blend_rgb;
+    let base = colors.sunken();
+    let pulse = 0.74 + 0.26 * breath;
+    let glow_scale = if dark { 1.0 } else { 0.55 };
+    let (ring_tint, tint_rgb) = thinking_tier_tint(tier, colors);
+    let tail_rgb = match tier {
+        0 => mix(base, colors.muted, 0.22),
+        1 => mix(base, colors.accent, 0.22),
+        2 => mix(base, colors.accent, 0.34),
+        3 => mix(base, colors.accent, 0.46),
+        4 => mix(base, colors.accent, 0.52),
+        5 => mix(base, colors.modified, 0.54),
+        _ => mix(base, colors.modified, 0.62),
+    };
+    match tier {
+        0 => ThinkingHeatStyle {
+            fill_start: color(tail_rgb),
+            fill_end: color(mix(base, colors.muted, 0.40)),
+            ring_tint,
+            tint_rgb,
+            sheen: if dark { 0.08 } else { 0.16 },
+            glow: Vec::new(),
+        },
+        1 => ThinkingHeatStyle {
+            fill_start: color(tail_rgb),
+            fill_end: ring_tint.opacity(0.84),
+            ring_tint,
+            tint_rgb,
+            sheen: if dark { 0.12 } else { 0.20 },
+            glow: vec![
+                gpui::BoxShadow::new(px(0.0), px(0.0), ring_tint.opacity(0.14 * glow_scale))
+                    .blur_radius(px(6.0)),
+            ],
+        },
+        2 => ThinkingHeatStyle {
+            fill_start: color(tail_rgb),
+            fill_end: ring_tint.opacity(0.92),
+            ring_tint,
+            tint_rgb,
+            sheen: if dark { 0.15 } else { 0.24 },
+            glow: vec![
+                gpui::BoxShadow::new(px(0.0), px(0.0), ring_tint.opacity(0.22 * glow_scale))
+                    .blur_radius(px(8.0)),
+            ],
+        },
+        3 => ThinkingHeatStyle {
+            fill_start: color(tail_rgb),
+            fill_end: ring_tint,
+            ring_tint,
+            tint_rgb,
+            sheen: if dark { 0.19 } else { 0.28 },
+            glow: vec![
+                gpui::BoxShadow::new(
+                    px(0.0),
+                    px(0.0),
+                    ring_tint.opacity(0.30 * pulse * glow_scale),
+                )
+                .blur_radius(px(10.0 + 2.0 * breath)),
+            ],
+        },
+        4 => ThinkingHeatStyle {
+            fill_start: color(tail_rgb),
+            fill_end: ring_tint,
+            ring_tint,
+            tint_rgb,
+            sheen: if dark { 0.22 } else { 0.30 },
+            glow: vec![
+                gpui::BoxShadow::new(
+                    px(0.0),
+                    px(0.0),
+                    ring_tint.opacity(0.38 * pulse * glow_scale),
+                )
+                .blur_radius(px(13.0 + 2.5 * breath)),
+            ],
+        },
+        5 => ThinkingHeatStyle {
+            fill_start: color(tail_rgb),
+            fill_end: ring_tint,
+            ring_tint,
+            tint_rgb,
+            sheen: if dark { 0.25 } else { 0.32 },
+            glow: vec![
+                gpui::BoxShadow::new(
+                    px(0.0),
+                    px(0.0),
+                    ring_tint.opacity(0.46 * pulse * glow_scale),
+                )
+                .blur_radius(px(16.0 + 2.5 * breath)),
+                gpui::BoxShadow::new(
+                    px(0.0),
+                    px(0.0),
+                    color(colors.modified).opacity(0.28 * pulse * glow_scale),
+                )
+                .blur_radius(px(6.0)),
+            ],
+        },
+        _ => ThinkingHeatStyle {
+            fill_start: color(tail_rgb),
+            fill_end: ring_tint,
+            ring_tint,
+            tint_rgb,
+            sheen: if dark { 0.28 } else { 0.36 },
+            glow: vec![
+                gpui::BoxShadow::new(
+                    px(0.0),
+                    px(0.0),
+                    ring_tint.opacity(0.54 * pulse * glow_scale),
+                )
+                .blur_radius(px(20.0 + 3.0 * breath)),
+                gpui::BoxShadow::new(
+                    px(0.0),
+                    px(0.0),
+                    color(colors.modified).opacity(0.38 * pulse * glow_scale),
+                )
+                .blur_radius(px(7.0)),
+            ],
+        },
+    }
+}
+
 /// The picker's keys, as its footer lists them.
 fn picker_keys() -> String {
     format!(
-        "↑↓ move · ←→ column · ↵ pick · {} star",
+        "↑↓ move · ←→ step · ↵ pick · {} star",
         if cfg!(target_os = "macos") {
             "⌘D"
         } else {
@@ -3219,6 +4317,81 @@ mod tests {
             for chosen in crate::config::CHAT_APPROVALS {
                 assert_eq!(approval_differs(Some(chosen), default), chosen != default);
             }
+        }
+    }
+
+    #[test]
+    fn composer_anchored_picker_rises_drops_and_stays_inside_window() {
+        // Active chat with composer near the bottom: rises directly above composer.
+        let above = place_picker_beside_composer(
+            1610.0,
+            1000.0,
+            1.0,
+            Some((120.0, 860.0, 560.0, 96.0)),
+            true,
+            true,
+        );
+        assert_eq!(above.side, PickerSide::Above);
+        assert_eq!(above.left, 120.0);
+        assert!((above.top + above.body_height + 122.0 - (860.0 - 8.0)).abs() < 1.0);
+        assert!(above.top >= CHROME_HEIGHT + 8.0);
+
+        // Draft composer sitting high in the window with more room below than above: drops below.
+        let below = place_picker_beside_composer(
+            1610.0,
+            760.0,
+            1.0,
+            Some((120.0, 260.0, 560.0, 96.0)),
+            true,
+            true,
+        );
+        assert_eq!(below.side, PickerSide::Below);
+        assert!((below.top - (260.0 + 96.0 + 8.0)).abs() < 1.0);
+        assert!(below.top + below.body_height + 88.0 <= 760.0 - 8.0);
+
+        // Narrow window: clamps horizontally inside window and switches to compact strip.
+        let narrow = place_picker_beside_composer(
+            420.0,
+            520.0,
+            1.0,
+            Some((40.0, 380.0, 340.0, 96.0)),
+            true,
+            true,
+        );
+        assert!(narrow.left >= 8.0);
+        assert!(narrow.left + narrow.width <= 420.0 - 8.0);
+        assert!(narrow.compact_strip);
+        assert!(narrow.top >= CHROME_HEIGHT + 8.0);
+    }
+
+    #[test]
+    fn thinking_fader_snaps_ratios_cleanly_to_detents() {
+        assert_eq!(slider_step_for_ratio(-0.5, 7), 0);
+        assert_eq!(slider_step_for_ratio(0.0, 7), 0);
+        assert_eq!(slider_step_for_ratio(0.5, 7), 3);
+        assert_eq!(slider_step_for_ratio(1.0, 7), 6);
+        assert_eq!(slider_step_for_ratio(1.4, 7), 6);
+        assert_eq!(slider_step_for_ratio(0.7, 1), 0);
+    }
+
+    #[test]
+    fn thinking_stop_labels_stay_compact() {
+        assert_eq!(short_thinking_stop_label("medium"), "Med");
+        assert_eq!(short_thinking_stop_label("xhigh"), "XHigh");
+        assert_eq!(short_thinking_stop_label("minimal"), "Min");
+        assert_eq!(short_thinking_stop_label("Off"), "Off");
+    }
+
+    #[test]
+    fn thinking_tiers_grow_monotonically_in_size() {
+        let mut prev_circle = 0.0;
+        let mut prev_brain = 0.0;
+        for tier in 0..=6 {
+            let (circle, brain) = thinking_tier_sizes(tier);
+            assert!(circle > prev_circle, "tier {tier} circle should grow");
+            assert!(brain > prev_brain, "tier {tier} brain should grow");
+            prev_circle = circle;
+            prev_brain = brain;
         }
     }
 }

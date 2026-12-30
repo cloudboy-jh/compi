@@ -48,44 +48,51 @@ pub struct ResolvedTheme {
     pub terminal: [u32; 20],
 }
 
-/// How far hover, selected and pressed fills, and the edge, move from the surface
-/// toward the text: the chrome's only three strengths.
+/// How far hover, selected and pressed fills, and hairline edges, move from the surface
+/// toward the text.
 pub const HOVER_MIX: f32 = 0.06;
+pub const BORDER_MIX: f32 = 0.095;
 pub const SELECTED_MIX: f32 = 0.10;
 pub const PRESSED_MIX: f32 = 0.14;
 /// Chrome text may be tinted, never loud: its chroma is capped at this.
 const TEXT_MAX_CHROMA: u32 = 64;
 /// Contrast floors on the background, the surface and selected fills.
 pub const TEXT_CONTRAST: f32 = 4.5;
-pub const MUTED_CONTRAST: f32 = 3.0;
+pub const MUTED_CONTRAST: f32 = 4.0;
 pub const ACCENT_CONTRAST: f32 = 3.0;
 /// Muted text must be at least this much fainter than body text to read as muted.
 pub const MUTED_STEP: f32 = 1.25;
 
-/// Replaces a theme's chrome colors with ones computed from its background, surface,
-/// text and accent, so a loud theme cannot reach Compi's borders, fills or text.
-/// Text is desaturated and made readable; muted text keeps the theme's own when it is
-/// readable and fainter than the text; the accent keeps the theme's when it is
-/// visible. Hover, selected, pressed and the edge are the text over the surface at
-/// fixed strengths. Error, selection and the diff colors are kept.
+/// Replaces a theme's chrome colors with a perceptual surface ladder and contrast-solved
+/// ink ramp derived from its base background, text and accent, so every theme keeps one
+/// machined depth rhythm without loud colors leaking into chrome.
 fn derive_chrome(application: &mut [u32; 14]) {
     use super::color_math::{
-        blend_rgb, composite_rgb, contrast_ratio, desaturate, minimum_contrast, readable,
+        blend_rgb, composite_rgb, contrast_ratio, desaturate, is_dark, minimum_contrast, readable,
+        step_lstar,
     };
     let base = application[0] & 0x00ff_ffff;
-    let surface = application[1];
+    let dark = is_dark(base);
+    // Card surface always steps perceptually off the pane background (never raw muddy hexes).
+    let surface = step_lstar(base, if dark { 3.5 } else { -1.8 });
+    let page = step_lstar(base, if dark { -4.5 } else { -3.5 });
+    let overlay = step_lstar(base, if dark { 9.0 } else { -1.5 });
     let surface_rgb = composite_rgb(surface, base);
     let mut foreground = readable(
         desaturate(composite_rgb(application[4], surface_rgb), TEXT_MAX_CHROMA),
-        &[base, surface_rgb],
-        TEXT_CONTRAST,
+        &[page, base, surface_rgb, overlay],
+        7.0,
     );
     // Text sits on selected and pressed fills, which move toward the text itself.
     for _ in 0..3 {
         let pressed = composite_rgb(blend_rgb(surface, foreground, PRESSED_MIX), base);
-        foreground = readable(foreground, &[base, surface_rgb, pressed], TEXT_CONTRAST);
+        foreground = readable(
+            foreground,
+            &[page, base, surface_rgb, overlay, pressed],
+            TEXT_CONTRAST,
+        );
     }
-    let backdrops = [base, surface_rgb];
+    let backdrops = [page, base, surface_rgb];
     let muted_hint = desaturate(composite_rgb(application[5], surface_rgb), TEXT_MAX_CHROMA);
     let fainter = |muted: u32| {
         contrast_ratio(foreground, surface_rgb) / contrast_ratio(muted, surface_rgb) >= MUTED_STEP
@@ -95,13 +102,14 @@ fn derive_chrome(application: &mut [u32; 14]) {
         muted_hint
     } else {
         readable(
-            blend_rgb(foreground, surface_rgb, 0.45),
+            blend_rgb(foreground, surface_rgb, 0.42),
             &backdrops,
             MUTED_CONTRAST,
         )
     };
+    application[1] = surface;
     application[2] = blend_rgb(surface, foreground, HOVER_MIX);
-    application[3] = blend_rgb(surface, foreground, PRESSED_MIX);
+    application[3] = blend_rgb(surface, foreground, BORDER_MIX);
     application[4] = foreground;
     application[5] = muted;
     application[6] = readable(
@@ -692,14 +700,18 @@ mod tests {
             "terminal.ansi.bright_red": "#abcdef"
         }));
         let resolved = parsed.resolve(0).unwrap();
-        assert_eq!(&resolved.application[..2], &[0x111111, 0x222222]);
-        // The theme's hover is not read, and its too-dim text is made readable.
+        let expected_surface = crate::color_math::step_lstar(0x111111, 3.5);
+        assert_eq!(&resolved.application[..2], &[0x111111, expected_surface]);
+        // The theme's surface and hover are derived on the perceptual ladder, and
+        // too-dim text is made readable.
         let foreground = resolved.application[4];
         assert_eq!(
             resolved.application[2],
-            crate::color_math::blend_rgb(0x222222, foreground, HOVER_MIX)
+            crate::color_math::blend_rgb(expected_surface, foreground, HOVER_MIX)
         );
-        assert!(crate::color_math::minimum_contrast(foreground, &[0x111111, 0x222222]) >= 4.5);
+        assert!(
+            crate::color_math::minimum_contrast(foreground, &[0x111111, expected_surface]) >= 4.5
+        );
         assert_eq!(
             &resolved.terminal[..4],
             &[0x111111, 0x777777, 0xff000000, 0x999999]

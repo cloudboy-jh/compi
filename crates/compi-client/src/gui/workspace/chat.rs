@@ -474,7 +474,7 @@ struct ChatModel {
     session_sent: Option<String>,
     /// The worktree last sent to the daemon as the pane's, its branch renamed.
     worktree_sent: Option<ChatWorktree>,
-    /// Where the composer card and the model button were drawn, for the model picker.
+    /// Where the composer card was last drawn (window coordinates), for the model picker.
     picker_anchor: Rc<PickerAnchor>,
     /// The permissions this chat's harness starts with, picked in its model picker;
     /// `None` follows Settings → Agents → Approvals. The watcher passes it on.
@@ -2752,6 +2752,10 @@ impl CompiApp {
         if key.key == "up" && alt_only && self.edit_last_queued_chat(&chat, window, cx) {
             return true;
         }
+        if key.key == "t" && alt_only && self.cycle_chat_thinking(&chat, window, cx) {
+            cx.notify();
+            return true;
+        }
         if modifiers.control || modifiers.alt || modifiers.platform || modifiers.shift {
             return false;
         }
@@ -2973,7 +2977,9 @@ impl CompiApp {
                     cx.notify();
                 }),
             )
-            .child(self.render_chat_header(chat, model, cx))
+            .when(!model.draft(chat), |pane| {
+                pane.child(self.render_chat_header(chat, model, cx))
+            })
             .map(|pane| {
                 if model.draft(chat) {
                     pane.child(self.render_chat_draft(pane_id, chat, model, cx))

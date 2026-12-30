@@ -663,7 +663,7 @@ const FLOAT_RESIZE_HANDLE: f32 = 6.0;
 const SEAM_GRAB: f32 = 8.0;
 /// Comfy density: the gutter around and between tiled panes, and the corner radius
 /// of every terminal surface. Compact keeps edge-to-edge panes and hairline seams.
-const PANE_GUTTER: f32 = 4.0;
+const PANE_GUTTER: f32 = 6.0;
 const PANE_RADIUS: f32 = RADIUS_CARD;
 /// A float held over a dock target is see-through, so the zone under it shows.
 const FLOAT_DOCKING_OPACITY: f32 = 0.55;
@@ -3492,9 +3492,14 @@ impl CompiApp {
             return self.colors().background;
         }
         let terminal = self.terminal_theme.terminal().background & 0x00ff_ffff;
-        let channel = |shift: u32| ((terminal >> shift) & 0xff) as f32 / 255.0;
-        let luminance = 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0);
-        blend_rgb(terminal, 0, if luminance < 0.5 { 0.3 } else { 0.08 })
+        crate::color_math::step_lstar(
+            terminal,
+            if crate::color_math::is_dark(terminal) {
+                -5.5
+            } else {
+                -4.0
+            },
+        )
     }
 
     /// Comfy's canvas tone at the window's background opacity, painted around the
@@ -6171,6 +6176,7 @@ impl CompiApp {
                 },
             )
             .children(self.render_pane_drag_card())
+            .children(self.render_chat_model_overlay(window, cx))
             .children(self.render_menus(window, cx));
         root.into_any_element()
     }
@@ -6432,17 +6438,27 @@ impl CompiApp {
                             .absolute()
                             .left(px(2.0))
                             .right(px(2.0))
-                            .top(px(chip_inset))
-                            .bottom(px(chip_inset))
+                            .top(px(chip_inset + 1.0))
+                            .bottom(px(chip_inset + 1.0))
                             .rounded(px(RADIUS_CONTROL))
                             // The selected chip's fill is the strip's sliding highlight.
                             .when(picked && !selected, |tab| {
                                 tab.bg(color(colors.selected).opacity(header_alpha))
+                                    .border_1()
+                                    .border_color(color(colors.line_subtle()).opacity(header_alpha))
                             })
                             .when(!selected && !picked, |tab| {
                                 let fill =
                                     fade.mix(controls::CLEAR, colors.surface_hover, colors.pressed);
-                                tab.bg(color(fill).opacity(header_alpha))
+                                tab.bg(color(fill).opacity(header_alpha)).when(
+                                    fade.hover > 0.01,
+                                    |tab| {
+                                        tab.border_1().border_color(
+                                            color(colors.line_subtle())
+                                                .opacity(header_alpha * fade.hover),
+                                        )
+                                    },
+                                )
                             })
                             // A pane dragged over the tab: the active drop target.
                             .when(drop_here, |tab| {
@@ -6479,7 +6495,11 @@ impl CompiApp {
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
-                                            .font_weight(FontWeight::MEDIUM)
+                                            .font_weight(if selected {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
                                             .child(primary),
                                     )
                                     .when_some(secondary, |label, secondary| {
@@ -6571,10 +6591,25 @@ impl CompiApp {
                 .absolute()
                 .left(px(origin + x + 2.0))
                 .w(px((width - 4.0).max(0.0)))
-                .top(px(chip_inset))
-                .bottom(px(chip_inset))
+                .top(px(chip_inset + 1.0))
+                .bottom(px(chip_inset + 1.0))
                 .rounded(px(RADIUS_CONTROL))
-                .bg(color(colors.selected).opacity(header_alpha))
+                .overflow_hidden()
+                .border_1()
+                .border_color(color(colors.line()).opacity(header_alpha))
+                .bg(color(colors.raised()).opacity(header_alpha))
+                .shadow(controls::selected_shadow(colors.is_dark()))
+                .when(colors.is_dark(), |chip| {
+                    chip.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(4.0))
+                            .right(px(4.0))
+                            .h(px(1.0))
+                            .bg(color(colors.foreground).opacity(0.08 * header_alpha)),
+                    )
+                })
         });
         let tabs = frame.chips.into_iter().filter_map(|drawn| {
             if drawn.leaving {
@@ -7153,10 +7188,14 @@ impl CompiApp {
         let shadow = comfy && self.effective_background_opacity() >= 1.0;
         let panes = layout.panes.iter().enumerate().map(|(index, geometry)| {
             let focused = self.focused_pane() == Some(&geometry.pane_id);
-            // Islands are told apart from the canvas by tone and spacing, not an edge line
-            // (Compact panes by seams); only the Outline focus indicator draws one.
-            let edge = (marking && focused && indicator == FocusIndicator::Outline)
-                .then_some(colors.accent);
+            // Comfy islands get a crisp hairline rim; Outline focus replaces it with accent.
+            let edge = if marking && focused && indicator == FocusIndicator::Outline {
+                Some((colors.accent, 1.0))
+            } else if comfy {
+                Some((colors.line_strong(), 0.90))
+            } else {
+                None
+            };
             let rect = self.drawn_rect(&geometry.pane_id, geometry.rect);
             if geometry.surface_id.is_none() || self.shows_view(&geometry.pane_id) {
                 self.note_settings_drawn(&geometry.pane_id, rect);
@@ -7183,7 +7222,7 @@ impl CompiApp {
             if still {
                 over.extend(self.render_draft_return(&geometry.pane_id, true, cx));
             }
-            if let Some(edge) = edge {
+            if let Some((edge, alpha)) = edge {
                 // Drawn late so the outline is never covered; it has no hitbox.
                 over.push(
                     div()
@@ -7191,7 +7230,7 @@ impl CompiApp {
                         .inset_0()
                         .when(comfy, |outline| outline.rounded(px(PANE_RADIUS)))
                         .border_1()
-                        .border_color(color(edge))
+                        .border_color(color(edge).opacity(alpha))
                         .into_any_element(),
                 );
             }
@@ -8037,6 +8076,8 @@ impl CompiApp {
             .child(
                 island
                     .rounded(px(PANE_RADIUS))
+                    .border_1()
+                    .border_color(color(self.colors().line_strong()).opacity(0.90))
                     .when(self.effective_background_opacity() >= 1.0, |island| {
                         island.shadow(island_shadow(false))
                     }),

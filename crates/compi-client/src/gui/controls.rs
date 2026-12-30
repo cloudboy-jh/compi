@@ -334,13 +334,10 @@ pub(super) fn sync_theme(theme: &mut Theme, colors: &ThemeColors) {
     theme.radius_lg = px(RADIUS_CARD);
     theme.focus_ring = true;
     theme.ring = color(colors.accent);
-    theme.input = color(colors.border);
-    // Popups float over translucent panes and dialogs: an opaque surface keeps their
-    // text at the contrast `ControlPalette` checks.
-    theme.popover = color(composite_rgb(
-        colors.surface,
-        colors.background & 0x00ff_ffff,
-    ));
+    theme.input = color(colors.line());
+    // Popups float over translucent panes and dialogs: an elevated opaque surface keeps
+    // their text sharp and clearly separated from the panes underneath.
+    theme.popover = color(colors.overlay());
     theme.popover_foreground = color(palette.popup_text);
     // Kit's popup menus and lists light a hovered or highlighted row with its accent:
     // that is a picked row, so it takes the selected fill, never Compi's accent.
@@ -779,16 +776,6 @@ impl Control {
     /// An icon before the label, or the whole face of an icon button.
     pub(super) fn icon(mut self, icon: impl Into<Icon>) -> Self {
         self.icon = Some(icon.into());
-        self
-    }
-
-    /// A second icon and label after the label: the thinking level after the model.
-    pub(super) fn trailing(
-        mut self,
-        icon: impl Into<Icon>,
-        label: impl Into<SharedString>,
-    ) -> Self {
-        self.trailing = Some((icon.into(), label.into()));
         self
     }
 
@@ -1508,6 +1495,146 @@ pub(super) fn spinner_still(style: SpinnerStyle, tint: gpui::Hsla, size: f32) ->
     .flex_none()
     .size(ui_rems(size))
     .into_any_element()
+}
+
+/// A discrete effort ring (`None` draws a dashed `auto` ring; `Some(fraction)` fills
+/// clockwise from 12 o'clock). Reuses the spinner's vector arc geometry.
+pub(super) fn effort_ring(fraction: Option<f32>, tint: gpui::Hsla, size: f32) -> AnyElement {
+    effort_ring_tier(fraction, tint, size, 0, 0.85, true)
+}
+
+/// Effort ring styled with Compi's 7-tier minimal color + glow progression (`0 = off ..
+/// 6 = max`): clean ring for `0..=2`, soft halo for `3..=4`, stronger halo + tinted core
+/// for `5` (`xhigh`), and dual-layer ember aura + center spark dot for `6` (`max`).
+pub(super) fn effort_ring_tier(
+    fraction: Option<f32>,
+    tint: gpui::Hsla,
+    size: f32,
+    tier: u8,
+    breath: f32,
+    dark: bool,
+) -> AnyElement {
+    let pulse = 0.76 + 0.24 * breath.clamp(0.0, 1.0);
+    let scale = if dark { 1.0 } else { 0.55 };
+    let shadows = match tier {
+        0..=2 => Vec::new(),
+        3 => vec![
+            gpui::BoxShadow::new(px(0.0), px(0.0), tint.opacity(0.26 * pulse * scale))
+                .blur_radius(px(5.0)),
+        ],
+        4 => vec![
+            gpui::BoxShadow::new(px(0.0), px(0.0), tint.opacity(0.38 * pulse * scale))
+                .blur_radius(px(7.0)),
+        ],
+        5 => vec![
+            gpui::BoxShadow::new(px(0.0), px(0.0), tint.opacity(0.50 * pulse * scale))
+                .blur_radius(px(9.0)),
+            gpui::BoxShadow::new(px(0.0), px(0.0), tint.opacity(0.28 * pulse * scale))
+                .blur_radius(px(3.5)),
+        ],
+        _ => vec![
+            gpui::BoxShadow::new(px(0.0), px(0.0), tint.opacity(0.62 * pulse * scale))
+                .blur_radius(px(11.0 + 1.5 * breath)),
+            gpui::BoxShadow::new(px(0.0), px(0.0), tint.opacity(0.42 * pulse * scale))
+                .blur_radius(px(4.0)),
+        ],
+    };
+    let core_bg = match tier {
+        5 => tint.opacity(if dark { 0.14 } else { 0.10 }),
+        6.. => tint.opacity(if dark { 0.22 * pulse } else { 0.14 }),
+        _ => gpui::transparent_black(),
+    };
+    let spark_alpha = if tier >= 6 {
+        Some((0.72 + 0.28 * breath.clamp(0.0, 1.0)).min(1.0))
+    } else {
+        None
+    };
+    div()
+        .flex_none()
+        .size(ui_rems(size))
+        .rounded_full()
+        .bg(core_bg)
+        .when(!shadows.is_empty(), |ring| ring.shadow(shadows))
+        .child(
+            gpui::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| paint_ring(fraction, tint, spark_alpha, bounds, window),
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// A threshold ring for context usage (`0.0..=1.0`).
+pub(super) fn context_ring(fraction: f32, tint: gpui::Hsla, size: f32) -> AnyElement {
+    effort_ring(Some(fraction.clamp(0.0, 1.0)), tint, size)
+}
+
+fn paint_ring(
+    fraction: Option<f32>,
+    tint: gpui::Hsla,
+    spark_alpha: Option<f32>,
+    bounds: gpui::Bounds<Pixels>,
+    window: &mut Window,
+) {
+    use std::f32::consts::TAU;
+    let scale = f32::from(bounds.size.width.min(bounds.size.height)) / SPINNER_SIZE;
+    let (left, top) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+    let at = |x: f32, y: f32| gpui::point(px(left + x * scale), px(top + y * scale));
+    let fill = |points: Vec<Point<Pixels>>, color: gpui::Hsla, window: &mut Window| {
+        let mut path = gpui::PathBuilder::fill();
+        path.add_polygon(&points, true);
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color);
+        }
+    };
+    match fraction {
+        None => {
+            // Dashed ring for automatic / unresolved effort.
+            const DASHES: usize = 6;
+            let step = TAU / DASHES as f32;
+            for i in 0..DASHES {
+                let start = i as f32 * step + 0.14;
+                let arc: Vec<_> = thick_arc(4.5, 0.8, start, step * 0.56, true)
+                    .into_iter()
+                    .map(|(x, y)| at(x, y))
+                    .collect();
+                fill(arc, tint.opacity(0.65), window);
+            }
+        }
+        Some(fraction) => {
+            let track: Vec<_> = thick_arc(4.5, 0.8, 0.0, TAU, false)
+                .into_iter()
+                .map(|(x, y)| at(x, y))
+                .collect();
+            fill(track, tint.opacity(0.20), window);
+            let clamped = fraction.clamp(0.0, 1.0);
+            if clamped >= 0.995 {
+                let full: Vec<_> = thick_arc(4.5, 0.85, 0.0, TAU, false)
+                    .into_iter()
+                    .map(|(x, y)| at(x, y))
+                    .collect();
+                fill(full, tint, window);
+            } else if clamped > 0.01 {
+                let arc: Vec<_> = thick_arc(4.5, 0.85, 0.0, clamped * TAU, true)
+                    .into_iter()
+                    .map(|(x, y)| at(x, y))
+                    .collect();
+                fill(arc, tint, window);
+            }
+            if let Some(alpha) = spark_alpha {
+                // Tiny luminous core dot inside a Max ring.
+                const SEGMENTS: usize = 12;
+                let dot: Vec<_> = (0..SEGMENTS)
+                    .map(|i| {
+                        let a = i as f32 * TAU / SEGMENTS as f32;
+                        at(6.0 + 1.55 * a.cos(), 6.0 + 1.55 * a.sin())
+                    })
+                    .collect();
+                fill(dot, tint.opacity(alpha), window);
+            }
+        }
+    }
 }
 
 /// Paints `style`'s frame `frame` into `bounds`, drawn on a 12-unit square.
@@ -3237,12 +3364,52 @@ impl ContextMenu {
     }
 }
 
+/// 3-tier layered shadow stack + subtle outer edge for floating surfaces (composer,
+/// model picker, popovers, command palette, dialogs).
+pub(super) fn overlay_shadow(dark: bool) -> Vec<gpui::BoxShadow> {
+    if dark {
+        vec![
+            gpui::BoxShadow::new(px(0.0), px(1.0), gpui::hsla(0.0, 0.0, 0.0, 0.40))
+                .blur_radius(px(2.0)),
+            gpui::BoxShadow::new(px(0.0), px(4.0), gpui::hsla(0.0, 0.0, 0.0, 0.35))
+                .blur_radius(px(10.0)),
+            gpui::BoxShadow::new(px(0.0), px(12.0), gpui::hsla(0.0, 0.0, 0.0, 0.55))
+                .blur_radius(px(28.0)),
+        ]
+    } else {
+        vec![
+            gpui::BoxShadow::new(px(0.0), px(1.0), gpui::hsla(0.0, 0.0, 0.0, 0.06))
+                .blur_radius(px(2.0)),
+            gpui::BoxShadow::new(px(0.0), px(4.0), gpui::hsla(0.0, 0.0, 0.0, 0.08))
+                .blur_radius(px(10.0)),
+            gpui::BoxShadow::new(px(0.0), px(10.0), gpui::hsla(0.0, 0.0, 0.0, 0.12))
+                .blur_radius(px(24.0)),
+        ]
+    }
+}
+
+/// Tight lifted shadow for selected plates (active tab pill, active sidebar thread card).
+pub(super) fn selected_shadow(dark: bool) -> Vec<gpui::BoxShadow> {
+    vec![
+        gpui::BoxShadow::new(
+            px(0.0),
+            px(1.0),
+            gpui::hsla(0.0, 0.0, 0.0, if dark { 0.45 } else { 0.08 }),
+        )
+        .blur_radius(px(3.0)),
+    ]
+}
+
 /// The surface of a menu drawn with Compi rows, as Kit draws its popup menu: the
-/// popover's color, edge, shadow and radius, as wide as its longest row (from 128 px
-/// up to 320 px).
+/// elevated overlay surface, crisp rim, 3-tier shadow and radius.
 pub(super) fn menu_surface(cx: &App) -> Div {
+    let (colors, _) = control_theme(cx);
     div()
         .popover_style(cx)
+        .bg(color(colors.overlay()))
+        .border_1()
+        .border_color(color(colors.line_strong()))
+        .shadow(overlay_shadow(colors.is_dark()))
         .p_1()
         .flex()
         .flex_col()

@@ -102,12 +102,48 @@ impl CompiApp {
             }))
             .child("×")
             .into_any_element();
-        let card = self.sidebar_card(
-            "whats-new-body",
-            format!("What's new · {}", notes.version),
-            Some(close),
-            self.render_release_notes_view(notes, expanded, more, link),
-        );
+        let card = if expanded {
+            self.sidebar_card(
+                "whats-new-body",
+                format!("What's new · {}", notes.version),
+                Some(close),
+                self.render_release_notes_view(notes, expanded, more, link),
+            )
+        } else {
+            div()
+                .mx_2()
+                .mb_2()
+                .pl_2p5()
+                .pr_1()
+                .py_1()
+                .rounded(ui_rems(RADIUS_CARD))
+                .bg(color(colors.surface))
+                .border_1()
+                .border_color(color(colors.line()))
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                .child(
+                    div()
+                        .size(ui_rems(DOT))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(color(colors.accent)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color(colors.foreground))
+                        .child(format!("New in {}", notes.version)),
+                )
+                .child(more)
+                .child(close)
+                .into_any_element()
+        };
         Some(
             motion::reveal(
                 "whats-new-card",

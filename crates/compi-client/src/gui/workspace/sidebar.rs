@@ -1973,8 +1973,13 @@ impl CompiApp {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .when(comfy, |island| island.rounded(px(PANE_RADIUS)))
-                    .bg(color(colors.surface).opacity(if self.glass {
+                    .when(comfy, |island| {
+                        island
+                            .rounded(px(PANE_RADIUS))
+                            .border_1()
+                            .border_color(color(colors.line_strong()).opacity(0.90))
+                    })
+                    .bg(color(colors.background).opacity(if self.glass {
                         GLASS_SURFACE_OPACITY
                     } else {
                         1.0
@@ -3025,17 +3030,22 @@ impl CompiApp {
             .border_1()
             .border_color(if highlighted {
                 color(colors.accent)
+            } else if selected {
+                color(colors.line())
             } else {
                 gpui::transparent_black()
             })
+            .when(selected, |row| {
+                row.shadow(controls::selected_shadow(colors.is_dark()))
+            })
             .child({
                 let rest = if selected {
-                    colors.selected
+                    colors.raised()
                 } else {
                     controls::CLEAR
                 };
                 let hover = if selected {
-                    colors.selected
+                    colors.raised()
                 } else {
                     colors.surface_hover
                 };

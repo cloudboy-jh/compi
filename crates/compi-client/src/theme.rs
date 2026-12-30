@@ -297,6 +297,60 @@ pub struct ThemeColors {
     pub selected: u32,
 }
 
+impl ThemeColors {
+    /// Whether this theme's pane background is dark.
+    pub fn is_dark(&self) -> bool {
+        crate::color_math::is_dark(self.background)
+    }
+
+    /// Recessed window canvas: titlebar and Comfy gutters behind islands.
+    pub fn page(&self) -> u32 {
+        let base = self.background & 0x00ff_ffff;
+        crate::color_math::step_lstar(base, if self.is_dark() { -4.5 } else { -3.5 })
+    }
+
+    /// Sunken well for search fields and recessed inputs.
+    pub fn sunken(&self) -> u32 {
+        let base = self.background & 0x00ff_ffff;
+        crate::color_math::step_lstar(base, if self.is_dark() { -2.5 } else { -4.5 })
+    }
+
+    /// Raised interactive surface: floating composer, lifted selected tabs and sidebar cards.
+    pub fn raised(&self) -> u32 {
+        let base = self.background & 0x00ff_ffff;
+        if self.is_dark() {
+            crate::color_math::step_lstar(base, 6.5)
+        } else {
+            0xffffff
+        }
+    }
+
+    /// Highest floating surface: popovers, model picker, command palette and menus.
+    pub fn overlay(&self) -> u32 {
+        let base = self.background & 0x00ff_ffff;
+        if self.is_dark() {
+            crate::color_math::step_lstar(base, 9.0)
+        } else {
+            0xffffff
+        }
+    }
+
+    /// Whisper internal divider (`--l1`, 6% ink over surface).
+    pub fn line_subtle(&self) -> u32 {
+        crate::color_math::blend_rgb(self.surface, self.foreground, 0.06)
+    }
+
+    /// Standard card and input edge (`--l2`, 10% ink over surface).
+    pub fn line(&self) -> u32 {
+        crate::color_math::blend_rgb(self.surface, self.foreground, 0.10)
+    }
+
+    /// Crisp island rim and floating overlay edge (`--l3`, 15% ink over surface).
+    pub fn line_strong(&self) -> u32 {
+        crate::color_math::blend_rgb(self.surface, self.foreground, 0.15)
+    }
+}
+
 /// Theme tokens retain inverse alpha like [`ThemeColors`]. Explicit terminal cell backgrounds
 /// are rendered opaque; only the semantic default exposes the pane's material transparency.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

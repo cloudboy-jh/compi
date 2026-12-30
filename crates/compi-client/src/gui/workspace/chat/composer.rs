@@ -1590,12 +1590,13 @@ impl CompiApp {
             .flex_col()
             .rounded(ui_rems(RADIUS_CARD))
             .border_1()
-            .border_color(color(colors.border))
+            .border_color(color(colors.line()))
+            .shadow(controls::overlay_shadow(colors.is_dark()))
             // Dragged files make the card a drop target.
             .group_drag_over::<gpui::ExternalPaths>(CHAT_DROP_GROUP, move |style| {
                 style.border_color(color(colors.accent)).border_dashed()
             })
-            .bg(color(colors.surface))
+            .bg(color(colors.raised()))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 window.focus(&composer.focus_handle(cx), cx);
             })
@@ -1685,18 +1686,17 @@ impl CompiApp {
                     .child(self.render_chat_controls(chat, model, cx)),
             )
             .child(self.render_chat_drop_zone(&colors))
-            // The card's width, which the model picker takes, and the picker, which opens
-            // from its top edge.
+            // The composer card's window rect, so the model picker anchors directly to it
+            // while staying within the window's bounds (Tern's `Rise::beside`).
             .child({
                 let anchor = model.picker_anchor.clone();
                 gpui::canvas(
-                    move |bounds, _, _| anchor.card_width.set(bounds.size.width),
+                    move |bounds, _, _| anchor.card_bounds.set(Some(bounds)),
                     |_, _, _, _| {},
                 )
                 .absolute()
                 .size_full()
             })
-            .children(self.render_chat_model_popover(chat, model, cx))
             .into_any_element()
     }
 
@@ -2012,11 +2012,33 @@ impl CompiApp {
         });
         let pickers = self.render_chat_models(chat, model, cx);
         let usage = state.and_then(|state| state.usage.as_ref()).map(|usage| {
-            let mut label = format!("{} / {}", token_label(usage.used), token_label(usage.size));
+            let ratio = if usage.size > 0 {
+                (usage.used as f32 / usage.size as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let percent = (ratio * 100.0).round() as u32;
+            let ring_tint = if ratio >= 0.85 {
+                color(colors.error)
+            } else if ratio >= 0.60 {
+                color(colors.modified)
+            } else {
+                color(colors.accent)
+            };
+            let mut label = format!("{percent}%");
             if let Some(cost) = usage.cost {
-                label.push_str("  ·  ");
+                label.push_str(" · ");
                 label.push_str(&cost_label(cost, usage.currency.as_deref()));
             }
+            let detail = format!(
+                "{} / {} tokens{}",
+                token_label(usage.used),
+                token_label(usage.size),
+                usage
+                    .cost
+                    .map(|cost| format!(" · {}", cost_label(cost, usage.currency.as_deref())))
+                    .unwrap_or_default(),
+            );
             div()
                 .id("chat-usage")
                 .min_w_0()
@@ -2026,15 +2048,21 @@ impl CompiApp {
                 .h(ui_rems(HEIGHT_CONTROL))
                 .flex()
                 .items_center()
+                .gap_1p5()
                 .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                .text_color(muted)
+                .text_color(if ratio >= 0.85 {
+                    color(colors.error)
+                } else if ratio >= 0.60 {
+                    color(colors.modified)
+                } else {
+                    muted
+                })
+                .child(controls::context_ring(ratio, ring_tint, 12.0))
                 .child(div().min_w_0().truncate().child(label))
                 .tooltip_show_delay(controls::tooltip_delay())
                 .tooltip(controls::tooltip(
-                    "Context used / context window",
-                    usage
-                        .cost
-                        .map(|_| SharedString::from("Then the session's cost so far")),
+                    format!("Context {percent}% used"),
+                    Some(detail.into()),
                     None,
                 ))
         });

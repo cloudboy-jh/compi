@@ -108,6 +108,46 @@ fn gray_of(value: u32) -> u32 {
     (level << 16) | (level << 8) | level
 }
 
+/// CIE L* (0..=100) from relative luminance.
+fn lstar(value: u32) -> f32 {
+    let y = relative_luminance(value);
+    if y <= 0.008_856 {
+        y * 903.3
+    } else {
+        116.0 * y.cbrt() - 16.0
+    }
+}
+
+/// Whether opaque RGB `value` is a dark surface (CIE L* < 55).
+pub fn is_dark(value: u32) -> bool {
+    lstar(value & RGB) < 55.0
+}
+
+/// Steps `value` in perceptual CIE L* by `delta_l` (negative darkens toward black,
+/// positive lifts toward white), preserving hue and inverse alpha.
+pub fn step_lstar(value: u32, delta_l: f32) -> u32 {
+    let alpha = value & !RGB;
+    let rgb = value & RGB;
+    let current = lstar(rgb);
+    let target = (current + delta_l).clamp(0.0, 100.0);
+    if (target - current).abs() < 0.05 {
+        return value;
+    }
+    let endpoint = if target < current { 0x000000 } else { 0xffffff };
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        let probe = lstar(blend_rgb(rgb, endpoint, mid));
+        if (target < current && probe > target) || (target > current && probe < target) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    alpha | (blend_rgb(rgb, endpoint, 0.5 * (lo + hi)) & RGB)
+}
+
 /// `value` moved toward the gray of its luminance until its chroma (largest minus
 /// smallest channel) is at most `max_chroma`; alpha is kept.
 pub fn desaturate(value: u32, max_chroma: u32) -> u32 {
