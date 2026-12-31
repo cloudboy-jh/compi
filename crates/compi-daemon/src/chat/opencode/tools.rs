@@ -667,19 +667,79 @@ pub(super) fn todos(inner: &mut Inner, todos: &Value) {
     inner.activity_ms = now;
 }
 
-/// A prompt a resumed session replays, its images by name.
-pub(super) fn replay_prompt(inner: &mut Inner, text: String, images: Vec<String>) {
-    if text.trim().is_empty() && images.is_empty() {
-        return;
+/// A resume rebuilds live cards and streams. An export reads the same messages
+/// without a chat, retaining only what the Markdown can show.
+pub(super) enum Replay<'a> {
+    Resume(&'a mut Inner),
+    Export(&'a mut Vec<ChatEntry>),
+}
+
+impl Replay<'_> {
+    pub(super) fn entry(&mut self, entry: ChatEntry) {
+        match self {
+            Self::Resume(inner) => inner.emit(ChatEvent::Entry { entry }),
+            Self::Export(entries) => entries.push(entry),
+        }
     }
-    inner.end_thought();
-    inner.emit(ChatEvent::Entry {
-        entry: ChatEntry::User {
+
+    pub(super) fn end_thought(&mut self) {
+        if let Self::Resume(inner) = self {
+            inner.end_thought();
+        }
+    }
+
+    pub(super) fn prompt(&mut self, text: String, images: Vec<String>) {
+        if text.trim().is_empty() && images.is_empty() {
+            return;
+        }
+        self.end_thought();
+        self.entry(ChatEntry::User {
             text,
             files: Vec::new(),
             images,
             sent_ms: None,
             ended_ms: None,
-        },
-    });
+        });
+    }
+
+    /// Both servers store the reply as text, reasoning and tool blocks. Only
+    /// resume needs to read tool outputs, compute diffs or track sub-agents.
+    pub(super) fn item(&mut self, item: &Value, resume: impl FnOnce(&mut Inner)) {
+        if let Self::Resume(inner) = self {
+            return resume(inner);
+        }
+        match item["type"].as_str() {
+            Some("text") if item["synthetic"] != true && item["ignored"] != true => {
+                if let Some(text) = item["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                    self.entry(ChatEntry::Agent {
+                        text: text.to_owned(),
+                    });
+                }
+            }
+            Some("tool") => {
+                let name = item["tool"]
+                    .as_str()
+                    .or_else(|| item["name"].as_str())
+                    .unwrap_or("tool");
+                let state = &item["state"];
+                let input = &state["input"];
+                let title = [
+                    &input["command"],
+                    &state["title"],
+                    &input["description"],
+                    &input["filePath"],
+                    &input["path"],
+                    &input["pattern"],
+                    &input["query"],
+                    &input["url"],
+                ]
+                .into_iter()
+                .find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()))
+                .unwrap_or(name);
+                let failed = matches!(state["status"].as_str(), Some("failed" | "error"));
+                self.entry(crate::chat::export::tool(name, title, failed));
+            }
+            _ => {}
+        }
+    }
 }

@@ -1,6 +1,6 @@
 //! The GPUI textarea's accessible frame and its keyboard focus are different
-//! elements. Expose the actual draft selection on the focused element so Mac
-//! dictation can edit it without pasting or simulating Enter.
+//! elements. Expose the draft selection on the focused element so Windows UI
+//! Automation and macOS dictation can edit it without pasting or simulating Enter.
 use gpui::accesskit::{ActionData, Node, NodeId, Role, TextPosition, TextSelection};
 use gpui::{AccessibleAction, App, Entity, Focusable, Window, div, prelude::*};
 use gpui_component::input::{Textarea, TextareaState};
@@ -69,7 +69,7 @@ impl RenderOnce for ComposerField {
                     {
                         return;
                     }
-                    // AX writes a full value. Apply only the change at the selection,
+                    // UIA and AX write a full value. Apply only the change at the selection,
                     // leaving undo history and the caret at the end of the insertion.
                     if let Some(insert) = replacement(&text, range.clone(), value) {
                         state.replace(insert.to_owned(), window, cx);
@@ -87,7 +87,7 @@ fn replacement<'a>(before: &str, range: Range<usize>, after: &'a str) -> Option<
 }
 
 // GPUI uses UTF-8 byte offsets. AccessKit uses character indices and translates
-// them to UTF-16 for AppKit. Even an empty draft needs a run for its caret.
+// for each platform. Even an empty draft needs a run for its caret.
 fn text_run(id: NodeId, text: &str, range: Range<usize>) -> (Node, TextSelection) {
     let mut run = Node::new(Role::TextRun);
     run.set_value(text);

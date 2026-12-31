@@ -420,6 +420,49 @@ fn an_extension_dialog_is_a_question_answered_in_its_kind() {
 }
 
 #[test]
+fn the_session_header_locates_another_checkout_only_in_pis_own_store() {
+    let root = std::env::temp_dir().join(format!("compi-pi-discovery-{}", std::process::id()));
+    let lines = [
+        r#"{"type":"session","id":"other","cwd":"/my.project/work-tree"}"#,
+        r#"{"type":"message","cwd":"/changed","message":{"role":"user","content":"fix it"}}"#,
+    ];
+    for parent in ["sessions", "custom"] {
+        let store = root.join(parent);
+        let here = store.join("--here--");
+        let there = store.join("--my.project-work-tree--");
+        let unrelated = store.join("exports");
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::write(there.join("time_other.jsonl"), lines.join("\n")).unwrap();
+        std::fs::write(there.join("time_noheader.jsonl"), lines[1]).unwrap();
+        std::fs::write(unrelated.join("time_export.jsonl"), lines.join("\n")).unwrap();
+
+        let mut picker = pi_chat();
+        picker.pi().session_file = Some(here.join("time_current.jsonl").display().to_string());
+        let sessions = list_sessions(&picker).unwrap().recv().unwrap().unwrap();
+        if parent == "custom" {
+            assert!(sessions.is_empty());
+            continue;
+        }
+        let [session] = <[_; 1]>::try_from(sessions).unwrap();
+        assert_eq!(session.folder.as_deref(), Some("/my.project/work-tree"));
+        assert_eq!(session.id, "other");
+        assert_eq!(session_path(&picker, &session.id), None);
+        let mut resumed = pi_chat();
+        resumed.folder = Some((
+            compi_protocol::ContentEnvironment::Host,
+            session.folder.unwrap(),
+        ));
+        resumed.state.session = Some(session.id);
+        assert!(
+            launch_args(&mut resumed).ends_with(&[Arg::word("--session-id"), Arg::word("other")])
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn session_files_list_by_their_id_with_name_first_prompt_and_last_reply() {
     let folder = std::env::temp_dir().join(format!("compi-pi-store-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
@@ -442,10 +485,16 @@ fn session_files_list_by_their_id_with_name_first_prompt_and_last_reply() {
         lines[0].to_owned() + "\n",
     )
     .unwrap();
-    let sessions = files::list(&folder, &FILES);
+    let mut inner = pi_chat();
+    inner.pi().session_file = Some(folder.join("time_current.jsonl").display().to_string());
+    let sessions = list_sessions(&inner).unwrap().recv().unwrap().unwrap();
     assert_eq!(sessions.len(), 1);
     let session = &sessions[0];
     assert_eq!(session.id, "01a22fcd-220c");
+    assert_eq!(
+        session.folder.as_deref(),
+        Some(r"C:\Users\johns\AppData\Local\Temp\pi-probe")
+    );
     assert_eq!(session.title.as_deref(), Some("Probe session"));
     assert_eq!(session.first_prompt.as_deref(), Some("fix the picker"));
     assert_eq!(session.last_reply.as_deref(), Some("done"));

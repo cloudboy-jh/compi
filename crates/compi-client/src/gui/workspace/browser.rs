@@ -43,7 +43,6 @@ use compi_protocol::{BrowserContent, PaneContent, PaneSide, PaneView};
 #[cfg(windows)]
 use gpui::Keystroke;
 use gpui::{Bounds, Entity, FocusHandle, Subscription, Task, canvas};
-use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
 use std::cell::{Cell, RefCell};
@@ -1437,11 +1436,10 @@ impl CompiApp {
                     .disabled_because(page.is_none().then_some("The page has not started"))
             })
             .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&pane.address)
-                        .appearance(true)
-                        .with_size(gpui_component::Size::Small),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(controls::input(Input::new(&pane.address))),
             )
             .when(loading, |toolbar| {
                 toolbar.child(motion::reveal(

@@ -48,10 +48,11 @@ const REJECT: &str = "reject";
 /// How often in a row the event stream is opened again, a second apart, when it brings
 /// no events; one that brought events starts the count over.
 const EVENT_RETRIES: usize = 5;
-/// The most pages of a session's messages read.
+/// The most pages of messages replayed into a live chat on resume.
 const MAX_MESSAGE_PAGES: usize = 40;
-/// The most sessions a listing shows.
-const LISTED_SESSIONS: &str = "100";
+/// Each server lists at most 100 sessions a page. Bound the global listing as for OMP.
+const LIST_PAGE_SIZE: usize = 100;
+const MAX_LIST_PAGES: usize = 20;
 /// The thinking level that is the model's own.
 const DEFAULT_VARIANT: &str = "default";
 /// Actions that only read, allowed when Compi asks before everything else.
@@ -119,7 +120,7 @@ pub(super) struct OpenCode {
     chosen: Option<&'static str>,
     /// Where requests go to be sent, once the server listens.
     jobs: Option<mpsc::Sender<Job>>,
-    /// The server, once it listens, for the requests that wait on the user (sign-ins).
+    /// The server, once it listens, for independent requests (sign-ins and exports).
     server: Option<http::Server>,
     dialect: Option<Dialect>,
     /// The models, agents and defaults are loaded: the event stream connected once.
@@ -220,6 +221,7 @@ struct Job {
     method: &'static str,
     path: String,
     body: Option<Value>,
+    listing: bool,
 }
 
 /// What a request was for.
@@ -257,7 +259,11 @@ enum Pending {
     Questions(Vec<String>),
     /// Requests whose answer changes nothing.
     Quiet,
-    List(mpsc::Sender<Result<Vec<ChatSessionInfo>, String>>),
+    List {
+        reply: mpsc::Sender<Result<Vec<ChatSessionInfo>, String>>,
+        listed: Vec<ChatSessionInfo>,
+        pages: usize,
+    },
 }
 
 /// A model OpenCode offers.
@@ -373,7 +379,11 @@ fn line(chat: &Arc<Chat>, inner: &mut Inner, line: &str) {
 /// handed to the driver.
 fn work(chat: &Weak<Chat>, generation: u64, server: &http::Server, queue: &mpsc::Receiver<Job>) {
     for job in queue {
-        let result = http::call(server, job.method, &job.path, job.body.as_ref());
+        let result = if job.listing {
+            http::session_page(server, &job.path)
+        } else {
+            http::call(server, job.method, &job.path, job.body.as_ref())
+        };
         let Some(chat) = chat.upgrade() else {
             return;
         };
@@ -489,6 +499,7 @@ fn request(
         method,
         path,
         body,
+        listing: matches!(pending, Pending::List { .. }),
     };
     opencode.pending.insert(job.id, pending);
     #[cfg(test)]
@@ -763,11 +774,11 @@ fn answered(inner: &mut Inner, id: u64, result: Result<Value, String>) {
             };
             let next = match dialect {
                 Dialect::V1 => {
-                    v1::replay(inner, &answer);
+                    v1::replay(tools::Replay::Resume(inner), &answer);
                     None
                 }
                 Dialect::V2 => {
-                    v2::replay(inner, &answer["data"]);
+                    v2::replay(tools::Replay::Resume(inner), &answer["data"]);
                     answer["cursor"]["next"]
                         .as_str()
                         .filter(|cursor| !cursor.is_empty() && pages < MAX_MESSAGE_PAGES)
@@ -847,12 +858,34 @@ fn answered(inner: &mut Inner, id: u64, result: Result<Value, String>) {
         Pending::Permissions(before) => resynced_list(inner, result, &before, false),
         Pending::Questions(before) => resynced_list(inner, result, &before, true),
         Pending::Quiet => {}
-        Pending::List(reply) => {
-            let _ = reply.send(result.map(|answer| match dialect {
-                Dialect::V1 => sessions(&answer),
-                Dialect::V2 => sessions(&answer["data"]),
-            }));
-        }
+        Pending::List {
+            reply,
+            mut listed,
+            pages,
+        } => match result {
+            Ok(answer) => {
+                listed.extend(sessions(&answer["data"]));
+                if let Some(cursor) = answer["cursor"]["next"].as_str()
+                    && !cursor.is_empty()
+                    && pages < MAX_LIST_PAGES
+                {
+                    list_page(
+                        inner,
+                        Some(cursor),
+                        Pending::List {
+                            reply,
+                            listed,
+                            pages: pages + 1,
+                        },
+                    );
+                } else {
+                    let _ = reply.send(Ok(listed));
+                }
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
+        },
     }
 }
 
@@ -1008,15 +1041,103 @@ fn messages(inner: &mut Inner, cursor: Option<String>, pages: usize) {
     };
     let path = match dialect(inner) {
         Dialect::V1 => format!("/session/{session}/message{}", directory(inner)),
+        Dialect::V2 => message_page_path(Dialect::V2, &session, cursor.as_deref()),
+    };
+    request(inner, "GET", path, None, Pending::Messages { pages });
+}
+
+/// Classic pages walk backwards. A 2.x cursor carries the order of the first page.
+fn message_page_path(dialect: Dialect, session: &str, cursor: Option<&str>) -> String {
+    let limit = ("limit", "200");
+    match dialect {
+        Dialect::V1 => {
+            let query = match cursor {
+                Some(before) => http::query(&[limit, ("before", before)]),
+                None => http::query(&[limit]),
+            };
+            format!("/session/{session}/message{query}")
+        }
         Dialect::V2 => {
-            let query = match &cursor {
-                Some(cursor) => http::query(&[("cursor", cursor)]),
-                None => http::query(&[("order", "asc"), ("limit", "200")]),
+            let query = match cursor {
+                Some(cursor) => http::query(&[("cursor", cursor), limit]),
+                None => http::query(&[("order", "asc"), limit]),
             };
             format!("/api/session/{session}/message{query}")
         }
+    }
+}
+
+/// Read by session ID alone. Neither a checkout nor the chat's resume sequence
+/// (which writes permissions and starts a thread) is needed to read history.
+pub(super) fn export_entries(chat: &Chat, session: &str) -> Result<Vec<ChatEntry>, String> {
+    let (server, dialect) = {
+        let inner = super::lock(&chat.inner);
+        let opencode = inner.opencode_state();
+        let (Some(server), Some(dialect)) = (&opencode.server, opencode.dialect) else {
+            return Err("OpenCode's server isn't ready to read this session.".into());
+        };
+        (server.clone(), dialect)
     };
-    request(inner, "GET", path, None, Pending::Messages { pages });
+    export_messages(dialect, session, |path| http::message_page(&server, path))
+}
+
+fn export_messages(
+    dialect: Dialect,
+    session: &str,
+    mut get: impl FnMut(&str) -> Result<(Value, Option<String>), String>,
+) -> Result<Vec<ChatEntry>, String> {
+    if session.is_empty()
+        || !session
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err("Invalid OpenCode session ID.".into());
+    }
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    let mut path = message_page_path(dialect, session, None);
+    loop {
+        let (answer, header) = get(&path)?;
+        let (messages, next) = match dialect {
+            Dialect::V1 => (&answer, header.as_deref()),
+            Dialect::V2 => {
+                let next = match &answer["cursor"]["next"] {
+                    Value::Null => None,
+                    Value::String(next) => Some(next.as_str()),
+                    _ => return Err("OpenCode returned an invalid message cursor.".into()),
+                };
+                (&answer["data"], next)
+            }
+        };
+        if !messages.is_array() {
+            return Err("OpenCode didn't return the session's messages.".into());
+        }
+        if let Some(next) = next.filter(|next| !next.is_empty()) {
+            if !seen.insert(next.to_owned()) {
+                return Err("OpenCode repeated a page of this session's messages.".into());
+            }
+            path = message_page_path(dialect, session, Some(next));
+        }
+        match dialect {
+            Dialect::V1 => {
+                // Within each classic page the messages are oldest first. Keep the
+                // whole transcript backwards until the oldest page arrives.
+                let start = entries.len();
+                v1::replay(tools::Replay::Export(&mut entries), messages);
+                if !seen.is_empty() {
+                    entries[start..].reverse();
+                }
+            }
+            Dialect::V2 => v2::replay(tools::Replay::Export(&mut entries), messages),
+        }
+        if next.is_none_or(str::is_empty) {
+            break;
+        }
+    }
+    if dialect == Dialect::V1 && !seen.is_empty() {
+        entries.reverse();
+    }
+    Ok(entries)
 }
 
 /// The chat takes prompts.
@@ -1779,35 +1900,42 @@ fn fail_pending(inner: &mut Inner) {
     opencode.jobs = None;
     opencode.server = None;
     for (_, pending) in opencode.pending.drain() {
-        if let Pending::List(reply) = pending {
+        if let Pending::List { reply, .. } = pending {
             let _ = reply.send(Err(format!("{} stopped", ChatHarness::OpenCode.name())));
         }
     }
 }
 
-/// Asks OpenCode for the sessions in the chat's folder, newest first.
+/// Asks OpenCode for root sessions across all projects, newest first.
 fn list_sessions(inner: &mut Inner) -> Result<SessionsReply, String> {
     let (reply, receiver) = mpsc::channel();
-    let path = match dialect(inner) {
-        Dialect::V1 => format!(
-            "/session{}",
-            http::query(&[
-                ("directory", inner.agent_folder()),
-                ("roots", "true"),
-                ("limit", LISTED_SESSIONS),
-            ])
-        ),
-        Dialect::V2 => format!(
-            "/api/session{}",
-            http::query(&[
-                ("directory", inner.agent_folder()),
-                ("order", "desc"),
-                ("limit", LISTED_SESSIONS),
-            ])
-        ),
-    };
-    request(inner, "GET", path, None, Pending::List(reply));
+    list_page(
+        inner,
+        None,
+        Pending::List {
+            reply,
+            listed: Vec::new(),
+            pages: 1,
+        },
+    );
     Ok(receiver)
+}
+
+fn list_page(inner: &mut Inner, cursor: Option<&str>, pending: Pending) {
+    // The classic /session route is project-scoped even without a directory.
+    let limit = LIST_PAGE_SIZE.to_string();
+    let (route, filter) = match dialect(inner) {
+        Dialect::V1 => ("/experimental/session", ("roots", "true")),
+        Dialect::V2 => ("/api/session", ("parentID", "null")),
+    };
+    let limit = ("limit", limit.as_str());
+    let query = match cursor {
+        Some(cursor) => http::query(&[filter, limit, ("cursor", cursor)]),
+        None if dialect(inner) == Dialect::V2 => http::query(&[filter, limit, ("order", "desc")]),
+        None => http::query(&[filter, limit]),
+    };
+    let path = format!("{route}{query}");
+    request(inner, "GET", path, None, pending);
 }
 
 /// The sessions a listing lists, newest first: sub-agents' sessions and sessions never
@@ -1817,6 +1945,7 @@ fn sessions(listed: &Value) -> Vec<ChatSessionInfo> {
         .as_array()
         .into_iter()
         .flatten()
+        .take(LIST_PAGE_SIZE)
         .filter(|session| session["parentID"].as_str().is_none())
         .filter_map(|session| {
             let time = &session["time"];
@@ -1834,6 +1963,7 @@ fn sessions(listed: &Value) -> Vec<ChatSessionInfo> {
                         .as_str()
                         .or_else(|| session["location"]["directory"].as_str())
                         .map(str::to_owned),
+                    checkout: None,
                     size: None,
                     first_prompt: None,
                     last_reply: None,

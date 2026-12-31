@@ -9,9 +9,7 @@ use super::{
     Inner, Model, Prompt, Role, ask_card, ask_permission, ask_question, chosen_model, ours,
     resolved, session_cost, session_error, step_tokens, title, turn_began, turn_ended,
 };
-use compi_protocol::chat::{
-    ChatChoice, ChatEntry, ChatEvent, ChatField, ChatHarness, ChatToolStatus,
-};
+use compi_protocol::chat::{ChatChoice, ChatEntry, ChatField, ChatHarness, ChatToolStatus};
 use serde_json::{Value, json};
 
 /// The error OpenCode ends a turn with when it is stopped.
@@ -415,7 +413,7 @@ pub(super) fn question(inner: &mut Inner, asked: &Value) {
 
 /// A resumed session's messages, oldest first: prompts, replies, reasoning and calls,
 /// and how a turn ended when it did not finish.
-pub(super) fn replay(inner: &mut Inner, messages: &Value) {
+pub(super) fn replay(mut replay: tools::Replay<'_>, messages: &Value) {
     for message in messages.as_array().into_iter().flatten() {
         let info = &message["info"];
         let parts = message["parts"].as_array().into_iter().flatten();
@@ -440,13 +438,16 @@ pub(super) fn replay(inner: &mut Inner, messages: &Value) {
                     _ => {}
                 }
             }
-            tools::replay_prompt(inner, texts.join("\n"), images);
+            replay.prompt(texts.join("\n"), images);
+            continue;
+        }
+        if info["role"] != "assistant" {
             continue;
         }
         for item in parts {
-            part(inner, item, true);
+            replay.item(item, |inner| part(inner, item, true));
         }
-        inner.end_thought();
+        replay.end_thought();
         let error = &info["error"];
         if error.is_object() {
             let entry = if error["name"] == ABORTED {
@@ -456,7 +457,7 @@ pub(super) fn replay(inner: &mut Inner, messages: &Value) {
                     message: error_text(error),
                 }
             };
-            inner.emit(ChatEvent::Entry { entry });
+            replay.entry(entry);
         }
     }
 }

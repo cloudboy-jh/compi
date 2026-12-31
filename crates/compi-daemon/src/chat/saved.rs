@@ -9,7 +9,7 @@
 //! harness reported.
 use compi_protocol::ContentEnvironment;
 use compi_protocol::chat::{
-    ChatAgentStep, ChatSessionInfo, ChatToolStatus, MAX_CHAT_AGENT_STEPS,
+    ChatAgentStep, ChatEntry, ChatSessionInfo, ChatToolStatus, MAX_CHAT_AGENT_STEPS,
     MAX_CHAT_SESSION_PREVIEW_CHARS,
 };
 use serde_json::Value;
@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 
+/// One page of previews, even when the picker lists thousands of sessions.
+const MAX_PREVIEWS: usize = 50;
 /// How far into a file the first prompt is looked for; it comes within a few entries.
 const HEAD_BYTES: u64 = 1024 * 1024;
 /// How much of a file's end is read for the last reply.
@@ -26,8 +28,7 @@ const TAIL_BYTES: u64 = 512 * 1024;
 /// How much of a file one look for sub-agents' news reads.
 const AGENTS_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Fills in each session's first prompt and last reply from its file, OMP running in
-/// `environment`.
+/// Fills in the newest sessions' previews without reading every project's history.
 pub(super) fn fill(environment: &ContentEnvironment, sessions: &mut [ChatSessionInfo]) {
     if sessions.is_empty() {
         return;
@@ -35,6 +36,8 @@ pub(super) fn fill(environment: &ContentEnvironment, sessions: &mut [ChatSession
     let Some(root) = sessions_folder(environment) else {
         return;
     };
+    let count = sessions.len().min(MAX_PREVIEWS);
+    let sessions = &mut sessions[..count];
     let wanted: HashSet<&str> = sessions.iter().map(|session| session.id.as_str()).collect();
     let files = session_files(&root, &wanted);
     for session in sessions {
@@ -265,6 +268,10 @@ fn session_files(root: &Path, wanted: &HashSet<&str>) -> HashMap<String, PathBuf
         return files;
     };
     for folder in folders.flatten() {
+        // Never follow links out of OMP's store or descend into sub-agent folders.
+        if !folder.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(folder.path()) else {
             continue;
         };
@@ -273,8 +280,11 @@ fn session_files(root: &Path, wanted: &HashSet<&str>) -> HashMap<String, PathBuf
             let Some(id) = name.to_str().and_then(session_id) else {
                 continue;
             };
-            if wanted.contains(id) {
+            if wanted.contains(id) && entry.file_type().is_ok_and(|kind| kind.is_file()) {
                 files.insert(id.to_owned(), entry.path());
+                if files.len() == wanted.len() {
+                    return files;
+                }
             }
         }
     }
@@ -364,10 +374,13 @@ fn last_reply(mut file: &std::fs::File, len: u64) -> Option<String> {
 /// anyone but the person (OMP's own follow-ups) has none.
 fn message_text(line: &str, role: &str) -> Option<String> {
     let entry: Value = serde_json::from_str(line).ok()?;
-    let message = &entry["message"];
-    if entry["type"] != "message" || message["role"] != role {
+    if entry["type"] != "message" || entry["message"]["role"] != role {
         return None;
     }
+    visible_text(&entry["message"], role).map(|text| text.trim().to_owned())
+}
+
+fn visible_text(message: &Value, role: &str) -> Option<String> {
     if role == "user"
         && message["attribution"]
             .as_str()
@@ -385,8 +398,124 @@ fn message_text(line: &str, role: &str) -> Option<String> {
             .join("\n"),
         _ => return None,
     };
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_owned())
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// Pi and OMP keep a tree of entries in append order. Only the ancestors of the
+/// last entry belong to the selected conversation. Keep the links and visible
+/// messages, not the images, tool results or reasoning from the file.
+pub(super) fn export_entries(path: &Path) -> Result<Vec<ChatEntry>, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("Could not open the saved transcript: {error}"))?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut ids = HashMap::new();
+    let mut nodes = Vec::new();
+    let mut entries = Vec::new();
+    let mut failed = Vec::new();
+    let mut tip = None;
+    loop {
+        line.clear();
+        if reader
+            .read_line(&mut line)
+            .map_err(|error| format!("Could not read the transcript: {error}"))?
+            == 0
+        {
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let row: Value = serde_json::from_str(&line)
+            .map_err(|error| format!("The saved transcript is incomplete or damaged: {error}"))?;
+        if matches!(row["type"].as_str(), Some("session" | "title")) {
+            continue;
+        }
+        let parent = match row.get("parentId") {
+            Some(Value::String(id)) => ids.get(id).copied().or(tip),
+            Some(Value::Null) => None,
+            _ => tip,
+        };
+        let index = nodes.len();
+        if let Some(id) = row["id"].as_str() {
+            ids.insert(id.to_owned(), index);
+        }
+        let start = entries.len();
+        if row["type"] == "message" {
+            let message = &row["message"];
+            match message["role"].as_str() {
+                Some("user") => {
+                    if let Some(text) = visible_text(message, "user") {
+                        entries.push(ChatEntry::User {
+                            text,
+                            files: Vec::new(),
+                            images: Vec::new(),
+                            sent_ms: message["timestamp"].as_u64(),
+                            ended_ms: None,
+                        });
+                    }
+                }
+                Some("assistant") => match &message["content"] {
+                    Value::String(text) => entries.push(ChatEntry::Agent { text: text.clone() }),
+                    Value::Array(blocks) => {
+                        for block in blocks {
+                            match block["type"].as_str() {
+                                Some("text") => {
+                                    if let Some(text) = block["text"].as_str() {
+                                        entries.push(ChatEntry::Agent {
+                                            text: text.to_owned(),
+                                        });
+                                    }
+                                }
+                                Some("toolCall") => {
+                                    let name = block["name"].as_str().unwrap_or("tool");
+                                    let title = block["intent"].as_str().unwrap_or(name);
+                                    let mut entry = super::export::tool(name, title, false);
+                                    if let ChatEntry::Tool(tool) = &mut entry {
+                                        tool.id =
+                                            block["id"].as_str().unwrap_or_default().to_owned();
+                                    }
+                                    entries.push(entry);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                Some("toolResult") if message["isError"] == true => {
+                    if let Some(id) = message["toolCallId"].as_str() {
+                        failed.push((index, id.to_owned()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        nodes.push((parent, start..entries.len()));
+        tip = Some(index);
+    }
+    let mut active = vec![false; nodes.len()];
+    while let Some(index) = tip {
+        active[index] = true;
+        tip = nodes[index].0;
+    }
+    let failed: HashSet<_> = failed
+        .into_iter()
+        .filter_map(|(index, id)| active[index].then_some(id))
+        .collect();
+    let mut keep = nodes
+        .into_iter()
+        .zip(active)
+        .flat_map(|((_, range), active)| std::iter::repeat_n(active, range.len()));
+    entries.retain_mut(|entry| {
+        if let ChatEntry::Tool(tool) = entry
+            && failed.contains(&tool.id)
+        {
+            tool.status = ChatToolStatus::Failed;
+        }
+        keep.next().unwrap()
+    });
+    Ok(entries)
 }
 
 /// `text`'s start, cut to the preview's length.
@@ -454,6 +583,38 @@ mod tests {
         let saved = read(&path);
         assert_eq!(saved.last_reply.as_deref(), Some("done"));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn export_reads_the_active_branch_in_full_without_private_blocks_or_tool_output() {
+        let folder =
+            std::env::temp_dir().join(format!("compi-agent-export-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("test_abc.jsonl");
+        let long = "full prompt ".repeat(200);
+        let lines = [
+            r#"{"type":"session","id":"abc","cwd":"/removed"}"#.to_owned(),
+            line("user", Some("user"), &long),
+            r#"{"type":"message","id":"a","message":{"role":"assistant","content":[{"type":"text","text":"First reply"}]}}"#.into(),
+            r#"{"type":"message","id":"b","parentId":"a","message":{"role":"user","content":"abandoned branch"}}"#.into(),
+            r#"{"type":"custom","id":"c","parentId":"a"}"#.into(),
+            line("user", Some("agent"), "automatic follow-up"),
+            line("user", None, "second prompt"),
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"read","id":"t"},{"type":"thinking","thinking":"private"}]}}"#.into(),
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"t","isError":true,"content":"private output"}}"#.into(),
+            line("assistant", None, "Final answer"),
+        ];
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        let entries = export_entries(&path).unwrap();
+        assert!(matches!(&entries[..], [
+            ChatEntry::User {text:first,..}, ChatEntry::Agent {text:reply},
+            ChatEntry::User {text:second,..}, ChatEntry::Tool(tool), ChatEntry::Agent {text:last},
+        ] if first == &long && reply == "First reply" && second == "second prompt"
+            && tool.status == ChatToolStatus::Failed && tool.output.is_none() && last == "Final answer"));
+        std::fs::write(&path, format!("{}\n{{", lines[1])).unwrap();
+        assert!(export_entries(&path).is_err());
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(export_entries(&path).is_err());
     }
 
     #[test]
@@ -579,6 +740,30 @@ mod tests {
         assert_eq!(
             steps.steps.back().map(|step| step.status),
             Some(ChatToolStatus::Completed)
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_previews_never_follow_links_outside_the_store() {
+        use std::os::unix::fs::symlink;
+
+        let folder = std::env::temp_dir().join(format!("compi-omp-links-{}", std::process::id()));
+        let root = folder.join("sessions");
+        let bucket = root.join("project");
+        let outside = folder.join("outside");
+        std::fs::create_dir_all(&bucket).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let other = outside.join("time_other.jsonl");
+        std::fs::write(&other, "").unwrap();
+        symlink(&outside, root.join("alias")).unwrap();
+        symlink(&other, bucket.join("time_link.jsonl")).unwrap();
+        let real = bucket.join("time_real.jsonl");
+        std::fs::write(&real, "").unwrap();
+        assert_eq!(
+            session_files(&root, &HashSet::from(["other", "link", "real"])),
+            HashMap::from([("real".to_owned(), real)])
         );
         std::fs::remove_dir_all(&folder).unwrap();
     }

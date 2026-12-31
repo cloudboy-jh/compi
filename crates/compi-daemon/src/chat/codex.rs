@@ -15,7 +15,8 @@
 //! the turn's plan (`turn/plan/updated`, one card per turn) into tool cards (`items`).
 //! The model, reasoning effort and collaboration mode go with the next `turn/start`, so
 //! changing one restarts nothing. Codex lists its threads itself (`thread/list`), and the
-//! running app server opens another one in place.
+//! running app server opens another one in place. Export reads a thread's turns with
+//! `thread/read` without opening it.
 pub(super) mod items;
 #[cfg(test)]
 mod tests;
@@ -164,6 +165,8 @@ enum Pending {
     Steer(Prompt),
     /// Requests whose answer changes nothing (`turn/interrupt`, `thread/unsubscribe`).
     Quiet,
+    /// Pass the whole response to the caller to replay outside the chat lock.
+    Read(mpsc::Sender<Value>),
     /// The threads for a window, page by page.
     List {
         reply: mpsc::Sender<Result<Vec<ChatSessionInfo>, String>>,
@@ -300,7 +303,7 @@ fn send(inner: &mut Inner, message: Value) {
     inner.write(&message);
 }
 
-fn request(inner: &mut Inner, method: &str, params: Value, pending: Pending) {
+fn request(inner: &mut Inner, method: &str, params: Value, pending: Pending) -> u64 {
     let codex = inner.codex();
     codex.next_request += 1;
     let id = codex.next_request;
@@ -309,6 +312,7 @@ fn request(inner: &mut Inner, method: &str, params: Value, pending: Pending) {
         inner,
         json!({ "id": id, "method": method, "params": params }),
     );
+    id
 }
 
 fn respond(inner: &mut Inner, id: Value, result: Value) {
@@ -319,7 +323,7 @@ fn respond(inner: &mut Inner, id: Value, result: Value) {
 fn handle(inner: &mut Inner, message: Value) {
     match (message.get("id").cloned(), message["method"].as_str()) {
         (Some(id), Some(method)) => server_request(inner, id, method, &message["params"]),
-        (Some(id), None) => response(inner, &id, &message),
+        (Some(id), None) => response(inner, &id, message),
         (None, Some(method)) => notification(inner, method, &message["params"]),
         (None, None) => {}
     }
@@ -334,7 +338,7 @@ fn error_text(error: &Value) -> String {
         .to_owned()
 }
 
-fn response(inner: &mut Inner, id: &Value, message: &Value) {
+fn response(inner: &mut Inner, id: &Value, message: Value) {
     let Some(pending) = id.as_u64().and_then(|id| inner.codex().pending.remove(&id)) else {
         return;
     };
@@ -422,6 +426,9 @@ fn response(inner: &mut Inner, id: &Value, message: &Value) {
             inner.send_queued();
         }
         (Pending::Quiet, _) => {}
+        (Pending::Read(reply), _) => {
+            let _ = reply.send(message);
+        }
         (
             Pending::List {
                 reply,
@@ -662,7 +669,7 @@ fn opened(inner: &mut Inner, result: &Value, resumed: bool) {
     }
     publish_options(inner);
     if resumed && !inner.skip_replay {
-        items::replay(inner, &thread["turns"]);
+        items::replay(inner, &thread["turns"], items::Source::Resume);
         if inner.thread.is_none() && !inner.state.entries.is_empty() {
             inner.start_thread();
         }
@@ -918,12 +925,14 @@ fn cancel(inner: &mut Inner) {
 fn interrupt(inner: &mut Inner) {
     let codex = inner.codex();
     match (codex.thread.clone(), codex.turn.clone()) {
-        (Some(thread), Some(turn)) => request(
-            inner,
-            "turn/interrupt",
-            json!({ "threadId": thread, "turnId": turn }),
-            Pending::Quiet,
-        ),
+        (Some(thread), Some(turn)) => {
+            request(
+                inner,
+                "turn/interrupt",
+                json!({ "threadId": thread, "turnId": turn }),
+                Pending::Quiet,
+            );
+        }
         _ => codex.interrupt_due = true,
     }
 }
@@ -957,7 +966,7 @@ fn notification(inner: &mut Inner, method: &str, params: &Value) {
             "turn/completed" => turn_completed(inner, &params["turn"]),
             "turn/plan/updated" => items::plan_updated(inner, params),
             "item/started" => items::started(inner, &params["item"]),
-            "item/completed" => items::completed(inner, &params["item"], false),
+            "item/completed" => items::completed(inner, &params["item"], items::Source::Live),
             "item/agentMessage/delta" | "item/plan/delta" => {
                 items::reply_delta(inner, item(), delta());
             }
@@ -1241,6 +1250,7 @@ fn command_approval(inner: &mut Inner, params: &Value) -> AskKind {
                 params["command"].as_str().unwrap_or_default(),
                 &params["commandActions"],
                 &params["cwd"],
+                true,
             );
         }
         inner.end_thought();
@@ -1559,7 +1569,8 @@ fn forget_asks(inner: &mut Inner) {
     inner.codex().asks.clear();
 }
 
-/// Windows waiting on a listing hear Codex is gone; nothing it was asked is out any more.
+/// Windows waiting on a listing hear Codex is gone. Dropping a pending read's sender
+/// wakes the exporting caller too.
 fn fail_pending(inner: &mut Inner) {
     for (_, pending) in inner.codex().pending.drain() {
         if let Pending::List { reply, .. } = pending {
@@ -1584,7 +1595,65 @@ fn resolved(inner: &mut Inner, id: &Value) {
     }
 }
 
-/// Asks Codex for its threads in the chat's folder, newest first, page by page.
+/// Read the listed thread, even during another thread's turn. Only the request and
+/// its pending ID belong to the live chat.
+pub(super) fn export_entries(chat: &super::Chat, session: &str) -> Result<Vec<ChatEntry>, String> {
+    let (id, receiver) = {
+        let mut inner = super::lock(&chat.inner);
+        if !inner.initialized || inner.agent.is_none() {
+            return Err("Codex isn't running".into());
+        }
+        read_thread(&mut inner, session)
+    };
+    match receiver.recv_timeout(super::LIST_TIMEOUT) {
+        Ok(message) => export_response(session, &message),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("Codex stopped".into()),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            super::lock(&chat.inner).codex().pending.remove(&id);
+            Err("Codex did not return the session in time".into())
+        }
+    }
+}
+
+fn read_thread(inner: &mut Inner, session: &str) -> (u64, mpsc::Receiver<Value>) {
+    let (reply, receiver) = mpsc::channel();
+    let id = request(
+        inner,
+        "thread/read",
+        json!({ "threadId": session, "includeTurns": true }),
+        Pending::Read(reply),
+    );
+    (id, receiver)
+}
+
+/// Replay into isolated state, never the chat that owns the app server.
+fn export_response(session: &str, message: &Value) -> Result<Vec<ChatEntry>, String> {
+    if let Some(error) = message.get("error") {
+        return Err(format!(
+            "Codex couldn't read the session: {}",
+            error_text(error)
+        ));
+    }
+    let thread = &message["result"]["thread"];
+    if thread["id"] != session {
+        return Err("Codex didn't return the requested session".into());
+    }
+    let turns = &thread["turns"];
+    if !turns
+        .as_array()
+        .is_some_and(|turns| turns.iter().all(|turn| turn["items"].is_array()))
+    {
+        return Err("Codex didn't return the session's full history".into());
+    }
+    let mut transcript = Inner {
+        driver: Driver::Codex(Box::default()),
+        ..Inner::default()
+    };
+    items::replay(&mut transcript, turns, items::Source::Export);
+    Ok(transcript.state.entries)
+}
+
+/// Asks Codex for its threads across folders and providers, newest first.
 fn list_sessions(inner: &mut Inner) -> Result<SessionsReply, String> {
     let (reply, receiver) = mpsc::channel();
     list_page(
@@ -1601,7 +1670,7 @@ fn list_sessions(inner: &mut Inner) -> Result<SessionsReply, String> {
 
 fn list_page(inner: &mut Inner, cursor: Option<String>, pending: Pending) {
     let mut params = json!({
-        "cwd": inner.agent_folder(),
+        "modelProviders": [],
         "sortKey": "updated_at",
         "sortDirection": "desc",
         "sourceKinds": LISTED_SOURCES,
@@ -1614,7 +1683,7 @@ fn list_page(inner: &mut Inner, cursor: Option<String>, pending: Pending) {
 
 /// The threads a listing page lists, each with its first prompt (`preview`); threads
 /// without one, sub-agents' and ephemeral ones are left out.
-fn sessions(result: &Value) -> Vec<ChatSessionInfo> {
+fn sessions(result: &Value) -> impl Iterator<Item = ChatSessionInfo> {
     result["data"]
         .as_array()
         .into_iter()
@@ -1635,6 +1704,7 @@ fn sessions(result: &Value) -> Vec<ChatSessionInfo> {
                     .as_u64()
                     .map(|seconds| rfc3339(UNIX_EPOCH + Duration::from_secs(seconds))),
                 folder: thread["cwd"].as_str().map(str::to_owned),
+                checkout: None,
                 size: None,
                 first_prompt: Some(
                     preview
@@ -1645,5 +1715,4 @@ fn sessions(result: &Value) -> Vec<ChatSessionInfo> {
                 last_reply: None,
             })
         })
-        .collect()
 }

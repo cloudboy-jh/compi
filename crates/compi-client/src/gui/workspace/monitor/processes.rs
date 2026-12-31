@@ -937,12 +937,11 @@ impl CompiApp {
             .border_b_1()
             .border_color(color(colors.border))
             .child(
-                div().flex_1().min_w(px(120.0)).max_w(px(280.0)).child(
-                    Input::new(&list.search)
-                        .appearance(true)
-                        .cleanable(true)
-                        .with_size(gpui_component::Size::Small),
-                ),
+                div()
+                    .flex_1()
+                    .min_w(px(120.0))
+                    .max_w(px(280.0))
+                    .child(controls::input(Input::new(&list.search).cleanable(true))),
             )
             .child(filters)
             .child(group_switch)

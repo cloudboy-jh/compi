@@ -20,20 +20,22 @@
 pub(super) mod store;
 
 use super::launch::Arg;
-use super::{Chat, Driver, Inner, Prompt, Wire, head, new_agent, now_ms, settle, short_line, tail};
+use super::{
+    Chat, Driver, Inner, Prompt, SessionsReply, Wire, head, new_agent, now_ms, settle, short_line,
+    tail,
+};
 use compi_protocol::chat::{
     ChatAgentStep, ChatAnswer, ChatAnswers, ChatChoice, ChatCommand, ChatDiff, ChatEntry,
     ChatEvent, ChatField, ChatHarness, ChatOption, ChatPermission, ChatPermissionOption,
-    ChatQuestion, ChatSessionInfo, ChatStatus, ChatTool, ChatToolStatus, ChatUsage,
-    MAX_CHAT_AGENT_RESULT_BYTES, MAX_CHAT_AGENT_STEPS, MAX_CHAT_DIFF_BYTES,
-    MAX_CHAT_TOOL_INPUT_BYTES, MAX_CHAT_TOOL_OUTPUT_BYTES,
+    ChatQuestion, ChatStatus, ChatTool, ChatToolStatus, ChatUsage, MAX_CHAT_AGENT_RESULT_BYTES,
+    MAX_CHAT_AGENT_STEPS, MAX_CHAT_DIFF_BYTES, MAX_CHAT_TOOL_INPUT_BYTES,
+    MAX_CHAT_TOOL_OUTPUT_BYTES,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead as _, BufReader};
-use std::sync::{Arc, mpsc};
-use std::thread;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How Compi runs Claude Code: JSON in and out, every message, permissions asked of
@@ -144,7 +146,7 @@ pub(super) const WIRE: Wire = Wire {
     answer,
     answer_question,
     set_option,
-    list_sessions: |chat, inner| list_sessions(chat, inner),
+    list_sessions: |_, inner| list_sessions(inner),
     fill_sessions: |_, _| {},
     switch_session: None,
     cancel_asks,
@@ -337,7 +339,7 @@ pub(super) fn handle(chat: &Arc<Chat>, inner: &mut Inner, message: Value) {
     let parent = message["parent_tool_use_id"].as_str();
     match (message["type"].as_str().unwrap_or_default(), parent) {
         ("control_request", _) => control_request(inner, &message),
-        ("control_response", _) => control_response(chat, inner, &message["response"]),
+        ("control_response", _) => control_response(inner, &message["response"]),
         ("control_cancel_request", _) => {
             cancel_request(inner, message["request_id"].as_str().unwrap_or_default());
         }
@@ -371,7 +373,7 @@ fn control_request(inner: &mut Inner, message: &Value) {
     }
 }
 
-fn control_response(chat: &Chat, inner: &mut Inner, response: &Value) {
+fn control_response(inner: &mut Inner, response: &Value) {
     let Some(purpose) = response["request_id"]
         .as_str()
         .and_then(|id| inner.claude().pending.remove(id))
@@ -387,7 +389,7 @@ fn control_response(chat: &Chat, inner: &mut Inner, response: &Value) {
     };
     let harness = ChatHarness::Claude.name();
     match (purpose, result) {
-        (Control::Initialize, Ok(result)) => initialized(chat, inner, result),
+        (Control::Initialize, Ok(result)) => initialized(inner, result),
         (Control::Initialize, Err(error)) => inner.emit(ChatEvent::Status {
             status: ChatStatus::Failed {
                 message: format!("{harness} didn't start: {error}"),
@@ -433,7 +435,7 @@ fn control_response(chat: &Chat, inner: &mut Inner, response: &Value) {
 /// Claude Code answered `initialize`: its models, commands, permission mode and where it
 /// keeps its sessions. A resumed session's transcript is replayed from there; a new
 /// session gets the user's model; then the chat is ready.
-fn initialized(chat: &Chat, inner: &mut Inner, result: &Value) {
+fn initialized(inner: &mut Inner, result: &Value) {
     inner.initialized = true;
     let claude = inner.claude();
     claude.models = models(&result["models"]);
@@ -446,7 +448,7 @@ fn initialized(chat: &Chat, inner: &mut Inner, result: &Value) {
         .map(str::to_owned);
     // A transcript Compi kept needs no replay.
     if claude.resuming && !inner.skip_replay {
-        replay(chat, inner);
+        replay(inner);
     }
     inner.skip_replay = false;
     let claude = inner.claude();
@@ -482,73 +484,135 @@ fn ready(inner: &mut Inner) {
 
 /// The resumed session's transcript, read from the file Claude Code saved it in: its
 /// prompts, replies, and tool calls with their results, as they showed when it ran.
-fn replay(chat: &Chat, inner: &mut Inner) {
-    let Some(session) = inner.state.session.clone().filter(|session| {
-        session
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-    }) else {
-        return;
-    };
-    let claude = inner.claude_state();
-    let Some(folder) = claude
-        .config
+fn replay(inner: &mut Inner) {
+    let Some(session) = inner
+        .state
+        .session
         .as_deref()
-        .and_then(|config| store::sessions_folder(&chat.content, config, claude.cwd.as_deref()))
+        .filter(|id| store::valid_id(id))
     else {
         return;
     };
-    let path = folder.join(format!("{session}.jsonl"));
-    let file = match std::fs::File::open(&path) {
-        Ok(file) => file,
-        Err(error) => {
-            eprintln!(
-                "compi-daemon: chat {} can't replay {}: {error}",
-                inner.chat_id,
-                path.display()
-            );
-            return;
-        }
+    let Ok((folder, _)) = sessions_folder(inner) else {
+        return;
     };
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else {
-            break;
-        };
-        if let Ok(entry) = serde_json::from_str::<Value>(&line) {
-            replay_entry(inner, &entry);
-        }
+    let path = folder.join(format!("{session}.jsonl"));
+    if let Err(error) = read_session(&path, |entry| replay_entry(inner, entry)) {
+        eprintln!(
+            "compi-daemon: chat {} can't replay {}: {error}",
+            inner.chat_id,
+            path.display()
+        );
     }
     inner.end_turn();
     inner.claude().stream = Stream::default();
 }
 
+/// Read the complete transcript, not the head and tail used for previews.
+fn read_session(path: &std::path::Path, mut visit: impl FnMut(&Value)) -> std::io::Result<()> {
+    let mut reader = BufReader::new(std::fs::File::open(path)?);
+    let mut line = String::new();
+    while reader.read_line(&mut line)? != 0 {
+        if let Ok(entry) = serde_json::from_str::<Value>(&line)
+            && entry["isSidechain"] != true
+        {
+            visit(&entry);
+        }
+        line.clear();
+    }
+    Ok(())
+}
+
+fn saved_prompt(entry: &Value) -> Option<ChatEntry> {
+    if let Some(text) = (store::CLAUDE.prompt)(entry) {
+        Some(ChatEntry::User {
+            text,
+            files: Vec::new(),
+            images: Vec::new(),
+            sent_ms: None,
+            ended_ms: None,
+        })
+    } else {
+        store::text(&entry["message"]["content"])
+            .is_some_and(|text| text.starts_with("[Request interrupted"))
+            .then_some(ChatEntry::Cancelled)
+    }
+}
+
+/// Read another project's session without opening a thread or playing events into this chat.
+pub(super) fn export_entries(chat: &Chat, session: &str) -> Result<Vec<ChatEntry>, String> {
+    let (environment, config, cwd) = {
+        let inner = chat.lock();
+        let (config, cwd) = session_location(&inner)?;
+        (inner.agent_environment(), config.to_owned(), cwd.to_owned())
+    };
+    let current = store::sessions_folder(&environment, &config, &cwd)?;
+    let path = store::session_file(&current, &store::CLAUDE, session)?;
+    let mut entries = Vec::new();
+    let mut calls = HashMap::new();
+    read_session(&path, |entry| {
+        let content = &entry["message"]["content"];
+        match entry["type"].as_str() {
+            Some("user") => {
+                if let Some(prompt) = saved_prompt(entry) {
+                    entries.push(prompt);
+                }
+                for result in content.as_array().into_iter().flatten() {
+                    if result["type"] == "tool_result"
+                        && let Some(id) = result["tool_use_id"].as_str()
+                        && let Some(index) = calls.remove(id)
+                        && result["is_error"] == true
+                        && let ChatEntry::Tool(tool) = &mut entries[index]
+                    {
+                        tool.status = ChatToolStatus::Failed;
+                    }
+                }
+            }
+            Some("assistant") => {
+                if let Some(text) = content.as_str() {
+                    entries.push(ChatEntry::Agent {
+                        text: text.to_owned(),
+                    });
+                }
+                for block in content.as_array().into_iter().flatten() {
+                    match block["type"].as_str() {
+                        Some("text") => {
+                            if let Some(text) = block["text"].as_str() {
+                                entries.push(ChatEntry::Agent {
+                                    text: text.to_owned(),
+                                });
+                            }
+                        }
+                        Some("tool_use") => {
+                            let Some(name) = block["name"].as_str() else {
+                                continue;
+                            };
+                            if let Some(id) = block["id"].as_str() {
+                                calls.insert(id.to_owned(), entries.len());
+                            }
+                            let title = tool_title(name, &block["input"]);
+                            entries.push(super::export::tool(name, &title, false));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    })
+    .map_err(|error| format!("Couldn't read the Claude Code session: {error}"))?;
+    Ok(entries)
+}
+
 /// One line of a saved session: a prompt, a reply, tool results, or an interruption.
 /// Sub-agents' lines and Claude Code's own notes show as they did: not at all.
 fn replay_entry(inner: &mut Inner, entry: &Value) {
-    if entry["isSidechain"].as_bool() == Some(true) {
-        return;
-    }
     match entry["type"].as_str() {
         Some("assistant") => assistant(inner, &entry["message"]),
         Some("user") => {
-            if let Some(text) = (store::CLAUDE.prompt)(entry) {
+            if let Some(prompt) = saved_prompt(entry) {
                 inner.end_thought();
-                inner.emit(ChatEvent::Entry {
-                    entry: ChatEntry::User {
-                        text,
-                        files: Vec::new(),
-                        images: Vec::new(),
-                        sent_ms: None,
-                        ended_ms: None,
-                    },
-                });
-            } else if store::text(&entry["message"]["content"])
-                .is_some_and(|text| text.starts_with("[Request interrupted"))
-            {
-                inner.end_thought();
-                inner.emit(ChatEvent::Entry {
-                    entry: ChatEntry::Cancelled,
-                });
+                inner.emit(ChatEvent::Entry { entry: prompt });
             } else {
                 tool_results(inner, entry);
             }
@@ -1261,28 +1325,31 @@ pub(super) fn set_option(
     Ok(())
 }
 
-/// Lists Claude Code's sessions in the chat's folder, from its files, on a thread of its
-/// own.
-pub(super) fn list_sessions(
-    chat: &Chat,
-    inner: &Inner,
-) -> Result<mpsc::Receiver<Result<Vec<ChatSessionInfo>, String>>, String> {
+/// Replay can happen before `system/init`: the launch mark already gives the
+/// checkout as the program sees it (including a Windows share or Linux mount).
+fn session_location(inner: &Inner) -> Result<(&str, &str), String> {
     let claude = inner.claude_state();
     let harness = ChatHarness::Claude.name();
     let config = claude
         .config
         .as_deref()
         .ok_or_else(|| format!("{harness} didn't say where it keeps its sessions"))?;
-    let folder = store::sessions_folder(&chat.content, config, claude.cwd.as_deref())
-        .ok_or_else(|| format!("{harness}'s sessions can't be read from here"))?;
-    let (reply, receiver) = mpsc::channel();
-    thread::Builder::new()
-        .name("compi-chat-sessions".into())
-        .spawn(move || {
-            let _ = reply.send(Ok(store::list(&folder, &store::CLAUDE)));
-        })
-        .map_err(|error| format!("Couldn't list {harness}'s sessions: {error}"))?;
-    Ok(receiver)
+    let cwd = claude
+        .cwd
+        .as_deref()
+        .unwrap_or_else(|| inner.agent_folder());
+    Ok((config, cwd))
+}
+
+fn sessions_folder(inner: &Inner) -> Result<(std::path::PathBuf, &str), String> {
+    let (config, cwd) = session_location(inner)?;
+    let folder = store::sessions_folder(&inner.agent_environment(), config, cwd)?;
+    Ok((folder, cwd))
+}
+
+fn list_sessions(inner: &Inner) -> Result<SessionsReply, String> {
+    let (folder, cwd) = sessions_folder(inner)?;
+    store::list_sessions(ChatHarness::Claude, folder, cwd, &store::CLAUDE)
 }
 
 fn system(inner: &mut Inner, message: &Value) {
@@ -2390,6 +2457,63 @@ mod tests {
     }
 
     #[test]
+    fn export_reads_another_projects_whole_conversation_without_replaying_it() {
+        let config =
+            std::env::temp_dir().join(format!("compi-claude-export-{}", std::process::id()));
+        let project = config.join("projects").join("-gone");
+        std::fs::create_dir_all(&project).unwrap();
+        let reply = "full answer\n".repeat(200);
+        let lines = [
+            json!({"type":"user","cwd":"/gone","message":{"content":"<code>first</code>"}}),
+            json!({"type":"assistant","isSidechain":true,"message":{"content":"private"}}),
+            json!({"type":"user","isMeta":true,"message":{"content":"note"}}),
+            json!({"type":"assistant","message":{"content":[
+                {"type":"thinking","thinking":"private"},
+                {"type":"text","text":"Checking"},
+                {"type":"tool_use","name":"Bash","id":"call","input":{"command":"make"}}
+            ]}}),
+            json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"call","is_error":true,"content":"private"}
+            ]}}),
+            json!({"type":"user","message":{"content":[{"type":"text","text":"    second"},{"type":"text","text":"line"}]}}),
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":reply}]}}),
+        ];
+        std::fs::write(
+            project.join("saved.jsonl"),
+            lines.map(|line| line.to_string()).join("\n"),
+        )
+        .unwrap();
+        let chat = test_chat();
+        let mut picker = claude_chat();
+        picker.folder = Some((compi_protocol::ContentEnvironment::Host, "/other".into()));
+        picker.claude().config = Some(config.display().to_string());
+        *chat.lock() = picker;
+        let entries = export_entries(&chat, "saved").unwrap();
+        std::fs::remove_dir_all(config).unwrap();
+        let [
+            ChatEntry::User { text: first, .. },
+            ChatEntry::Agent { text: checking },
+            ChatEntry::Tool(tool),
+            ChatEntry::User { text: second, .. },
+            ChatEntry::Agent { text: answer },
+        ] = entries.as_slice()
+        else {
+            panic!("unexpected export: {entries:?}")
+        };
+        assert_eq!(first, "<code>first</code>");
+        assert_eq!(checking, "Checking");
+        assert_eq!(tool.name.as_deref(), Some("Bash"));
+        assert_eq!(tool.title, "make");
+        assert_eq!(tool.status, ChatToolStatus::Failed);
+        assert!(tool.output.is_none());
+        assert_eq!(second, "    second\nline");
+        assert_eq!(answer, &reply);
+        let inner = chat.lock();
+        assert!(inner.state.entries.is_empty());
+        assert!(inner.thread.is_none());
+    }
+
+    #[test]
     fn a_resumed_session_replays_its_saved_transcript() {
         let config =
             std::env::temp_dir().join(format!("compi-claude-replay-{}", std::process::id()));
@@ -2398,7 +2522,8 @@ mod tests {
         std::fs::create_dir_all(&sessions).unwrap();
         let saved = [
             json!({ "type": "summary", "summary": "Build fix" }),
-            json!({ "type": "user", "message": { "role": "user", "content": "Fix the build" } }),
+            json!({ "type": "user", "isSidechain": true, "cwd": "/agent", "message": { "content": "Side task" } }),
+            json!({ "type": "user", "cwd": "/work", "message": { "role": "user", "content": "Fix the build" } }),
             json!({ "type": "user", "isMeta": true, "message": { "role": "user", "content": "<local-command-caveat>" } }),
             json!({ "type": "assistant", "message": { "id": "m1", "role": "assistant",
                 "content": [{ "type": "text", "text": "Running make" }] } }),
@@ -2407,17 +2532,28 @@ mod tests {
             json!({ "type": "user", "isSidechain": true, "message": { "role": "user", "content": "A sub-agent's prompt" } }),
             json!({ "type": "user", "message": { "role": "user",
                 "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "ok" }] } }),
-            json!({ "type": "assistant", "message": { "id": "m2", "role": "assistant",
+            json!({ "type": "assistant", "cwd": "/work/src", "message": { "id": "m2", "role": "assistant",
                 "content": [{ "type": "text", "text": "Done" }] } }),
         ];
         let lines: Vec<String> = saved.iter().map(Value::to_string).collect();
         std::fs::write(sessions.join("s1.jsonl"), lines.join("\n")).unwrap();
 
+        // There is no project directory yet for the chat opening the picker.
+        let host = compi_protocol::ContentEnvironment::Host;
+        let mut picker = claude_chat();
+        picker.folder = Some((host.clone(), "/other".into()));
+        picker.claude().config = Some(config.display().to_string());
+        let listed = list_sessions(&picker).unwrap().recv().unwrap().unwrap();
+        let [session] = <[_; 1]>::try_from(listed).unwrap();
+        assert_eq!(session.folder.as_deref(), Some("/work"));
+
         let mut inner = claude_chat();
         inner.initialized = false;
         inner.state.status = ChatStatus::Starting;
-        inner.state.session = Some("s1".into());
-        inner.claude().resuming = true;
+        inner.folder = Some((host, session.folder.unwrap()));
+        inner.state.session = Some(session.id);
+        let args = launch_args(&mut inner, None);
+        assert!(args.ends_with(&[Arg::word("--resume"), Arg::word("s1")]));
         start(&mut inner);
         let styles = config.join("output-styles");
         line(

@@ -53,16 +53,20 @@ pub(super) const THEME_ROW: &str = "theme";
 /// Narrower than this at the default size, a pane stacks its rows: a row's control goes
 /// below its title.
 const STACKED_PANE_WIDTH: f32 = 520.0;
-/// Narrower than this, the header drops its title so the section icons fit.
-const HEADER_TITLE_MIN_WIDTH: f32 = 510.0;
+/// Space for the Settings title and its gap beside the section icons.
+const HEADER_TITLE_ROOM: f32 = 84.0;
 /// The room a divider between groups of section icons takes, its gap included.
 const STRIP_DIVIDER_WIDTH: f32 = 9.0;
 /// The size of an agent's mark on its card.
 const AGENT_MARK_SIZE: f32 = 24.0;
 /// The side of the square an item card's mark sits in.
 pub(super) const ITEM_MARK_TILE: f32 = 40.0;
-/// The width of Quick Appearance's content.
-const QUICK_APPEARANCE_WIDTH: f32 = 324.0;
+/// Quick Appearance rows omit the full page's descriptions.
+const QUICK_APPEARANCE_WIDTH: f32 = 352.0;
+const QUICK_ROW_HEIGHT: f32 = 43.0;
+const OPACITY_TRACK: f32 = 5.0;
+/// Keep the entire thumb, including its surface-colored rim, in the slider's hit area.
+const OPACITY_THUMB: f32 = 15.0 + 2.0 * 2.0;
 /// The row holding the shell prompt group; see `prompt`.
 pub(super) const PROMPT_ROW: &str = "shell-prompt";
 /// The theme list's controls, as one row of the keyboard order; see `catalog`.
@@ -4222,8 +4226,7 @@ impl CompiApp {
         ));
     }
 
-    /// `control` as `action` of `row`: a click takes the highlight and acts, and the
-    /// highlight draws a ring around it.
+    /// A click moves the keyboard stop and acts, but only keyboard navigation rings it.
     pub(super) fn settings_control(
         &self,
         row: &RowCx,
@@ -4232,13 +4235,17 @@ impl CompiApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let focused = self.settings_focused(row, action);
-        controls::highlight(
-            focused,
-            control.on_click(self.settings_click(row, action, cx)),
-            cx,
-        )
-        .child(self.settings_focus_anchor(focused, cx))
-        .into_any_element()
+        div()
+            .relative()
+            .flex_none()
+            .max_w_full()
+            .child(
+                control
+                    .keyboard_focus(focused)
+                    .on_click(self.settings_click(row, action, cx)),
+            )
+            .child(self.settings_focus_anchor(focused, cx))
+            .into_any_element()
     }
 
     /// An outline text button for `action` of `row`, its `index`-th control.
@@ -4332,26 +4339,27 @@ impl CompiApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let colors = *self.colors();
-        // Narrow panes give the title's room to the section icons.
-        let width = if pane.over_chat.is_some() {
-            width - 36.0
+        // Keep the breakpoints in the same units as the buttons, even at larger UI sizes.
+        let width = width / self.ui_scale(crate::config::UiTextArea::Interface);
+        let back = if pane.over_chat.is_some() {
+            HEIGHT_CONTROL + 12.0
         } else {
-            width
+            0.0
         };
-        let titled = width >= HEADER_TITLE_MIN_WIDTH;
-        // The icons' room: the pane less the padding, the search icon and the gaps.
-        let strip_room = width - 32.0 - 24.0 - 12.0;
+        let strip_room = width - back - 32.0 - HEIGHT_CONTROL - 12.0;
         let dividers = SettingsSection::ALL
             .into_iter()
             .filter(|section| opens_strip_group(*section))
             .count();
-        let strip_width =
-            SettingsSection::ALL.len() as f32 * 28.0 + 4.0 + dividers as f32 * STRIP_DIVIDER_WIDTH;
-        let wrapped = !titled && strip_room < strip_width;
-        let line_height = HEIGHT_TOOLBAR;
+        let strip_width = SettingsSection::ALL.len() as f32 * (HEIGHT_CONTROL + 4.0)
+            + 4.0
+            + dividers as f32 * STRIP_DIVIDER_WIDTH;
+        let titled = strip_room >= strip_width + HEADER_TITLE_ROOM;
+        let wrapped = strip_room < strip_width;
+        let line_height = ui_rems(HEIGHT_TOOLBAR.max(HEIGHT_CONTROL + 6.0));
         let header = div()
             .flex_none()
-            .min_h(px(HEIGHT_TOOLBAR))
+            .min_h(line_height)
             .px_4()
             .when(wrapped, |header| header.py_1())
             .flex()
@@ -4386,11 +4394,11 @@ impl CompiApp {
             let close = pane_id.clone();
             return header
                 .child(
-                    div().flex_1().min_w_0().max_w(px(420.0)).child(
-                        Input::new(&pane.search)
-                            .appearance(true)
-                            .with_size(gpui_component::Size::Small),
-                    ),
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .max_w(ui_rems(420.0))
+                        .child(controls::input(Input::new(&pane.search))),
                 )
                 .child(
                     controls::icon_button("settings-search-close", IconName::X, "Close search")
@@ -4411,11 +4419,16 @@ impl CompiApp {
                 let divider = (!wrapped && opens_strip_group(section)).then(|| {
                     div()
                         .flex_none()
-                        .h(px(line_height))
-                        .mx(px(2.0))
+                        .h(line_height)
+                        .mx(ui_rems(2.0))
                         .flex()
                         .items_center()
-                        .child(div().w(px(1.0)).h(px(ICON_MARK)).bg(color(colors.border)))
+                        .child(
+                            div()
+                                .w(px(1.0))
+                                .h(ui_rems(ICON_MARK))
+                                .bg(color(colors.border)),
+                        )
                         .into_any_element()
                 });
                 let active = pane.section == section;
@@ -4433,6 +4446,7 @@ impl CompiApp {
                 )
                 .header()
                 .selected(active)
+                .keyboard_focus(focused)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.select_settings_section(&pane_id, section, window, cx);
                     this.set_settings_focus(
@@ -4447,13 +4461,11 @@ impl CompiApp {
                 let entry = div()
                     .relative()
                     .flex_none()
-                    .h(px(line_height))
+                    .h(line_height)
                     .flex()
                     .items_center()
-                    .child(
-                        controls::highlight(focused, entry, cx)
-                            .child(self.settings_focus_anchor(focused, cx)),
-                    )
+                    .child(entry)
+                    .child(self.settings_focus_anchor(focused, cx))
                     .into_any_element();
                 divider.into_iter().chain([entry])
             });
@@ -4464,7 +4476,7 @@ impl CompiApp {
                     .flex_1()
                     .min_w_0()
                     // Room for the end icons' rings.
-                    .px(px(4.0))
+                    .px(ui_rems(4.0))
                     .flex()
                     .flex_wrap()
                     .gap_x_1()
@@ -4627,8 +4639,8 @@ impl CompiApp {
                     .when(compact, |control| control.w_full())
                     .when(!compact, |control| {
                         control
-                            .flex_none()
                             .min_w(ui_rems(CONTROL_WIDTH))
+                            .max_w(gpui::relative(0.72))
                             .justify_end()
                     })
                     .flex()
@@ -4939,27 +4951,34 @@ impl CompiApp {
         let action = SettingsAction::AllThemes(CatalogTarget::Both);
         let focused = self.settings_focused(row, action);
         let click = self.settings_click(row, action, cx);
-        let (rest, lit) = (own.muted, own.foreground);
+        // This sample may be the opposite appearance from the surrounding controls.
+        let rest = modal_text_color(own.muted, own);
+        let (lit, hover, pressed) = (own.foreground, own.surface_hover, own.pressed);
         let change = controls::hover_fade((row.row, 1_usize), move |tint, _, _| {
+            let foreground = color(motion::fade_rgb(rest, lit, tint.hover));
             div()
                 .id("change")
                 .flex_none()
-                .h(ui_rems(HEIGHT_CONTROL))
-                .px_1p5()
+                .h(ui_rems(HEIGHT_COMPACT))
+                .px_2()
                 .flex()
                 .items_center()
-                .gap_0p5()
+                .gap_1()
                 .rounded(ui_rems(RADIUS_CONTROL))
+                .bg(color(tint.mix(controls::CLEAR, hover, pressed)))
                 .cursor_pointer()
-                .text_color(color(motion::fade_rgb(rest, lit, tint.hover)))
+                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(foreground)
                 .on_click(click)
                 .child("Change")
-                .child(controls::glyph(IconName::ChevronRight, color(rest)))
+                .child(controls::glyph(IconName::ChevronRight, foreground))
         });
         div()
             .min_w_0()
-            .h(ui_rems(HEIGHT_ROW))
-            .px_3()
+            .min_h(ui_rems(HEIGHT_COMPACT + 10.0))
+            .pl_3()
+            .pr_1()
             .flex()
             .items_center()
             .gap(ui_rems(10.0))
@@ -4997,18 +5016,21 @@ impl CompiApp {
                 row.compact,
             );
         }
+        let slider = row.row == "opacity";
         div()
             .min_w_0()
-            .min_h(ui_rems(HEIGHT_ROW))
+            .min_h(ui_rems(QUICK_ROW_HEIGHT))
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap_3()
+            .gap_2()
             .child(div().min_w_0().child(row.title))
             .child(
                 div()
-                    .when(row.row == "opacity", |slot| slot.min_w_0().flex_1())
-                    .when(row.row != "opacity", |slot| slot.flex_none())
+                    .max_w_full()
+                    .when(slider, |slot| slot.flex_1().flex_basis(ui_rems(140.0)))
+                    .when(!slider, |slot| slot.flex_none())
                     .child(control),
             )
             .into_any_element()
@@ -5029,13 +5051,21 @@ impl CompiApp {
         let opacity_input = cx.entity();
         let slider_row = row.clone();
         let opacity_slider_input = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
+            |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+            move |mut bounds, hitbox, window, _| {
+                // Press anywhere in the full hit area, but map x to the thumb's travel.
+                let inset: gpui::AbsoluteLength = ui_rems(OPACITY_THUMB / 2.0).into();
+                let inset = inset.to_pixels(window.rem_size());
+                bounds.origin.x += inset;
+                bounds.size.width -= inset * 2.0;
                 window.on_mouse_event({
                     let input = opacity_input.clone();
                     let row = slider_row.clone();
-                    move |event: &MouseDownEvent, _, window, cx| {
-                        if event.button != MouseButton::Left || !bounds.contains(&event.position) {
+                    move |event: &MouseDownEvent, phase, window, cx| {
+                        if phase != gpui::DispatchPhase::Bubble
+                            || event.button != MouseButton::Left
+                            || !hitbox.is_hovered(window)
+                        {
                             return;
                         }
                         let opacity = opacity_at_slider_position(event.position.x, bounds);
@@ -5047,21 +5077,21 @@ impl CompiApp {
                         });
                     }
                 });
-                window.on_mouse_event({
-                    let input = opacity_input.clone();
-                    move |event: &MouseMoveEvent, _, window, cx| {
-                        if !event.dragging() {
-                            return;
-                        }
-                        let opacity = opacity_at_slider_position(event.position.x, bounds);
-                        input.update(cx, |this, cx| {
-                            if this.opacity_drag_origin.is_some() {
-                                this.preview_terminal_opacity(opacity, window);
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                        });
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase != gpui::DispatchPhase::Capture || !event.dragging() {
+                        return;
                     }
+                    opacity_input.update(cx, |this, cx| {
+                        // A pane and Quick Appearance can both be visible.
+                        if this.opacity_drag_origin.is_some()
+                            && this.settings_focused(&slider_row, SettingsAction::Opacity)
+                        {
+                            let opacity = opacity_at_slider_position(event.position.x, bounds);
+                            this.preview_terminal_opacity(opacity, window);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    });
                 });
             },
         )
@@ -5071,54 +5101,58 @@ impl CompiApp {
         let slider = div()
             .id((row.row, 0_usize))
             .relative()
-            .when(fluid, |slider| slider.w_full())
-            .when(!fluid, |slider| slider.w(ui_rems(180.0)))
-            .h(ui_rems(HEIGHT_CONTROL))
+            .w_full()
+            .h(ui_rems(HEIGHT_COMPACT))
+            .flex()
+            .flex_col()
+            .justify_center()
             .when(enabled, |slider| {
                 slider.cursor(gpui::CursorStyle::ResizeLeftRight)
             })
             .child(
                 div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(ui_rems(10.0))
-                    .h(ui_rems(4.0))
+                    .relative()
+                    .mx(ui_rems(OPACITY_THUMB / 2.0))
+                    .h(ui_rems(OPACITY_TRACK))
                     .rounded_full()
-                    .bg(color(colors.border)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(ui_rems(10.0))
-                    .w(gpui::relative(opacity_progress))
-                    .h(ui_rems(4.0))
-                    .rounded_full()
-                    .bg(color(colors.accent)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(gpui::relative(opacity_progress))
-                    .top(ui_rems(5.0))
-                    .ml(ui_rems(-7.0))
-                    .size(ui_rems(14.0))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(color(colors.foreground))
-                    .bg(color(colors.accent)),
+                    .bg(color(colors.line_strong()))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(opacity_progress))
+                            .rounded_full()
+                            .bg(color(colors.accent)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(gpui::relative(opacity_progress))
+                            .top(ui_rems((OPACITY_TRACK - OPACITY_THUMB) / 2.0))
+                            .ml(ui_rems(-OPACITY_THUMB / 2.0))
+                            .size(ui_rems(OPACITY_THUMB))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(color(colors.surface))
+                            .bg(color(colors.accent))
+                            .shadow(controls::selected_shadow(colors.is_dark())),
+                    ),
             )
             .when(enabled, |slider| slider.child(opacity_slider_input));
         let control = div()
             .flex()
             .items_center()
-            .gap_3()
+            .justify_end()
+            .gap_2()
             .when(fluid, |control| control.w_full())
+            .when(!fluid, |control| control.w(ui_rems(CONTROL_WIDTH)))
             .when(!enabled, |control| control.opacity(OPACITY_DISABLED))
             .child(
                 controls::highlight(focused, slider, cx)
-                    .when(fluid, |slider| slider.flex_1().min_w_0())
+                    .flex_1()
+                    .min_w_0()
+                    .when(row.host == SettingsHost::Quick, |slider| {
+                        slider.max_w(ui_rems(146.0 + OPACITY_THUMB))
+                    })
                     .child(self.settings_focus_anchor(focused, cx)),
             )
             .child(
@@ -6035,7 +6069,9 @@ impl CompiApp {
             .settings_label(row.title, row_description(row.row), self.colors().muted)
             .child(self.settings_current(value.to_owned()));
         let control = div()
+            .min_w_0()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_2()
             .child(self.settings_button(
@@ -6247,7 +6283,9 @@ impl CompiApp {
             format!("{size}")
         };
         let control = div()
+            .min_w_0()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_1()
             .child(self.settings_control(
@@ -6990,7 +7028,7 @@ impl CompiApp {
                     shortcut.map_or_else(|| "Add shortcut".to_owned(), controls::key_label)
                 };
                 let mut button = controls::text_button(("shortcut", index), label)
-                    .header()
+                    .shrink()
                     .selected(recording == Some(index))
                     .tab_stop(false);
                 if shortcut.is_none() && recording != Some(index) {
@@ -7001,8 +7039,8 @@ impl CompiApp {
                         row,
                         SettingsAction::ResetShortcut(index),
                         controls::text_button(("shortcut-reset", index), "Reset")
-                            .header()
                             .ghost()
+                            .quiet()
                             .tab_stop(false)
                             .detail(match spec.shortcut(platform) {
                                 Some(default) => {
@@ -7014,7 +7052,9 @@ impl CompiApp {
                     )
                 });
                 let control = div()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .children(reset)
@@ -7057,7 +7097,7 @@ impl CompiApp {
             .flex_col()
             .gap_6()
             .when(pane.section == SettingsSection::Keyboard, |page| {
-                page.child(Input::new(&pane.search).with_size(gpui_component::Size::Small))
+                page.child(controls::input(Input::new(&pane.search)))
             })
             .when(no_matches, |page| {
                 page.child(controls::empty_state("No shortcuts match.", None, cx))
@@ -7156,11 +7196,19 @@ impl CompiApp {
             )
             .when(!header.is_empty(), |heading| {
                 heading.child(
-                    div().ml_auto().flex().items_center().gap_2().children(
-                        header
-                            .iter()
-                            .map(|row| self.draw_settings_row(host, row, true, false, 0.0, cx)),
-                    ),
+                    div()
+                        .ml_auto()
+                        .min_w_0()
+                        .max_w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .children(
+                            header
+                                .iter()
+                                .map(|row| self.draw_settings_row(host, row, true, false, 0.0, cx)),
+                        ),
                 )
             })
             .into_any_element()
@@ -7653,7 +7701,11 @@ impl CompiApp {
                     .justify_between()
                     .gap_2()
                     .pb_2()
-                    .child(div().font_weight(FontWeight::MEDIUM).child("Appearance"))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Quick appearance"),
+                    )
                     .child(self.draw_settings_row(&host, row, true, false, 0.0, cx))
                     .into_any_element();
             }
@@ -7676,9 +7728,13 @@ impl CompiApp {
                     .border_color(color(colors.border))
                     .child(
                         div()
+                            .min_w_0()
+                            .min_h(ui_rems(QUICK_ROW_HEIGHT))
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .child("Theme")
                             .child(self.render_appearance_mode(&theme, !compact, cx)),
                     )

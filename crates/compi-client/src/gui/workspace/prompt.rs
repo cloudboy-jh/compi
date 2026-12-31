@@ -17,6 +17,36 @@ const UNEXPECTED_RESPONSE: &str = "The daemon returned an unexpected prompt resp
 /// How tall the list of prompt styles is; it scrolls inside.
 const STYLE_LIST_HEIGHT: f32 = 360.0;
 
+/// Size at the popup's own rem, leaving the actions visible while the plan scrolls.
+#[derive(gpui::IntoElement)]
+struct PromptPanel {
+    body: gpui::Div,
+    actions: gpui::Div,
+}
+
+impl gpui::RenderOnce for PromptPanel {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let (width, height) = overlay_viewport_size(window);
+        let margin: gpui::AbsoluteLength = ui_rems(40.0).into();
+        let margin = f32::from(margin.to_pixels(window.rem_size()));
+        div()
+            .w(ui_rems(420.0))
+            .max_w(px((width - margin).max(1.0)))
+            .max_h(px((height - margin).max(1.0)))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                self.body
+                    .id("prompt-plan")
+                    .min_h_0()
+                    .max_h(ui_rems(320.0))
+                    .overflow_y_scroll(),
+            )
+            .child(self.actions.flex_none())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gui) enum PromptJob {
     Detect,
@@ -1350,22 +1380,54 @@ impl CompiApp {
         self.settings_focused(group, SettingsAction::Prompt(action))
     }
 
-    fn prompt_segment(
+    /// Each option is a keyboard stop. A long list of WSL distributions needs to
+    /// wrap instead of squeezing an unbounded number of labels into one strip.
+    fn prompt_segments<L: Into<SharedString>>(
         &self,
         group: &RowCx,
-        action: PromptAction,
-        label: impl Into<SharedString>,
-        active: bool,
+        id: &'static str,
+        choices: impl ExactSizeIterator<Item = (PromptAction, L, bool)>,
         cx: &Context<Self>,
     ) -> AnyElement {
-        self.settings_control(
-            group,
-            SettingsAction::Prompt(action),
+        let option = |action, label, active| {
             controls::text_button(("prompt-control", prompt_control_id(action)), label)
-                .header()
-                .selected(active),
-            cx,
-        )
+                .selected(active)
+        };
+        if choices.len() > 3 {
+            return div()
+                .min_w_0()
+                .max_w_full()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(choices.map(|(action, label, active)| {
+                    self.settings_control(
+                        group,
+                        SettingsAction::Prompt(action),
+                        option(action, label, active).shrink(),
+                        cx,
+                    )
+                }))
+                .into_any_element();
+        }
+        let mut focused = false;
+        let strip = controls::segmented(
+            id,
+            choices.map(|(action, label, active)| {
+                let focus = self.prompt_focused(group, action);
+                focused |= focus;
+                option(action, label, active)
+                    .keyboard_focus(focus)
+                    .on_click(self.settings_click(group, SettingsAction::Prompt(action), cx))
+            }),
+        );
+        div()
+            .relative()
+            .min_w_0()
+            .max_w_full()
+            .child(strip)
+            .child(self.settings_focus_anchor(focused, cx))
+            .into_any_element()
     }
 
     fn prompt_button(
@@ -1512,8 +1574,9 @@ impl CompiApp {
         {
             column = column.child(self.render_prompt_details(environment));
         }
-        if self.prompt_places().len() > 1 {
-            column = column.child(self.render_prompt_distributions(group, compact, cx));
+        let places = self.prompt_places();
+        if places.len() > 1 {
+            column = column.child(self.render_prompt_distributions(group, places, cx));
         }
         if let Some(environment) = environment {
             column = column.child(self.render_prompt_form(group, environment, compact, cx));
@@ -1526,31 +1589,21 @@ impl CompiApp {
     fn render_prompt_distributions(
         &self,
         group: &RowCx,
-        compact: bool,
+        places: Vec<(PromptPlace, String)>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let active = self.prompt_request_place();
-        let controls = div()
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .children(self.prompt_places().into_iter().enumerate().map(
-                |(index, (place, label))| {
-                    self.prompt_segment(
-                        group,
-                        PromptAction::Distribution(index),
-                        label,
-                        active == place,
-                        cx,
-                    )
-                },
-            ))
-            .into_any_element();
+        let choices = places
+            .into_iter()
+            .enumerate()
+            .map(|(index, (place, label))| {
+                (PromptAction::Distribution(index), label, active == place)
+            });
         self.settings_row(
             "Shell",
             "The shell whose prompt you're setting.".into(),
-            controls,
-            compact,
+            self.prompt_segments(group, "prompt-shells", choices, cx),
+            group.compact,
         )
     }
 
@@ -1659,27 +1712,20 @@ impl CompiApp {
             .iter()
             .all(|provider| installed(environment, *provider))
         {
-            let providers = div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .children(PromptProvider::ALL.map(|provider| {
-                    self.prompt_segment(
-                        group,
-                        PromptAction::Provider(provider),
-                        provider.label(),
-                        state
-                            .selected
-                            .as_ref()
-                            .is_some_and(|selected| selected.provider == provider),
-                        cx,
-                    )
-                }))
-                .into_any_element();
+            let providers = PromptProvider::ALL.into_iter().map(|provider| {
+                (
+                    PromptAction::Provider(provider),
+                    provider.label(),
+                    state
+                        .selected
+                        .as_ref()
+                        .is_some_and(|selected| selected.provider == provider),
+                )
+            });
             form = form.child(self.settings_row(
                 "Provider",
                 "The program that draws the prompt.".into(),
-                providers,
+                self.prompt_segments(group, "prompt-providers", providers, cx),
                 compact,
             ));
         }
@@ -2036,7 +2082,6 @@ impl CompiApp {
             PromptOperation::Disable => ("Turn off", true),
             PromptOperation::Restore { .. } => ("Restore", !user_files.is_empty()),
         };
-        let ready = dropdown.plan.is_some() && !state.executing;
         let listener = |confirm: bool| {
             cx.listener(move |this, _, _, cx| {
                 this.prompt_settings.popover_focus = usize::from(!confirm);
@@ -2046,21 +2091,12 @@ impl CompiApp {
             })
         };
         let confirm_focused = state.popover_focus == 0;
-        let mut panel = div().w(ui_rems(420.0)).flex().flex_col().gap_2();
+        let mut panel = div().min_w_0().flex().flex_col().gap_2();
         if !user_files.is_empty() {
-            panel = panel.child(
-                div()
-                    .id("prompt-plan")
-                    .max_h(ui_rems(320.0))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .children(
-                        user_files
-                            .into_iter()
-                            .map(|change| self.render_prompt_diff(change)),
-                    ),
+            panel = panel.children(
+                user_files
+                    .into_iter()
+                    .map(|change| self.render_prompt_diff(change)),
             );
         } else if dropdown.plan.is_none() && dropdown.error.is_none() {
             panel = panel.child(self.prompt_note("Checking what would change…"));
@@ -2071,40 +2107,46 @@ impl CompiApp {
         if let Some(error) = &dropdown.error {
             panel = panel.child(self.prompt_error(error.clone(), cx));
         }
-        panel
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_none()
-                            .when(!ready, |button| button.opacity(OPACITY_DISABLED))
-                            .child(controls::highlight(
-                                confirm_focused,
-                                {
-                                    let confirm = controls::text_button("prompt-confirm", label)
-                                        .header()
-                                        .on_click(listener(true));
-                                    if destructive {
-                                        confirm.danger()
-                                    } else {
-                                        confirm.primary()
-                                    }
-                                },
-                                cx,
-                            )),
-                    )
-                    .child(controls::highlight(
-                        !confirm_focused,
-                        controls::text_button("prompt-cancel", "Cancel")
-                            .header()
-                            .on_click(listener(false)),
-                        cx,
-                    )),
+        let confirm = controls::text_button("prompt-confirm", label)
+            .header()
+            .loading(state.executing)
+            .disabled_because(
+                dropdown
+                    .plan
+                    .is_none()
+                    .then_some("No prompt change is ready to apply."),
             )
-            .into_any_element()
+            .keyboard_focus(confirm_focused)
+            .on_click(listener(true));
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .child(if destructive {
+                confirm.danger()
+            } else {
+                confirm.primary()
+            })
+            .child(
+                controls::text_button("prompt-cancel", "Cancel")
+                    .header()
+                    .ghost()
+                    .quiet()
+                    .disabled_because(
+                        state
+                            .executing
+                            .then_some("Wait for the prompt change to finish."),
+                    )
+                    .keyboard_focus(!confirm_focused)
+                    .on_click(listener(false)),
+            );
+        PromptPanel {
+            body: panel,
+            actions,
+        }
+        .into_any_element()
     }
 }
 

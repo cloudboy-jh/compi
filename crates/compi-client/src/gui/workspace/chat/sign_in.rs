@@ -362,8 +362,9 @@ fn identity_row(
                     .max_w_full()
                     .flex()
                     .flex_wrap()
+                    .items_center()
                     .justify_end()
-                    .gap_1()
+                    .gap_1p5()
                     .children(buttons),
             )
         })
@@ -392,17 +393,18 @@ impl CompiApp {
         let (id, provider) = (chat.id.clone(), offer.provider.to_owned());
         let sign_in = text_button("chat-sign-in", "Sign in")
             .primary()
+            .header()
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.sign_in_chat(&id, provider.clone(), None, window, cx);
                 cx.notify();
             }));
         let id = chat.id.clone();
-        let more = text_button("chat-sign-in-providers", "Providers").on_click(cx.listener(
-            move |this, _: &ClickEvent, window, cx| {
+        let more = text_button("chat-sign-in-providers", "Providers")
+            .header()
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.open_chat_providers(&id, window, cx);
                 cx.notify();
-            },
-        ));
+            }));
         Some(self.chat_card(
             Some(offer.provider),
             name,
@@ -423,6 +425,8 @@ impl CompiApp {
         let open = login.url.clone().map(|url| {
             text_button("chat-sign-in-open", "Open sign-in page")
                 .primary()
+                .header()
+                .shrink()
                 .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&url))
                 .into_any_element()
         });
@@ -430,6 +434,8 @@ impl CompiApp {
         let dismiss = |label: &'static str| {
             let id = id.clone();
             text_button("chat-sign-in-dismiss", label)
+                .header()
+                .ghost()
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     let message = ClientMessage::CancelChatSignIn { chat: id.clone() };
                     this.chat_action(&id, message, window, cx);
@@ -472,6 +478,7 @@ impl CompiApp {
                     (chat.id.clone(), login.provider.clone(), login.sign_out);
                 let retry = text_button("chat-sign-in-retry", "Try again")
                     .primary()
+                    .header()
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if sign_out {
                             this.sign_out_chat(&id, provider.clone(), None, window, cx);
@@ -508,6 +515,8 @@ impl CompiApp {
         let dismiss = {
             let (id, update) = (chat.id.clone(), update.clone());
             text_button("chat-update-dismiss", "Dismiss")
+                .header()
+                .ghost()
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if let Some(model) = this.chat.chats.get_mut(&id) {
                         model.update_seen = Some(update.clone());
@@ -545,6 +554,7 @@ impl CompiApp {
                 let id = chat.id.clone();
                 let retry = text_button("chat-update-retry", "Try again")
                     .primary()
+                    .header()
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         let message = ClientMessage::UpdateChatAgent { chat: id.clone() };
                         this.chat_action(&id, message, window, cx);
@@ -576,22 +586,23 @@ impl CompiApp {
         let muted = color(modal_text_color(colors.muted, &colors));
         let agent = format!("{} in {}", chat.harness.name(), place(chat));
         let id = chat.id.clone();
-        let close = text_button("chat-providers-close", "Close").on_click(cx.listener(
-            move |this, _: &ClickEvent, _, cx| {
+        let close = text_button("chat-providers-close", "Close")
+            .header()
+            .ghost()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if let Some(model) = this.chat.chats.get_mut(&id) {
                     model.providers_open = false;
                 }
                 cx.notify();
-            },
-        ));
+            }));
         let id = chat.id.clone();
-        let refresh = text_button("chat-providers-refresh", "Refresh").on_click(cx.listener(
-            move |this, _: &ClickEvent, window, cx| {
+        let refresh = text_button("chat-providers-refresh", "Refresh")
+            .header()
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 let message = ClientMessage::CheckChatProviders { chat: id.clone() };
                 this.chat_action(&id, message, window, cx);
                 cx.notify();
-            },
-        ));
+            }));
         // The title keeps its width; Refresh and Close wrap under it on a narrow pane.
         let header = div()
             .flex()
@@ -623,9 +634,12 @@ impl CompiApp {
             .child(
                 div()
                     .ml_auto()
+                    .max_w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_1()
+                    .justify_end()
+                    .gap_1p5()
                     .child(refresh)
                     .child(close),
             );
@@ -728,6 +742,7 @@ impl CompiApp {
             _ => status.into_any_element(),
         };
         div()
+            .flex_none()
             .flex()
             .flex_col()
             .py_1p5()

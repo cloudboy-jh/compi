@@ -234,7 +234,7 @@ fn drive_mount(folder: &str) -> bool {
 }
 
 /// `folder` without its last `depth` components, in `environment`'s syntax.
-fn ancestor(environment: &ContentEnvironment, folder: &str, depth: usize) -> String {
+pub(crate) fn ancestor(environment: &ContentEnvironment, folder: &str, depth: usize) -> String {
     match environment {
         ContentEnvironment::Host => Path::new(folder)
             .ancestors()
@@ -340,7 +340,7 @@ fn linked_folder(distribution: &str, folder: &str) -> Option<String> {
 /// Where this host reaches `folder`, a `normalized` folder of `environment`. A WSL folder on
 /// a Windows drive is read on the drive itself, since the WSL share refuses drive mounts;
 /// any other WSL folder through its distribution's share.
-fn share_root(environment: &ContentEnvironment, folder: &str) -> Option<Root> {
+pub(crate) fn share_root(environment: &ContentEnvironment, folder: &str) -> Option<Root> {
     match environment {
         ContentEnvironment::Host => content_files::resolve(environment, folder).ok(),
         #[cfg(windows)]

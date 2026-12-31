@@ -4499,7 +4499,7 @@ impl CompiApp {
         );
         let strip = div()
             .flex_none()
-            .h(ui_rems(HEIGHT_ROW))
+            .h(ui_rems(HEIGHT_SEGMENTED + 4.))
             .flex()
             .border_b_1()
             .border_color(color(colors.border))
@@ -4507,7 +4507,7 @@ impl CompiApp {
             .child(
                 div()
                     .flex_none()
-                    .w(ui_rems(HEIGHT_ROW))
+                    .w(ui_rems(HEIGHT_TOOLBAR))
                     .h_full()
                     .flex()
                     .items_center()
@@ -4552,7 +4552,7 @@ impl CompiApp {
                     .as_ref()
                     .filter(|tab| tab.diff_scope().is_none())
                     .and_then(|tab| self.render_mode_switch(pane_id, ui, tab, cx))
-                    .map(|switch| div().flex_none().pl_2().flex().items_center().child(switch)),
+                    .map(|switch| div().min_w_0().pl_2().flex().items_center().child(switch)),
             )
             .children(
                 content
@@ -4752,11 +4752,13 @@ impl CompiApp {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&field.input).appearance(true)),
+                                .child(controls::input(Input::new(&field.input))),
                         )
                         .child(
                             bind(
-                                text_button("content-save-as-submit", "Save").primary(),
+                                text_button("content-save-as-submit", "Save")
+                                    .primary()
+                                    .header(),
                                 |this, pane, path, _, cx| this.submit_save_as(pane, path, cx),
                             )
                             .key("enter")
@@ -4764,7 +4766,7 @@ impl CompiApp {
                         )
                         .child(
                             bind(
-                                text_button("content-save-as-cancel", "Cancel"),
+                                text_button("content-save-as-cancel", "Cancel").header(),
                                 |this, pane, path, window, cx| {
                                     this.close_save_as(pane, path, window, cx)
                                 },

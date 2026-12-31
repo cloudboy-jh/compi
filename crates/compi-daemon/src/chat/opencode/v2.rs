@@ -11,9 +11,7 @@ use super::{
     Inner, Model, Prompt, ask_card, ask_permission, ask_question, ours, resolved, session_cost,
     session_error, step_tokens, title, turn_began, turn_ended,
 };
-use compi_protocol::chat::{
-    ChatChoice, ChatEntry, ChatEvent, ChatField, ChatHarness, ChatToolStatus,
-};
+use compi_protocol::chat::{ChatChoice, ChatEntry, ChatField, ChatHarness, ChatToolStatus};
 use serde_json::{Map, Value, json};
 
 /// The models of every provider OpenCode is set up with (`/api/model`).
@@ -424,7 +422,7 @@ pub(super) fn form(inner: &mut Inner, form: &Value) {
 
 /// A resumed session's messages, oldest first: prompts, replies, reasoning and calls,
 /// and how a turn ended when it did not finish.
-pub(super) fn replay(inner: &mut Inner, messages: &Value) {
+pub(super) fn replay(mut replay: tools::Replay<'_>, messages: &Value) {
     for message in messages.as_array().into_iter().flatten() {
         match message["type"].as_str() {
             Some("user") => {
@@ -435,7 +433,7 @@ pub(super) fn replay(inner: &mut Inner, messages: &Value) {
                     .filter_map(|file| file["name"].as_str().map(str::to_owned))
                     .collect();
                 let text = message["text"].as_str().unwrap_or_default().to_owned();
-                tools::replay_prompt(inner, text, images);
+                replay.prompt(text, images);
             }
             Some("assistant") => {
                 let id = message["id"].as_str().unwrap_or_default();
@@ -445,19 +443,15 @@ pub(super) fn replay(inner: &mut Inner, messages: &Value) {
                     .flatten()
                     .enumerate()
                 {
-                    replay_item(inner, id, index, item);
+                    replay.item(item, |inner| replay_item(inner, id, index, item));
                 }
             }
             Some("idle") => {
-                inner.end_thought();
+                replay.end_thought();
                 match message["outcome"].as_str() {
-                    Some("interrupted") => inner.emit(ChatEvent::Entry {
-                        entry: ChatEntry::Cancelled,
-                    }),
-                    Some("failed") => inner.emit(ChatEvent::Entry {
-                        entry: ChatEntry::Error {
-                            message: error_text(message),
-                        },
+                    Some("interrupted") => replay.entry(ChatEntry::Cancelled),
+                    Some("failed") => replay.entry(ChatEntry::Error {
+                        message: error_text(message),
                     }),
                     _ => {}
                 }

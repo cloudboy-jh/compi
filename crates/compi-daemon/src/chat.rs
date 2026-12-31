@@ -34,6 +34,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod acp;
+mod checkout;
 mod claude;
 mod codex;
 mod commits;
@@ -73,6 +74,8 @@ const MODEL_SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// A whole state sent to a window stays this small; tool output and diffs of the oldest
 /// calls are left out beyond it, so a long session still fits one control frame.
 const WATCH_STATE_BYTES: usize = 6 * 1024 * 1024;
+/// Leave space for the enclosing `ServerControl` and its request ID.
+const HISTORY_BYTES: usize = compi_protocol::MAX_CONTROL_PAYLOAD - 256;
 /// The longest line a sub-agent's activity keeps, in characters.
 const AGENT_ACTIVITY_CHARS: usize = 160;
 #[cfg(windows)]
@@ -306,6 +309,8 @@ impl ChatHub {
             (inner.driver.wire().fill_sessions, inner.agent_environment())
         };
         fill(&environment, &mut sessions);
+        checkout::sessions(&environment, &mut sessions);
+        fit_sessions(&mut sessions, HISTORY_BYTES);
         Ok(sessions)
     }
 
@@ -527,11 +532,8 @@ impl ChatHub {
                     }
                 }
                 ThreadInfo {
-                    project: crate::project::project_of(
-                        &stored.chat.environment,
-                        stored.chat.project_folder(),
-                    )
-                    .map(|found| found.project),
+                    project: None,
+                    checkout: None,
                     open: held.contains_key(&id),
                     chat: stored.chat,
                     title: stored.title,
@@ -544,6 +546,20 @@ impl ChatHub {
             })
             .collect();
         threads.sort_by_key(|thread| std::cmp::Reverse(thread.updated_ms));
+        checkout::threads(&mut threads);
+        fit_history(
+            &mut threads,
+            HISTORY_BYTES,
+            &[|row| {
+                if row
+                    .checkout
+                    .as_ref()
+                    .is_some_and(|checkout| !checkout.missing)
+                {
+                    row.checkout = None;
+                }
+            }],
+        );
         threads
     }
 
@@ -620,6 +636,31 @@ impl ChatHub {
         self.threads.delete(id);
         lock(&self.commits).remove(id);
         Ok(())
+    }
+
+    /// Read the selected session from the same harness and environment that listed it.
+    pub fn export_session(
+        &self,
+        id: &str,
+        session: compi_protocol::chat::SessionExportSource,
+    ) -> Result<ThreadExport, String> {
+        let chat = self.get(id)?;
+        if session.id.is_empty() || session.id.contains(['/', '\\', '\0']) {
+            return Err("Invalid agent session ID".into());
+        }
+        let entries = match chat.content.harness {
+            ChatHarness::Omp => {
+                let environment = lock(&chat.inner).agent_environment();
+                let path = saved::session_file(&environment, &session.id)
+                    .ok_or("OMP's saved transcript could not be found")?;
+                saved::export_entries(&path)?
+            }
+            ChatHarness::Claude => claude::export_entries(&chat, &session.id)?,
+            ChatHarness::Pi => pi::export_entries(&chat, &session.id)?,
+            ChatHarness::Codex => codex::export_entries(&chat, &session.id)?,
+            ChatHarness::OpenCode => opencode::export_entries(&chat, &session.id)?,
+        };
+        export::session(&chat.content, session, &entries)
     }
 
     /// Thread `id` as Markdown: a running chat as it is now, else as last saved.
@@ -766,6 +807,57 @@ fn chat_leaves(node: &LayoutNode, output: &mut HashMap<String, Option<SurfaceId>
                 output.insert(chat.id.clone(), leaf.surface_id().cloned());
             }
         }
+    }
+}
+
+fn fit_sessions(sessions: &mut Vec<ChatSessionInfo>, budget: usize) {
+    fit_history(
+        sessions,
+        budget,
+        &[
+            |row| row.last_reply = None,
+            |row| row.first_prompt = None,
+            |row| row.title = None,
+        ],
+    );
+}
+
+/// Count the escaped wire representation without allocating another copy of the listing.
+fn json_bytes(value: &impl serde::Serialize) -> usize {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).expect("chat history serializes to JSON");
+    count.0
+}
+
+/// Preserve rows and their resume locations ahead of optional details. Only if the
+/// remaining records alone exceed a control frame do the oldest rows have to go.
+fn fit_history<T: serde::Serialize>(rows: &mut Vec<T>, budget: usize, trims: &[fn(&mut T)]) {
+    let mut bytes = json_bytes(rows);
+    for trim in trims {
+        for row in rows.iter_mut().rev() {
+            if bytes <= budget {
+                return;
+            }
+            let before = json_bytes(row);
+            trim(row);
+            bytes -= before - json_bytes(row);
+        }
+    }
+    while bytes > budget
+        && let Some(row) = rows.pop()
+    {
+        bytes -= json_bytes(&row) + 1;
     }
 }
 
@@ -1010,7 +1102,7 @@ struct Wire {
     answer_question: fn(&mut Inner, Option<ChatAnswers>) -> Result<(), String>,
     /// Sets the session's setting to one of its choices.
     set_option: fn(&Arc<Chat>, &mut Inner, String, String) -> Result<(), String>,
-    /// The agent's sessions in the chat's folder.
+    /// The sessions the running agent can discover.
     list_sessions: fn(&Chat, &mut Inner) -> Result<SessionsReply, String>,
     /// Adds what the agent's files tell of each listed session (first prompt, last
     /// reply) when its listing lacks it, from the side the program runs on.
@@ -4513,8 +4605,36 @@ mod tests {
     }
 
     #[test]
+    fn a_large_session_listing_keeps_resume_locations_before_previews() {
+        let mut rows: Vec<ChatSessionInfo> = serde_json::from_value(json!([
+            {"id": "new", "folder": "/repo", "last_reply": "new reply"},
+            {"id": "old", "folder": "/other", "first_prompt": "previous question"}
+        ]))
+        .unwrap();
+        let budget = serde_json::to_vec(&rows).unwrap().len();
+        rows[1].last_reply = Some("\"\\\n".repeat(512));
+        fit_sessions(&mut rows, budget);
+        assert!(serde_json::to_vec(&rows).unwrap().len() <= budget);
+        assert_eq!(rows[0].last_reply.as_deref(), Some("new reply"));
+        assert_eq!(rows[1].first_prompt.as_deref(), Some("previous question"));
+        assert_eq!(rows[1].folder.as_deref(), Some("/other"));
+        assert_eq!(rows[1].id, "old");
+    }
+
+    #[test]
     fn omp_resume_keeps_an_untitled_session_with_a_zero_prefix_count() {
         let chat = provider_chat("omp-resume");
+        chat.answered(
+            &mut chat.lock(),
+            Pending::Initialize,
+            Ok(json!({
+                "agentCapabilities": {
+                    "loadSession": true,
+                    "sessionCapabilities": { "list": {} }
+                }
+            })),
+        );
+        chat.lock().acp().pending.clear();
         let (reply, received) = mpsc::channel();
         chat.answered(
             &mut chat.lock(),
@@ -4526,12 +4646,17 @@ mod tests {
             Ok(json!({ "sessions": [
                 { "sessionId": "previous", "cwd": "/work",
                   "_meta": { "messageCount": 0, "size": 32768 } },
-                { "sessionId": "older", "cwd": "/work" }
+                { "sessionId": "older", "cwd": "/other" }
             ] })),
         );
         let listed = received.try_recv().unwrap().unwrap();
         let ids: Vec<_> = listed.iter().map(|session| session.id.as_str()).collect();
         assert_eq!(ids, ["previous", "older"]);
+        assert_eq!(listed[1].folder.as_deref(), Some("/other"));
+        chat.open_session(&mut chat.lock(), Some("older".into()));
+        assert!(chat.lock().acp().pending.values().any(
+            |pending| matches!(pending, Pending::Locate { session, .. } if session == "older")
+        ));
     }
 
     #[cfg(unix)]
@@ -5530,6 +5655,45 @@ mod tests {
         assert_eq!(listed[0].chat.id, "chat-sent");
         assert_eq!(listed[0].title.as_deref(), Some("Agent request"));
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_missing_worktree_keeps_its_saved_branch_project_and_export() {
+        let folder = std::env::temp_dir().join(format!("compi-gone-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let hub = ChatHub {
+            threads: Arc::new(ThreadStore::at(folder.join("threads"))),
+            ..ChatHub::default()
+        };
+        let mut chat = thread_chat("chat-gone");
+        chat.folder = folder.join("gone").display().to_string();
+        chat.worktree = Some(ChatWorktree {
+            repo: folder.join("repo").display().to_string(),
+            branch: "compi/old-branch".into(),
+        });
+        hub.threads.save(ThreadRecord::new(
+            chat.clone(),
+            None,
+            1,
+            2,
+            vec![ChatEntry::Agent {
+                text: "saved reply".into(),
+            }],
+        ));
+        hub.threads.flush();
+        let threads = hub.threads(&holding(&[]));
+        assert_eq!(threads[0].chat, chat);
+        let checkout = threads[0].checkout.as_ref().unwrap();
+        assert!(checkout.missing && checkout.linked);
+        assert_eq!(checkout.project.root, chat.project_folder());
+        assert_eq!(checkout.branch.as_deref(), Some("compi/old-branch"));
+        assert!(
+            hub.export_thread(&chat.id)
+                .unwrap()
+                .markdown
+                .contains("saved reply")
+        );
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[test]

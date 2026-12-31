@@ -547,7 +547,7 @@ pub fn project_folder_key(project: &compi_protocol::Project) -> String {
     folder_key(&project.environment, &project.root)
 }
 
-fn folder_key(environment: &compi_protocol::ContentEnvironment, root: &str) -> String {
+pub(crate) fn folder_key(environment: &compi_protocol::ContentEnvironment, root: &str) -> String {
     use compi_protocol::ContentEnvironment;
     fn trimmed(path: &str, separator: char) -> &str {
         let trimmed = path.trim_end_matches(separator);

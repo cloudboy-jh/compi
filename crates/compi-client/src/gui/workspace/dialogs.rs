@@ -159,9 +159,10 @@ impl CompiApp {
                 .id(("command-choice", index))
                 .relative()
                 .mx_1()
-                .min_h(ui_rems(HEIGHT_ROW))
+                .min_h(ui_rems(HEIGHT_CONTROL))
                 .px_2()
-                .py_1p5()
+                .when(delete.is_some(), |row| row.py_1())
+                .when(delete.is_none(), |row| row.py_1p5())
                 .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                 .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
                 .flex()
@@ -201,7 +202,11 @@ impl CompiApp {
                         div()
                             .flex_none()
                             .w(ui_rems(ICON_MARK))
-                            .h(ui_rems(UI_SMALL_LINE_HEIGHT))
+                            .h(ui_rems(if delete.is_some() {
+                                HEIGHT_COMPACT
+                            } else {
+                                UI_SMALL_LINE_HEIGHT
+                            }))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -264,42 +269,17 @@ impl CompiApp {
                                             })
                                             .when_some(delete, |trailing, chat| {
                                                 trailing.child(
-                                                    div()
-                                                        .id(("thread-delete", index))
-                                                        .relative()
-                                                        .p_0p5()
-                                                        .rounded(ui_rems(RADIUS_CONTROL))
-                                                        .cursor_pointer()
-                                                        // Over the row's fill, a step
-                                                        // stronger.
-                                                        .child(
-                                                            controls::hover_fill(
-                                                                "hover",
-                                                                controls::CLEAR,
-                                                                colors.pressed,
-                                                                colors.pressed,
-                                                            )
-                                                            .rounded(ui_rems(RADIUS_CONTROL)),
-                                                        )
-                                                        .tooltip_show_delay(
-                                                            controls::tooltip_delay(),
-                                                        )
-                                                        .tooltip(controls::tooltip(
-                                                            "Delete thread",
-                                                            None,
-                                                            Some("delete"),
-                                                        ))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.delete_thread(
-                                                                    chat.clone(),
-                                                                    cx,
-                                                                );
-                                                                cx.stop_propagation();
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                        .child(controls::glyph(IconName::X, muted)),
+                                                    controls::icon_button(
+                                                        ("thread-delete", index),
+                                                        IconName::X,
+                                                        "Delete thread",
+                                                    )
+                                                    .tab_stop(false)
+                                                    .key("delete")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.delete_thread(chat.clone(), cx);
+                                                        cx.notify();
+                                                    })),
                                                 )
                                             }),
                                     )
@@ -390,7 +370,9 @@ impl CompiApp {
                     .map_or("", |worktree| worktree.branch.as_str());
                 (
                     "Remove worktree",
-                    format!("{reason} Remove worktree ({branch}) and delete its thread anyway?"),
+                    format!(
+                        "{reason} Remove worktree ({branch}) anyway? Saved conversations will be kept."
+                    ),
                     "Remove anyway",
                 )
             }
@@ -416,43 +398,51 @@ impl CompiApp {
                         .text_color(color(modal_text_color(colors.foreground, &colors)))
                         .child(message),
                 )
-                .child(
-                    div()
-                        .min_h(ui_rems(HEIGHT_TOOLBAR))
-                        .flex_none()
-                        .px_4()
-                        .py_2()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_end()
-                        .gap_2()
-                        .border_t_1()
-                        .border_color(color(colors.border))
-                        .child(controls::highlight(
-                            self.overlay_focus == 0,
-                            controls::text_button("confirmation-cancel", "Cancel")
-                                .header()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.dismiss_overlay();
-                                    cx.notify();
-                                })),
-                            cx,
-                        ))
-                        .child(controls::highlight(
-                            self.overlay_focus == 1,
-                            controls::text_button("confirmation-apply", confirm_label)
-                                .header()
-                                .danger()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.activate_overlay(window, cx);
-                                })),
-                            cx,
-                        )),
-                ),
+                .child(self.confirmation_footer(confirm_label, cx)),
             window,
             cx,
         )
+    }
+
+    fn dialog_footer(&self) -> Div {
+        div()
+            .flex_none()
+            .px_4()
+            .py_3()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .border_t_1()
+            .border_color(color(self.colors().border))
+    }
+
+    fn dialog_cancel(&self, focused: bool, cx: &Context<Self>) -> controls::Control {
+        controls::text_button("dialog-cancel", "Cancel")
+            .header()
+            .ghost()
+            .quiet()
+            .keyboard_focus(focused)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.dismiss_overlay();
+                cx.notify();
+            }))
+    }
+
+    fn confirmation_footer(&self, label: &'static str, cx: &Context<Self>) -> Div {
+        self.dialog_footer()
+            .child(self.dialog_cancel(self.overlay_focus == 0, cx))
+            .child(
+                controls::text_button("confirmation-apply", label)
+                    .header()
+                    .danger()
+                    .shrink()
+                    .keyboard_focus(self.overlay_focus == 1)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.activate_overlay(window, cx);
+                    })),
+            )
     }
 
     /// First launch: Chat first or Terminal first, as two choices side by side; the
@@ -474,22 +464,18 @@ impl CompiApp {
                         "A new tab starts a shell. Right-click + for a new thread.",
                     ),
                 };
-                let selected = self.overlay_focus == index && window.last_input_was_keyboard();
                 div()
                     .id(("new-tab-choice", index))
                     .flex_1()
-                    .min_w(ui_rems(180.0))
+                    .flex_basis(ui_rems(180.0))
+                    .min_w_0()
                     .p_3()
                     .flex()
                     .flex_col()
                     .gap_1p5()
                     .rounded(ui_rems(RADIUS_CARD))
                     .border_1()
-                    .border_color(color(if selected {
-                        colors.accent
-                    } else {
-                        colors.border
-                    }))
+                    .border_color(color(colors.border))
                     .cursor_pointer()
                     .relative()
                     .child(
@@ -501,6 +487,9 @@ impl CompiApp {
                         )
                         .rounded(ui_rems(RADIUS_CARD - 1.0)),
                     )
+                    .when(self.overlay_focus == index, |choice| {
+                        choice.child(controls::keyboard_outline(RADIUS_CARD, cx))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.choose_new_tab(new_tab, cx);
                     }))
@@ -594,18 +583,15 @@ impl CompiApp {
         let button = |id: &'static str, label: &'static str, choice: usize| {
             let control = controls::text_button(id, label)
                 .header()
+                .keyboard_focus(self.overlay_focus == choice)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.answer_unsaved(choice, window, cx);
                 }));
-            controls::highlight(
-                self.overlay_focus == choice,
-                match choice {
-                    2 => control.primary(),
-                    1 => control.danger(),
-                    _ => control,
-                },
-                cx,
-            )
+            match choice {
+                2 => control.primary(),
+                1 => control.danger(),
+                _ => control.ghost().quiet(),
+            }
         };
         self.render_centered_scrim(
             div()
@@ -637,18 +623,7 @@ impl CompiApp {
                         ),
                 )
                 .child(
-                    div()
-                        .min_h(ui_rems(HEIGHT_TOOLBAR))
-                        .flex_none()
-                        .px_4()
-                        .py_2()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_end()
-                        .gap_2()
-                        .border_t_1()
-                        .border_color(color(colors.border))
+                    self.dialog_footer()
                         .child(button("unsaved-cancel", "Cancel", 0))
                         .child(button("unsaved-discard", "Don't save", 1))
                         .child(button(
@@ -749,40 +724,7 @@ impl CompiApp {
                                 .children(rows),
                         ),
                 )
-                .child(
-                    div()
-                        .min_h(ui_rems(HEIGHT_TOOLBAR))
-                        .flex_none()
-                        .px_4()
-                        .py_2()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_end()
-                        .gap_2()
-                        .border_t_1()
-                        .border_color(color(colors.border))
-                        .child(controls::highlight(
-                            self.overlay_focus == 0,
-                            controls::text_button("discard-cancel", "Cancel")
-                                .header()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.dismiss_overlay();
-                                    cx.notify();
-                                })),
-                            cx,
-                        ))
-                        .child(controls::highlight(
-                            self.overlay_focus == 1,
-                            controls::text_button("discard-apply", "Discard")
-                                .header()
-                                .danger()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.activate_overlay(window, cx);
-                                })),
-                            cx,
-                        )),
-                ),
+                .child(self.confirmation_footer("Discard", cx)),
             window,
             cx,
         )
@@ -838,39 +780,18 @@ impl CompiApp {
                         }),
                 )
                 .child(
-                    div()
-                        .min_h(ui_rems(HEIGHT_TOOLBAR))
-                        .px_4()
-                        .py_2()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_end()
-                        .gap_2()
-                        .border_t_1()
-                        .border_color(color(colors.border))
-                        .child(controls::highlight(
-                            self.overlay_focus == 1,
-                            controls::text_button("text-cancel", "Cancel")
+                    self.dialog_footer()
+                        .child(self.dialog_cancel(self.overlay_focus == 1, cx))
+                        .child(
+                            controls::text_button("text-apply", "Apply")
                                 .header()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.dismiss_overlay();
-                                    cx.notify();
+                                .primary()
+                                .disabled_because((!valid).then_some("Enter a non-empty name."))
+                                .keyboard_focus(self.overlay_focus == 2)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.activate_overlay(window, cx);
                                 })),
-                            cx,
-                        ))
-                        .when(valid, |footer| {
-                            footer.child(controls::highlight(
-                                self.overlay_focus == 2,
-                                controls::text_button("text-apply", "Apply")
-                                    .header()
-                                    .primary()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.activate_overlay(window, cx);
-                                    })),
-                                cx,
-                            ))
-                        }),
+                        ),
                 ),
             window,
             cx,
@@ -1002,25 +923,16 @@ impl CompiApp {
                         })),
                 )
                 .child(
-                    div()
-                        .min_h(ui_rems(HEIGHT_TOOLBAR))
-                        .px_4()
-                        .py_2()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_end()
-                        .border_t_1()
-                        .border_color(color(colors.border))
-                        .child(
-                            controls::text_button("diagnostics-close", "Close")
-                                .header()
-                                .key("escape")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.dismiss_overlay();
-                                    cx.notify();
-                                })),
-                        ),
+                    self.dialog_footer().child(
+                        controls::text_button("diagnostics-close", "Close")
+                            .header()
+                            .keyboard_focus(true)
+                            .key("escape")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dismiss_overlay();
+                                cx.notify();
+                            })),
+                    ),
                 ),
             window,
             cx,
@@ -1266,33 +1178,19 @@ impl CompiApp {
                         .child(controls::chip(label, controls::ChipTone::Neutral))
                         .when(removable, |chip| {
                             chip.child(
-                                div()
-                                    .id("palette-scope-clear")
-                                    .relative()
-                                    .p_0p5()
-                                    .rounded(ui_rems(RADIUS_CONTROL))
-                                    .cursor_pointer()
-                                    .child(
-                                        controls::hover_fill(
-                                            "hover",
-                                            controls::CLEAR,
-                                            colors.surface_hover,
-                                            colors.pressed,
-                                        )
-                                        .rounded(ui_rems(RADIUS_CONTROL)),
-                                    )
-                                    .tooltip_show_delay(controls::tooltip_delay())
-                                    .tooltip(controls::tooltip(
-                                        "Search everything",
-                                        None,
-                                        Some("backspace"),
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                controls::icon_button(
+                                    "palette-scope-clear",
+                                    IconName::X,
+                                    "Search everything",
+                                )
+                                .key("backspace")
+                                .tab_stop(false)
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         this.clear_palette_scope();
-                                        cx.stop_propagation();
                                         cx.notify();
-                                    }))
-                                    .child(controls::glyph(IconName::X, muted)),
+                                    },
+                                )),
                             )
                         }),
                 )
@@ -1301,7 +1199,8 @@ impl CompiApp {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h(ui_rems(HEIGHT_INLINE))
+                    .h(ui_rems(HEIGHT_CONTROL))
+                    .overflow_hidden()
                     .child(self.render_query_text(placeholder, true, cx)),
             )
             .into_any_element()
@@ -1352,30 +1251,17 @@ impl CompiApp {
             cx.notify();
             return true;
         }
-        if matches!(self.overlay, Some(Overlay::Text { .. })) {
+        if let Some(Overlay::Text { purpose, .. }) = &self.overlay {
+            let valid = purpose.allows_empty() || !self.ime_text.trim().is_empty();
             match key.key.as_str() {
                 "escape" => self.dismiss_overlay(),
                 "tab" => {
-                    self.overlay_focus = if key.modifiers.shift {
-                        match self.overlay_focus {
-                            0 => 2,
-                            1 => 0,
-                            _ => 1,
-                        }
-                    } else {
-                        (self.overlay_focus + 1) % 3
-                    };
+                    let stops = if valid { 3 } else { 2 };
+                    let step = if key.modifiers.shift { stops - 1 } else { 1 };
+                    self.overlay_focus = (self.overlay_focus + step) % stops;
                 }
                 "enter" if self.overlay_focus == 1 => self.dismiss_overlay(),
-                "enter"
-                    if !self.ime_text.trim().is_empty()
-                        || matches!(
-                            &self.overlay,
-                            Some(Overlay::Text { purpose, .. }) if purpose.allows_empty()
-                        ) =>
-                {
-                    self.activate_overlay(window, cx)
-                }
+                "enter" if valid => self.activate_overlay(window, cx),
                 _ => return false,
             }
             cx.notify();

@@ -21,7 +21,6 @@ use crate::monitor::totals::Span;
 use compi_protocol::system_metrics::MonitorSource;
 use compi_protocol::{MonitorContent, MonitorPage, PaneContent};
 use gpui::Entity;
-use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
 use std::cell::Cell;
 use std::sync::mpsc;
@@ -1195,7 +1194,8 @@ impl CompiApp {
         }));
         div()
             .flex_none()
-            .h(px(HEIGHT_TOOLBAR))
+            .min_h(px(HEIGHT_TOOLBAR))
+            .py_1()
             .px_4()
             .flex()
             .items_center()

@@ -2,12 +2,10 @@
 //!
 //! Every button, segmented switch, on/off switch, checkbox and chip in a content pane
 //! (tab strip, folder sidebar, Changes list, commit box, diff header and diff body,
-//! Settings) and in dialogs is built here, so they share two sizes, four variants and
-//! the same states.
+//! Settings) and in dialogs is built here, so they share sizes, variants and states.
 //!
-//! - **Sizes.** [`ControlSize::Row`] (20 px, Kit `XSmall`) inside list rows, diff lines,
-//!   the find bar and the tab strip; [`ControlSize::Header`] (24 px, Kit `Small`) in
-//!   header bars, banners, the commit box, Settings and dialogs.
+//! - **Sizes.** Compact row actions, standard header controls and larger primary
+//!   actions. Only controls embedded in a text line use the inline size.
 //! - **Variants.** Ghost for icon actions ([`icon_button`]), outline for secondary text
 //!   actions ([`text_button`]), [`Control::primary`] for the one primary action (Commit)
 //!   and [`Control::danger`] for destructive ones (Discard).
@@ -44,9 +42,10 @@
 //! popups take the surface color, its text and the theme's border.
 use super::workspace::motion::{self, Reveal};
 use super::{
-    DOT, HEIGHT_CONTROL, HEIGHT_INLINE, HEIGHT_MENU_ROW, ICON_GLYPH, OPACITY_DISABLED, RADIUS_CARD,
-    RADIUS_CONTROL, UI_MICRO_TEXT_SIZE, UI_SMALL_TEXT_SIZE, blend_rgb, color, composite_rgb,
-    ui_rems, ui_text_color, ui_text_color_for,
+    DOT, HEIGHT_ACTION, HEIGHT_COMPACT, HEIGHT_CONTROL, HEIGHT_INLINE, HEIGHT_MENU_ROW,
+    HEIGHT_SEGMENTED, ICON_GLYPH, OPACITY_DISABLED, RADIUS_CARD, RADIUS_CONTROL, SWITCH_HEIGHT,
+    SWITCH_THUMB, SWITCH_WIDTH, UI_MICRO_TEXT_SIZE, UI_SMALL_TEXT_SIZE, blend_rgb, color,
+    composite_rgb, ui_rems, ui_text_color, ui_text_color_for,
 };
 use crate::theme::{SpinnerStyle, ThemeColors};
 use compi_protocol::chat::{AgentMark, ChatHarness};
@@ -238,6 +237,7 @@ struct ControlPalette {
     ghost_hover: u32,
     ghost_pressed: u32,
     selected: u32,
+    well: u32,
     ghost_text: u32,
     /// An unselected option of a segmented switch.
     quiet_text: u32,
@@ -256,7 +256,24 @@ impl ControlPalette {
     /// or error.
     fn derive(colors: &ThemeColors) -> Self {
         let background = colors.background;
-        let outline = [colors.surface_hover, colors.selected, colors.pressed];
+        let dark = colors.is_dark();
+        let surface = composite_rgb(colors.surface, background);
+        let well = if dark {
+            blend_rgb(background, surface, 0.55)
+        } else {
+            blend_rgb(surface, colors.foreground, 0.075)
+        };
+        let selected = if dark {
+            blend_rgb(surface, colors.foreground, 0.19)
+        } else {
+            surface
+        };
+        let outline = if dark {
+            [0.08, 0.14, 0.18]
+        } else {
+            [0.04, 0.09, 0.13]
+        }
+        .map(|amount| blend_rgb(surface, colors.foreground, amount));
         let soft =
             [0.10, 0.15, 0.20].map(|amount| blend_rgb(background, colors.foreground, amount));
         let ghost_pressed = colors.pressed;
@@ -265,7 +282,8 @@ impl ControlPalette {
             opaque,
             composite_rgb(colors.surface_hover, opaque),
             composite_rgb(ghost_pressed, opaque),
-            composite_rgb(colors.selected, opaque),
+            selected,
+            well,
         ];
         // Hover and pressed move the fill away from its text, so neither loses contrast.
         let text_on_accent = ui_text_color(opaque, colors.accent);
@@ -280,7 +298,6 @@ impl ControlPalette {
             blend_rgb(colors.accent, away, 0.22),
         ];
         let danger = [0.12, 0.2, 0.28].map(|amount| blend_rgb(background, colors.error, amount));
-        let surface = composite_rgb(colors.surface, opaque);
         let popup_backdrops = [
             surface,
             composite_rgb(colors.surface_hover, surface),
@@ -293,7 +310,8 @@ impl ControlPalette {
             soft_text: ui_text_color_for(colors.foreground, &soft),
             ghost_hover: colors.surface_hover,
             ghost_pressed,
-            selected: colors.selected,
+            selected,
+            well,
             ghost_text: ui_text_color_for(colors.foreground, &ghost_backdrops),
             quiet_text: ui_text_color_for(colors.muted, &ghost_backdrops),
             primary,
@@ -381,32 +399,26 @@ pub(super) fn install_colors(colors: ThemeColors, cx: &mut App) {
 /// How tall a control is, and where it goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ControlSize {
-    /// 20 px, inside list rows, diff lines, the find bar and the tab strip.
+    /// Embedded in a text line which cannot expand.
+    Inline,
     #[default]
     Row,
-    /// 24 px, in header bars, banners and the commit box.
     Header,
 }
 
 impl ControlSize {
     pub(super) const fn height(self) -> f32 {
         match self {
-            Self::Row => HEIGHT_INLINE,
+            Self::Inline => HEIGHT_INLINE,
+            Self::Row => HEIGHT_COMPACT,
             Self::Header => HEIGHT_CONTROL,
-        }
-    }
-
-    fn kit(self) -> Size {
-        match self {
-            Self::Row => Size::XSmall,
-            Self::Header => Size::Small,
         }
     }
 
     fn text_size(self) -> f32 {
         match self {
-            Self::Row => UI_MICRO_TEXT_SIZE,
-            Self::Header => UI_SMALL_TEXT_SIZE,
+            Self::Inline => UI_MICRO_TEXT_SIZE,
+            Self::Row | Self::Header => UI_SMALL_TEXT_SIZE,
         }
     }
 }
@@ -708,6 +720,23 @@ impl IntoElement for HoverFill {
     }
 }
 
+/// Single-line fields use the same sizing and input modality as buttons.
+pub(super) fn input(field: gpui_component::input::Input) -> impl IntoElement {
+    SingleLineInput(field)
+}
+
+#[derive(IntoElement)]
+struct SingleLineInput(gpui_component::input::Input);
+
+impl RenderOnce for SingleLineInput {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        self.0
+            .with_size(Size::Small)
+            .h(ui_rems(HEIGHT_CONTROL))
+            .focus_bordered(window.last_input_was_keyboard())
+    }
+}
+
 /// A button of the editor surface. Build one with [`icon_button`] or [`text_button`].
 #[derive(IntoElement)]
 pub(super) struct Control {
@@ -722,6 +751,9 @@ pub(super) struct Control {
     disabled: Option<SharedString>,
     loading: bool,
     selected: bool,
+    keyboard_focus: bool,
+    /// When present, the group paints this option's selection behind the buttons.
+    plate: Option<Entity<SegmentPlate>>,
     /// An unselected option of a segmented switch: muted text.
     quiet: bool,
     tab_stop: bool,
@@ -766,6 +798,8 @@ impl Control {
             disabled: None,
             loading: false,
             selected: false,
+            keyboard_focus: false,
+            plate: None,
             quiet: false,
             tab_stop: true,
             menu_open: false,
@@ -781,7 +815,19 @@ impl Control {
         self
     }
 
-    /// 24 px, for header bars; controls are 20 px otherwise.
+    /// For controls which must fit a fixed line of text, such as a diff hunk.
+    pub(super) fn inline(mut self) -> Self {
+        self.size = ControlSize::Inline;
+        self
+    }
+
+    /// The surface owns arrow navigation instead of moving the window focus.
+    pub(super) fn keyboard_focus(mut self, focused: bool) -> Self {
+        self.keyboard_focus = focused;
+        self
+    }
+
+    /// Standard buttons in headers, forms and dialogs.
     pub(super) fn header(mut self) -> Self {
         self.size = ControlSize::Header;
         self
@@ -914,7 +960,9 @@ impl Control {
             return (fills, text);
         }
         // Selected holds its fill: the pointer does not change it.
-        let on = if self.variant == Variant::Ghost {
+        let on = if self.plate.is_some() {
+            CLEAR
+        } else if self.variant == Variant::Ghost {
             palette.selected
         } else {
             fills[2]
@@ -926,13 +974,22 @@ impl Control {
     fn render_at(self, tint: motion::Tint, window: &Window, cx: &mut App) -> Stateful<Div> {
         let (colors, palette) = control_theme(cx);
         let size = self.size;
+        let primary = self.variant == Variant::Primary;
+        let height = ui_rems(if primary && size == ControlSize::Header {
+            HEIGHT_ACTION
+        } else {
+            size.height()
+        });
         let mut button = Button::new("control")
-            .focus_ring(window.last_input_was_keyboard())
-            .with_size(if self.variant == Variant::Soft {
-                Size::Medium
+            .focus_ring(window.last_input_was_keyboard() && !self.keyboard_focus)
+            .with_size(if size == ControlSize::Inline {
+                Size::XSmall
             } else {
-                size.kit()
+                Size::Small
             })
+            .h(height)
+            .when(self.label.is_none(), |b| b.w(height).px_0())
+            .rounded(ui_rems(RADIUS_CONTROL).to_pixels(window.rem_size()))
             .tab_stop(self.tab_stop)
             .selected(self.selected)
             .disabled(self.disabled.is_some())
@@ -959,6 +1016,12 @@ impl Control {
                 )
                 .bg(fill)
                 .when(outline, |button| button.border_1())
+                .when(
+                    self.variant != Variant::Ghost
+                        && size != ControlSize::Inline
+                        && tint.press < 0.5,
+                    |button| button.shadow_xs(),
+                )
         } else {
             match self.variant {
                 Variant::Ghost => button.custom(
@@ -986,21 +1049,25 @@ impl Control {
         }
         if let Some(label) = &self.label {
             let text_size = ui_rems(size.text_size());
-            let primary = self.variant == Variant::Primary;
             let accessible = match &self.trailing {
                 Some((_, trailing)) => SharedString::from(format!("{label} {trailing}")),
                 None => label.clone(),
             };
             button = button
                 .accessibility_label(accessible)
-                .when(size == ControlSize::Row, |button| button.px_2())
+                .px(ui_rems(match size {
+                    ControlSize::Inline => 6.,
+                    ControlSize::Row => 10.,
+                    ControlSize::Header if primary => 15.,
+                    ControlSize::Header => 12.,
+                }))
                 .child(
                     div()
                         .min_w_0()
                         .overflow_hidden()
                         .text_ellipsis()
                         .text_size(text_size)
-                        .when(primary, |label| label.font_weight(FontWeight::MEDIUM))
+                        .font_weight(FontWeight::MEDIUM)
                         .child(label.clone()),
                 )
                 .when_some(self.trailing, |button, (icon, trailing)| {
@@ -1042,7 +1109,21 @@ impl Control {
             })
             .flex()
             .items_center()
+            .relative()
             .child(button)
+            .when_some(self.plate, |wrapper, plate| {
+                wrapper.child(
+                    canvas(
+                        move |bounds, _, cx| plate.read(cx).target.set(bounds),
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
+            .when(self.keyboard_focus, |wrapper| {
+                wrapper.child(keyboard_outline(RADIUS_CONTROL, cx))
+            })
             .when_some(title, |wrapper, title| {
                 wrapper
                     .tooltip_show_delay(tooltip_delay())
@@ -1051,9 +1132,9 @@ impl Control {
     }
 }
 
-/// A switch between options in one bordered strip: `options` are controls (from
-/// [`text_button`] or [`icon_button`]), the current one [`Control::selected`]. 24 px
-/// tall, the header size, around 20 px options. Narrower than its options, it narrows
+/// A switch between options in one recessed strip: `options` are controls (from
+/// [`text_button`] or [`icon_button`]), the current one [`Control::selected`].
+/// Narrower than its options, it narrows
 /// to its container, cutting their labels, instead of running past it.
 pub(super) fn segmented(
     id: impl Into<ElementId>,
@@ -1071,29 +1152,111 @@ pub(super) struct Segmented {
     options: Vec<Control>,
 }
 
+/// Measure the selected button in prepaint, then draw a single plate before
+/// any labels. Coordinates relative to the track keep scrolling instantaneous.
+#[derive(Default)]
+struct SegmentPlate {
+    target: Cell<Bounds<Pixels>>,
+    slide: Cell<Option<Slide>>,
+}
+
+#[derive(Clone, Copy)]
+struct Slide {
+    index: usize,
+    left: motion::Tween,
+    width: motion::Tween,
+}
+
+impl Slide {
+    fn at(index: usize, left: f32, width: f32) -> Self {
+        let tween = |v| motion::Tween::new(v, motion::layout(), motion::ease_out_cubic);
+        Self {
+            index,
+            left: tween(left),
+            width: tween(width),
+        }
+    }
+
+    fn move_to(&mut self, index: usize, left: f32, width: f32, now: Instant, reduced: bool) {
+        if reduced
+            || (self.index == index && (self.left.target() != left || self.width.target() != width))
+        {
+            *self = Self::at(index, left, width);
+        } else if self.index != index {
+            self.index = index;
+            self.left
+                .start_at(self.left.value_at(now), left, now, false);
+            self.width
+                .start_at(self.width.value_at(now), width, now, false);
+        }
+    }
+}
+
 impl RenderOnce for Segmented {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (colors, _) = control_theme(cx);
-        div()
-            .id(self.id)
-            .flex_none()
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (colors, palette) = control_theme(cx);
+        let mut track = div()
+            .id(self.id.clone())
+            .relative()
             .min_w_0()
             .max_w_full()
             .flex()
             .items_center()
-            .h(ui_rems(ControlSize::Header.height()))
-            .p(px(1.0))
-            .gap(px(1.0))
-            .rounded(ui_rems(RADIUS_CONTROL))
-            .border_1()
-            .border_color(color(colors.border))
-            .children(self.options.into_iter().map(|mut option| {
-                option.variant = Variant::Ghost;
-                option.size = ControlSize::Row;
-                option.quiet = !option.selected;
-                option.shrink = true;
-                option
-            }))
+            .h(ui_rems(HEIGHT_SEGMENTED))
+            .p(ui_rems(3.))
+            .gap(ui_rems(2.))
+            .rounded(ui_rems(RADIUS_CONTROL + 3.))
+            .bg(color(palette.well));
+        if let Some(index) = self.options.iter().position(|o| o.selected) {
+            let plate = window.use_keyed_state(child_id(&self.id, "plate"), cx, |_, _| {
+                SegmentPlate::default()
+            });
+            self.options[index].plate = Some(plate.clone());
+            track = track.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        let plate = plate.read(cx);
+                        let mut target = plate.target.get();
+                        let left = f32::from(target.left() - bounds.left());
+                        let width = f32::from(target.size.width);
+                        let now = Instant::now();
+                        let mut slide = plate
+                            .slide
+                            .get()
+                            .unwrap_or_else(|| Slide::at(index, left, width));
+                        slide.move_to(index, left, width, now, motion::reduced());
+                        plate.slide.set(Some(slide));
+                        if !slide.left.finished(now) || !slide.width.finished(now) {
+                            window.request_animation_frame();
+                        }
+                        target.origin.x = bounds.left() + px(slide.left.value_at(now));
+                        target.size.width = px(slide.width.value_at(now));
+                        let radius = ui_rems(RADIUS_CONTROL).to_pixels(window.rem_size());
+                        window.paint_drop_shadows(
+                            target,
+                            radius.into(),
+                            &[plate_shadow(colors.is_dark())],
+                        );
+                        window.paint_quad(
+                            gpui::fill(target, color(palette.selected))
+                                .corner_radii(radius)
+                                .border_widths(px(1.))
+                                .border_color(color(colors.foreground).opacity(0.09)),
+                        );
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+        track.children(self.options.into_iter().map(|mut option| {
+            option.variant = Variant::Ghost;
+            option.size = ControlSize::Row;
+            option.quiet = !option.selected;
+            option.shrink = true;
+            option
+        }))
     }
 }
 
@@ -1174,9 +1337,10 @@ impl RenderOnce for CheckControl {
             .focus_ring(window.last_input_was_keyboard())
             .label(self.label)
             .checked(self.checked)
-            .with_size(Size::XSmall)
+            .with_size(Size::Medium)
             .disabled(self.disabled.is_some())
-            .text_size(ui_rems(self.size.text_size()));
+            .text_size(ui_rems(self.size.text_size()))
+            .font_weight(FontWeight::MEDIUM);
         if let Some(on_toggle) = self.on_toggle {
             check = check.on_click(move |checked, window, cx| {
                 cx.stop_propagation();
@@ -1212,7 +1376,7 @@ pub(super) struct SwitchControl {
     on_toggle: Option<SwitchHandler>,
 }
 
-/// An on/off switch on Kit's base switch, on when `checked`: 28 × 16 px, the accent
+/// An on/off switch on Kit's base switch, on when `checked`: the accent
 /// when on. Its knob slides and its track fades over [`motion::PRESS`]'s time. It has
 /// no text of its own; the row beside it says what it turns on.
 pub(super) fn switch(id: impl Into<ElementId>, checked: bool) -> SwitchControl {
@@ -1250,7 +1414,7 @@ impl SwitchControl {
 }
 
 /// The switch's knob travel: the track's width less the knob and its insets.
-const SWITCH_TRAVEL: f32 = 28.0 - 12.0 - 2.0 * 2.0;
+const SWITCH_TRAVEL: f32 = SWITCH_WIDTH - SWITCH_HEIGHT;
 
 /// A switch `level` of the way on (0 off, 1 on): its track color between `off` and
 /// `on` (packed) and how far its knob has travelled from the left.
@@ -1276,9 +1440,14 @@ impl RenderOnce for SwitchControl {
                 Reveal::at(checked, motion::PRESS)
             })
             .update(cx, |knob, _| knob.frame(checked, window));
-        let off = blend_rgb(colors.background, colors.foreground, 0.3);
+        let off = blend_rgb(colors.background, colors.foreground, 0.37);
         let (track, travel) = switch_face(level, off, palette.primary[0]);
-        let radius = px(16.0);
+        let thumb = motion::fade_rgb(
+            ui_text_color(colors.foreground, off),
+            palette.primary_text,
+            level,
+        );
+        let radius = ui_rems(SWITCH_HEIGHT);
         let mut control = gpui_base::Switch::new(child_id(&self.id, "switch"))
             .checked(checked)
             .track_focus(&focus)
@@ -1287,24 +1456,28 @@ impl RenderOnce for SwitchControl {
             .child(
                 gpui_base::SwitchTrack::new(child_id(&self.id, "track"))
                     .checked(checked)
-                    .w(px(28.0))
-                    .h(px(16.0))
+                    .w(ui_rems(SWITCH_WIDTH))
+                    .h(ui_rems(SWITCH_HEIGHT))
                     .flex_shrink_0()
                     .rounded(radius)
                     .flex()
                     .items_center()
-                    // A transparent 1 px border the focus ring tints, then 1 px of room.
                     .border_1()
                     .border_color(gpui::transparent_black())
-                    .p(px(1.0))
+                    .justify_start()
+                    .pl(
+                        ui_rems((SWITCH_HEIGHT - SWITCH_THUMB) / 2.).to_pixels(window.rem_size())
+                            - px(1.),
+                    )
                     .bg(color(track))
                     .when(focused, |track| track.focus_ring_style(window, cx))
                     .child(
                         gpui_base::SwitchThumb::new(checked)
                             .rounded(radius)
-                            .size(px(12.0))
-                            .left(px(travel))
-                            .bg(color(palette.primary_text)),
+                            .size(ui_rems(SWITCH_THUMB))
+                            .left(ui_rems(travel))
+                            .shadow_xs()
+                            .bg(color(thumb)),
                     ),
             );
         if let Some(label) = self.label {
@@ -3119,7 +3292,9 @@ impl RenderOnce for Select {
                     trigger.flex_none().max_w(ui_rems(POPUP_MAX_WIDTH))
                 })
                 .h(ui_rems(ControlSize::Header.height()))
-                .px_2()
+                .px_2p5()
+                .font_weight(FontWeight::MEDIUM)
+                .shadow_xs()
                 .flex()
                 .items_center()
                 .gap_1p5()
@@ -3677,7 +3852,14 @@ fn fill_menu(
                     label.clone(),
                     window,
                     cx,
-                    move |menu, window, cx| fill_menu(menu, &entries, window, cx),
+                    move |menu, window, cx| {
+                        // Leave room for the parent menu and keep long lists inside
+                        // the viewport. Kit scrolls the highlighted row into view.
+                        let room = window.bounds().size.width - px(220.);
+                        fill_menu(menu, &entries, window, cx)
+                            .max_w(room.clamp(px(176.), px(POPUP_MAX_WIDTH)))
+                            .scrollable(true)
+                    },
                 )
             }
         };
@@ -3936,14 +4118,16 @@ pub(super) fn overlay_shadow(dark: bool) -> Vec<gpui::BoxShadow> {
 
 /// Tight lifted shadow for selected plates (active tab pill, active sidebar thread card).
 pub(super) fn selected_shadow(dark: bool) -> Vec<gpui::BoxShadow> {
-    vec![
-        gpui::BoxShadow::new(
-            px(0.0),
-            px(1.0),
-            gpui::hsla(0.0, 0.0, 0.0, if dark { 0.45 } else { 0.08 }),
-        )
-        .blur_radius(px(3.0)),
-    ]
+    vec![plate_shadow(dark)]
+}
+
+fn plate_shadow(dark: bool) -> gpui::BoxShadow {
+    gpui::BoxShadow::new(
+        px(0.0),
+        px(1.0),
+        gpui::hsla(0.0, 0.0, 0.0, if dark { 0.45 } else { 0.08 }),
+    )
+    .blur_radius(px(3.0))
 }
 
 /// The surface of a menu drawn with Compi rows, as Kit draws its popup menu: the
@@ -4243,6 +4427,27 @@ mod tests {
                 "{path} is not bundled"
             );
         }
+    }
+
+    #[test]
+    fn segment_reversal_starts_at_the_visible_plate_and_layout_changes_snap() {
+        let now = Instant::now();
+        let mut slide = Slide::at(0, 3., 48.);
+        slide.move_to(1, 53., 112., now, false);
+        let mid = now + motion::layout() / 2;
+        let visible = (slide.left.value_at(mid), slide.width.value_at(mid));
+        slide.move_to(0, 3., 48., mid, false);
+        assert_eq!(
+            (slide.left.value_at(mid), slide.width.value_at(mid)),
+            visible
+        );
+        slide.move_to(0, 3., 40., mid, false);
+        assert_eq!(slide.width.value_at(mid), 40.);
+        slide.move_to(1, 45., 84., mid, true);
+        assert_eq!(
+            (slide.left.value_at(mid), slide.width.value_at(mid)),
+            (45., 84.)
+        );
     }
 
     #[test]

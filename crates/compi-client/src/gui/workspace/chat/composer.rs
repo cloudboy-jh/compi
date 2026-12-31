@@ -216,21 +216,6 @@ enum Found {
     Failed(String),
 }
 
-/// The answers being given to an open question, by field.
-pub(super) struct QuestionForm {
-    id: u64,
-    fields: Vec<FieldForm>,
-}
-
-struct FieldForm {
-    /// The choice values picked.
-    picked: Vec<String>,
-    /// A text field's answer, or a choice field's Other.
-    text: Option<Entity<InputState>>,
-    /// A choice field's Other chip is picked, showing its text field.
-    other: bool,
-}
-
 /// What the text before the cursor asks to complete.
 #[derive(Debug, PartialEq, Eq)]
 enum Wanted<'a> {
@@ -268,9 +253,7 @@ fn wanted(text: &str, cursor: usize) -> Option<Wanted<'_>> {
     (starts_word && !query.contains(char::is_whitespace)).then_some(Wanted::File { at, query })
 }
 
-/// A `/` command Compi runs itself, whatever the harness. `/new`, `/resume` and
-/// `/sessions` give way to a harness command of the same name; the rest are always
-/// Compi's (`always_compi`), and a harness command of their name is not listed.
+/// A `/` command Compi runs itself. Only `/new` yields to a harness command of the same name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CompiCommand {
     New,
@@ -311,7 +294,7 @@ impl CompiCommand {
     fn hint(self) -> Option<&'static str> {
         match self {
             Self::New | Self::Model | Self::Providers | Self::Update => None,
-            Self::Resume | Self::Sessions => Some("[title or id]"),
+            Self::Resume | Self::Sessions => Some("[title, branch or ID]"),
             Self::Login | Self::Logout => Some("[provider]"),
         }
     }
@@ -319,8 +302,8 @@ impl CompiCommand {
     fn description(self) -> &'static str {
         match self {
             Self::New => "Start a new session",
-            Self::Resume => "Pick an earlier session in this project to continue",
-            Self::Sessions => "List the sessions in this project",
+            Self::Resume => "Resume a session, this project first",
+            Self::Sessions => "Search sessions across all projects",
             Self::Model => "Pick the model and thinking level",
             Self::Providers => "See the model providers and accounts this agent uses",
             Self::Login => "Sign in to a model provider",
@@ -329,19 +312,23 @@ impl CompiCommand {
         }
     }
 
-    /// Picking it in the `/` list runs it at once: it takes nothing more (`/model`,
-    /// `/providers`), or lists what it takes (`/login`, `/logout`).
+    /// Picking a command that opens its own search runs it immediately.
     fn runs_when_picked(self) -> bool {
         matches!(
             self,
-            Self::Model | Self::Providers | Self::Login | Self::Logout
+            Self::Model
+                | Self::Providers
+                | Self::Login
+                | Self::Logout
+                | Self::Resume
+                | Self::Sessions
         )
     }
 
     /// Compi's own whatever the harness offers: what the harness's command of the same
     /// name does needs its own window (`/login`), or Compi's does more (`/model`).
     fn always_compi(self) -> bool {
-        !matches!(self, Self::New | Self::Resume | Self::Sessions)
+        !matches!(self, Self::New)
     }
 
     /// Whether the harness offers a command of this name that replaces Compi's.
@@ -457,25 +444,6 @@ pub(super) fn cost_label(cost: f64, currency: Option<&str>) -> String {
         None | Some("USD") => format!("${cost:.2}"),
         Some(currency) => format!("{cost:.2} {currency}"),
     }
-}
-
-/// A question's message without the lines that repeat a field's title, which shows over
-/// its field instead (an HTML form's legend is both).
-fn question_heading(question: &ChatQuestion) -> String {
-    question
-        .message
-        .lines()
-        .filter(|line| {
-            let line = line.trim();
-            !question
-                .fields
-                .iter()
-                .any(|field| field.title.trim() == line)
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_owned()
 }
 
 impl Completion {
@@ -816,159 +784,6 @@ impl CompiApp {
         true
     }
 
-    /// Builds the form of the question chat `chat` asks, once per question.
-    pub(super) fn prepare_chat_question(
-        &mut self,
-        chat: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(model) = self.chat.chats.get_mut(chat) else {
-            return;
-        };
-        let Some(question) = model
-            .state
-            .as_ref()
-            .and_then(|state| state.question.clone())
-        else {
-            model.question = None;
-            return;
-        };
-        if model
-            .question
-            .as_ref()
-            .is_some_and(|form| form.id == question.id)
-        {
-            return;
-        }
-        let fields = question
-            .fields
-            .iter()
-            .map(|field| FieldForm {
-                picked: Vec::new(),
-                text: (field.choices.is_empty() || field.other).then(|| {
-                    let placeholder = if field.choices.is_empty() {
-                        "Answer"
-                    } else {
-                        "Your answer"
-                    };
-                    cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
-                }),
-                other: false,
-            })
-            .collect();
-        model.question = Some(QuestionForm {
-            id: question.id,
-            fields,
-        });
-    }
-
-    /// Picks or unpicks `value` of field `field` of the open question.
-    fn pick_chat_choice(&mut self, chat: &str, field: usize, value: String) {
-        let Some(model) = self.chat.chats.get_mut(chat) else {
-            return;
-        };
-        let multi = model
-            .state
-            .as_ref()
-            .and_then(|state| state.question.as_ref()?.fields.get(field))
-            .is_some_and(|field| field.multi);
-        let Some(form) = model
-            .question
-            .as_mut()
-            .and_then(|form| form.fields.get_mut(field))
-        else {
-            return;
-        };
-        if let Some(index) = form.picked.iter().position(|picked| *picked == value) {
-            form.picked.remove(index);
-        } else if multi {
-            form.picked.push(value);
-        } else {
-            form.picked = vec![value];
-            form.other = false;
-        }
-    }
-
-    /// Picks or unpicks the Other chip of field `field`: picked, its text field shows and
-    /// takes the keyboard; one-choice fields drop their picked choice.
-    fn pick_chat_other(&mut self, chat: &str, field: usize, window: &mut Window, cx: &mut App) {
-        let Some(model) = self.chat.chats.get_mut(chat) else {
-            return;
-        };
-        let multi = model
-            .state
-            .as_ref()
-            .and_then(|state| state.question.as_ref()?.fields.get(field))
-            .is_some_and(|field| field.multi);
-        let Some(form) = model
-            .question
-            .as_mut()
-            .and_then(|form| form.fields.get_mut(field))
-        else {
-            return;
-        };
-        form.other = !form.other;
-        if form.other {
-            if !multi {
-                form.picked.clear();
-            }
-            if let Some(text) = &form.text {
-                text.update(cx, |state, cx| state.focus(window, cx));
-            }
-        }
-    }
-
-    /// The open question's answers, or why it cannot be answered yet. Typed text replaces
-    /// a field's choice.
-    fn chat_question_answers(
-        question: &ChatQuestion,
-        form: &QuestionForm,
-        cx: &App,
-    ) -> Result<ChatAnswers, String> {
-        let mut answers = ChatAnswers::new();
-        for (field, answer) in question.fields.iter().zip(&form.fields) {
-            // A choice field's text counts only while its Other chip is picked.
-            let text = answer
-                .text
-                .as_ref()
-                .filter(|_| field.choices.is_empty() || answer.other)
-                .map(|text| text.read(cx).value().trim().to_owned())
-                .filter(|text| !text.is_empty());
-            if let Some(text) = text {
-                answers.insert(field.key.clone(), ChatAnswer::Text { text });
-            } else if !answer.picked.is_empty() {
-                answers.insert(
-                    field.key.clone(),
-                    ChatAnswer::Choices {
-                        values: answer.picked.clone(),
-                    },
-                );
-            } else if field.required {
-                return Err(format!("Answer “{}” first", field.title));
-            }
-        }
-        Ok(answers)
-    }
-
-    fn submit_chat_question(&mut self, chat: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(model) = self.chat.chats.get(chat) else {
-            return;
-        };
-        let (Some(question), Some(form)) = (
-            model
-                .state
-                .as_ref()
-                .and_then(|state| state.question.as_ref()),
-            model.question.as_ref(),
-        ) else {
-            return;
-        };
-        if let Ok(answers) = Self::chat_question_answers(question, form, cx) {
-            self.answer_chat_question(chat, Some(answers), window, cx);
-        }
-    }
-
     /// Under the transcript: notices, what waits on the reader, the turn's status line,
     /// the queue, the composer and its row, then where the chat works; a `draft` names
     /// that in its header instead, and a failed harness shows here, as a draft has no
@@ -983,6 +798,11 @@ impl CompiApp {
         let colors = *self.colors();
         let state = model.state.as_ref();
         let transcript = state.is_some_and(|state| !state.entries.is_empty());
+        let question = state
+            .and_then(|state| state.question.as_ref())
+            .zip(model.question.as_ref())
+            .filter(|(question, form)| question.id == form.id);
+        let answering = question.is_some_and(|(_, form)| !form.hidden);
         let status = state.map(|state| &state.status);
         let failed = match status {
             Some(ChatStatus::Failed { message }) if transcript || draft => Some(message.clone()),
@@ -1019,7 +839,12 @@ impl CompiApp {
             find_match: None,
         };
         div()
+            .id(chat_element_id("chat-footer", &chat.id))
             .flex_none()
+            .when(answering && !draft, |footer| {
+                // Keep the actions reachable even under an open task list in a short split.
+                footer.max_h(gpui::relative(0.84)).overflow_y_scroll()
+            })
             .px_3()
             .pt_1()
             .pb_2()
@@ -1064,35 +889,34 @@ impl CompiApp {
                 ))
             })
             .when_some(
-                state
-                    .and_then(|state| state.question.as_ref())
-                    .zip(model.question.as_ref()),
-                |footer, (question, form)| {
-                    let card = self.render_chat_question(chat, question, form, cx);
-                    footer.child(reveal_overlay(
-                        chat_keyed_element_id("chat-question-in", &chat.id, question.id),
-                        card,
-                    ))
-                },
-            )
-            .when_some(
                 state.filter(|state| !state.queued.is_empty()),
                 |footer, state| {
                     let editing = model.editing.as_ref().map(|edit| edit.id);
                     footer.child(self.render_chat_queue(chat, state, editing, cx))
                 },
             )
-            .when_some(model.recall_popup.as_ref(), |footer, recall| {
-                let card = self.render_chat_recall(chat, model, recall, cx);
-                footer.child(reveal_overlay(
-                    chat_element_id("chat-recall-in", &chat.id),
-                    card,
-                ))
+            .when_some(
+                model.recall_popup.as_ref().filter(|_| !answering),
+                |footer, recall| {
+                    let card = self.render_chat_recall(chat, model, recall, cx);
+                    footer.child(reveal_overlay(
+                        chat_element_id("chat-recall-in", &chat.id),
+                        card,
+                    ))
+                },
+            )
+            .when_some(state, |footer, state| {
+                let prompt = question
+                    .map(|(question, form)| self.render_chat_question(chat, question, form, cx));
+                if !answering && !draft && transcript {
+                    footer.child(self.render_chat_status(chat, model, state, prompt, cx))
+                } else {
+                    footer.children(prompt)
+                }
             })
-            .when_some(state.filter(|_| !draft && transcript), |footer, state| {
-                footer.child(self.render_chat_status(chat, model, state, cx))
+            .when(!answering, |footer| {
+                footer.child(self.render_chat_card(chat, model, &frame, draft, cx))
             })
-            .child(self.render_chat_card(chat, model, &frame, draft, cx))
             .into_any_element()
     }
 
@@ -1238,140 +1062,6 @@ impl CompiApp {
             .into_any_element()
     }
 
-    /// A question the harness asks: its message, then each field in the form's order
-    /// under its title (shown once, not repeated by the message): a row of choices (one or
-    /// several) with an Other chip that opens a text field where the harness takes one, a
-    /// text field for a field without choices, then Submit and Skip. Choices wrap onto
-    /// more lines and a long one ends in "…" where the pane is narrow.
-    fn render_chat_question(
-        &self,
-        chat: &ChatContent,
-        question: &ChatQuestion,
-        form: &QuestionForm,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let colors = *self.colors();
-        let refusal = Self::chat_question_answers(question, form, cx).err();
-        let heading = question_heading(question);
-        let fields =
-            question
-                .fields
-                .iter()
-                .zip(&form.fields)
-                .enumerate()
-                .map(|(index, (field, answer))| {
-                    let other = field.other && !field.choices.is_empty();
-                    let choices = field
-                        .choices
-                        .iter()
-                        .enumerate()
-                        .map(|(choice_index, choice)| {
-                            let (id, value) = (chat.id.clone(), choice.value.clone());
-                            text_button(
-                                ("chat-choice", index * 1000 + choice_index),
-                                choice.name.clone(),
-                            )
-                            .shrink()
-                            .selected(answer.picked.contains(&choice.value))
-                            .when_some(choice.description.clone(), |button, description| {
-                                button.detail(description)
-                            })
-                            .on_click(cx.listener(
-                                move |this, _: &ClickEvent, _, cx| {
-                                    this.pick_chat_choice(&id, index, value.clone());
-                                    cx.notify();
-                                },
-                            ))
-                        })
-                        .chain(other.then(|| {
-                            let id = chat.id.clone();
-                            text_button(("chat-choice", index * 1000 + 999), "Other")
-                                .selected(answer.other)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    this.pick_chat_other(&id, index, window, cx);
-                                    cx.notify();
-                                }))
-                        }));
-                    let text = answer
-                        .text
-                        .as_ref()
-                        .filter(|_| field.choices.is_empty() || answer.other);
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .when(!field.title.is_empty(), |column| {
-                            column.child(
-                                div()
-                                    .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                                    .child(field.title.clone()),
-                            )
-                        })
-                        .when(!field.choices.is_empty(), |column| {
-                            column.child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_1()
-                                    .children(choices),
-                            )
-                        })
-                        .when_some(text, |column, text| {
-                            column.child(Input::new(text).appearance(true))
-                        })
-                });
-        let (submit_id, skip_id) = (chat.id.clone(), chat.id.clone());
-        div()
-            .w_full()
-            .max_w(ui_rems(rows::CARD_MAX_WIDTH))
-            .min_w_0()
-            .px_3()
-            .py_2p5()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .rounded(ui_rems(RADIUS_CARD))
-            .bg(color(colors.surface))
-            .when(!heading.is_empty(), |card| {
-                card.child(
-                    div()
-                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(heading),
-                )
-            })
-            .children(fields)
-            .child(
-                div()
-                    .pt_0p5()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        text_button("chat-question-submit", "Submit")
-                            .primary()
-                            .header()
-                            .disabled_because(refusal)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.submit_chat_question(&submit_id, window, cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        text_button("chat-question-skip", "Skip")
-                            .ghost()
-                            .header()
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.answer_chat_question(&skip_id, None, window, cx);
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .into_any_element()
-    }
-
     /// The composer: one card holding the attached files, the draft (with the harness's
     /// mark and hints while it is empty), and a row of attach, the harness's settings,
     /// usage and Send or Stop; the completion list opens over it. A click anywhere on the
@@ -1501,9 +1191,7 @@ impl CompiApp {
                         let input = Textarea::new(&model.composer)
                             .appearance(false)
                             .font_weight(FontWeight::NORMAL);
-                        #[cfg(target_os = "macos")]
-                        let input = composer_field::ComposerField(model.composer.clone(), input);
-                        input
+                        composer_field::ComposerField(model.composer.clone(), input)
                     })
                     .when(empty, |draft| {
                         // The hint ends in "…" where the card is too narrow for it.
@@ -2323,6 +2011,7 @@ impl CompiApp {
         if model.requests > 0 {
             return;
         }
+        model.show_composer();
         model.end_queued_edit(window, cx);
         let draft = model.composer.read(cx).value();
         model.editing = Some(QueuedEdit {
@@ -2529,25 +2218,26 @@ mod tests {
     }
 
     #[test]
-    fn a_harness_command_replaces_compis_of_the_same_name() {
-        let resume = ChatCommand {
-            name: "Resume".into(),
+    fn session_commands_always_open_the_picker_with_the_query() {
+        let harness = ["/Resume", "sessions", "new"].map(|name| ChatCommand {
+            name: name.into(),
             description: String::new(),
             hint: None,
-        };
-        assert_eq!(
-            compi_command("/resume fix login", &[]),
-            Some((CompiCommand::Resume, "fix login"))
-        );
+        });
+        for command in [CompiCommand::Resume, CompiCommand::Sessions] {
+            let prompt = format!("/{} fix login", command.name());
+            assert_eq!(
+                compi_command(&prompt, &harness),
+                Some((command, "fix login"))
+            );
+            let listed = matching_commands(&harness, command.name());
+            assert!(
+                matches!(listed.as_slice(), [ListedCommand::Compi(c)] if *c == command && c.runs_when_picked())
+            );
+        }
+        assert_eq!(compi_command("/new", &harness), None);
         assert_eq!(compi_command("/new", &[]), Some((CompiCommand::New, "")));
         assert_eq!(compi_command("/newer", &[]), None);
-        assert_eq!(
-            compi_command("/resume", std::slice::from_ref(&resume)),
-            None
-        );
-        let listed = matching_commands(std::slice::from_ref(&resume), "res");
-        assert_eq!(listed.len(), 1);
-        assert!(matches!(listed[0], ListedCommand::Harness(_)));
     }
 
     #[test]

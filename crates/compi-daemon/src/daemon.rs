@@ -825,10 +825,9 @@ fn handle_connection(
     let ClientMessage::Hello { protocol_version } = hello.message else {
         unreachable!()
     };
-    // 50 can read metadata; 51 adds checked follow-ups. Neither can launch
-    // configured threads or use the new status response.
+    // 50 can read metadata, 51 adds checked follow-ups, 52 adds thread orchestration.
     let compatible = protocol_version == PROTOCOL_VERSION
-        || (matches!(protocol_version, 50 | 51) && PROTOCOL_VERSION == 52);
+        || (matches!(protocol_version, 50..=52) && PROTOCOL_VERSION == 53);
     if !compatible {
         send_error_sync(
             &sink,
@@ -1244,8 +1243,27 @@ fn handle_connection(
                     )?,
                     Err(error) => send_actor_error(&sink, request_id, &error),
                 },
-                ClientMessage::ExportThread { chat } => {
-                    match crate::chat::hub().export_thread(&chat) {
+                request @ (ClientMessage::ExportThread { .. }
+                | ClientMessage::ExportChatSession { .. }) => {
+                    let result = match request {
+                        ClientMessage::ExportThread { chat } => {
+                            crate::chat::hub().export_thread(&chat)
+                        }
+                        ClientMessage::ExportChatSession { chat, session } => {
+                            if protocol_version < 53 {
+                                send_error(
+                                    &sink,
+                                    Some(request_id),
+                                    ErrorCode::IncompatibleProtocol,
+                                    "agent session export requires protocol 53",
+                                );
+                                continue;
+                            }
+                            crate::chat::hub().export_session(&chat, session)
+                        }
+                        _ => unreachable!(),
+                    };
+                    match result {
                         Ok(export) => sink.send_control(&ServerControl {
                             request_id: Some(request_id),
                             message: ServerMessage::ThreadExported { export },

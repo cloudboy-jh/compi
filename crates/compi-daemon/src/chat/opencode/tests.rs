@@ -594,6 +594,146 @@ fn a_chat_with_a_session_resumes_it_with_compi_s_rules_and_replays_its_messages(
 }
 
 #[test]
+fn classic_export_walks_backwards_but_keeps_prompts_and_replies_in_order() {
+    let entries = export_messages(Dialect::V1, "ses_old", |path| match path {
+        "/session/ses_old/message?limit=200" => Ok((
+            json!([
+                { "info": { "role": "assistant" }, "parts": [
+                    { "type": "text", "text": "Checking." },
+                    { "type": "reasoning", "text": "not public" },
+                    { "type": "tool", "tool": "bash", "state": { "status": "error",
+                        "input": { "command": "ls" }, "error": "private output" } },
+                    { "type": "text", "ignored": true, "text": "ignore me" },
+                    { "type": "text", "text": "No files." }
+                ] }
+            ]),
+            Some("older/+1".into()),
+        )),
+        "/session/ses_old/message?limit=200&before=older%2F%2B1" => Ok((
+            json!([
+                { "info": { "role": "user" }, "parts": [
+                    { "type": "text", "text": "Please" },
+                    { "type": "text", "synthetic": true, "text": "provider context" },
+                    { "type": "text", "text": "list all files" },
+                    { "type": "file", "mime": "image/png", "filename": "screen.png" }
+                ] }
+            ]),
+            None,
+        )),
+        _ => panic!("unexpected message request: {path}"),
+    })
+    .unwrap();
+    assert!(matches!(entries.as_slice(), [
+        ChatEntry::User { text, images, .. },
+        ChatEntry::Agent { text: before },
+        ChatEntry::Tool(call),
+        ChatEntry::Agent { text: after },
+    ] if text == "Please\nlist all files" && images == &["screen.png"]
+        && before == "Checking." && after == "No files."
+        && call.name.as_deref() == Some("bash") && call.title == "ls"
+        && call.status == ChatToolStatus::Failed && call.output.is_none()));
+}
+
+#[test]
+fn v2_export_follows_the_cursor_without_order_and_keeps_the_full_text() {
+    let reply = "a long answer\n".repeat(2000);
+    let entries = export_messages(Dialect::V2, "ses_old", |path| {
+        let page = match path {
+            "/api/session/ses_old/message?order=asc&limit=200" => json!({
+                "data": [{ "type": "user", "text": "show me", "files": [{"name":"plot.png"}] }],
+                "cursor": { "next": "next/1" }
+            }),
+            "/api/session/ses_old/message?cursor=next%2F1&limit=200" => json!({
+                "data": [{ "type": "assistant", "content": [
+                    { "type": "reasoning", "text": "not public" },
+                    { "type": "tool", "name": "read", "state": {
+                        "input": {"filePath":"a.txt"}, "status":"completed",
+                        "content": [{"type":"text","text":"private result"}]
+                    } },
+                    { "type": "text", "text": reply }
+                ] }],
+                "cursor": { "next": "end" }
+            }),
+            "/api/session/ses_old/message?cursor=end&limit=200" => {
+                json!({"data": [], "cursor": {}})
+            }
+            _ => panic!("unexpected message request: {path}"),
+        };
+        Ok((page, None))
+    })
+    .unwrap();
+    assert!(matches!(entries.as_slice(), [
+        ChatEntry::User { text, images, .. },
+        ChatEntry::Tool(call),
+        ChatEntry::Agent { text: answer },
+    ] if text == "show me" && images == &["plot.png"] && answer == &reply
+        && call.name.as_deref() == Some("read") && call.title.contains("a.txt")
+        && call.output.is_none()));
+}
+
+#[test]
+fn export_does_not_return_partial_history_on_a_bad_second_page() {
+    for second in [
+        Err("session disappeared".to_owned()),
+        Ok((json!({"data": null}), None)),
+        Ok((json!({"data": [], "cursor": {"next": "same"}}), None)),
+    ] {
+        let mut pages = [
+            Ok((
+                json!({
+                    "data": [{"type": "user", "text": "first page"}],
+                    "cursor": {"next": "same"}
+                }),
+                None,
+            )),
+            second,
+        ]
+        .into_iter();
+        assert!(export_messages(Dialect::V2, "ses_old", |_| pages.next().unwrap()).is_err());
+    }
+    assert!(export_messages(Dialect::V1, "../other", |_| panic!("not a session ID")).is_err());
+}
+
+#[test]
+fn global_session_pages_keep_the_original_checkouts() {
+    for (dialect, route) in [
+        (Dialect::V1, "/experimental/session?"),
+        (Dialect::V2, "/api/session?"),
+    ] {
+        let mut inner = chat(dialect, None);
+        let receiver = list_sessions(&mut inner).unwrap();
+        let first = reply(
+            &mut inner,
+            route,
+            json!({
+                "data": [{"id": "a", "directory": "/w", "time": {"created": 1, "updated": 5}}],
+                "cursor": {"next": "a/b"}
+            }),
+        );
+        assert!(!first.path.contains("directory"));
+        let second = reply(
+            &mut inner,
+            route,
+            json!({
+                "data": [{"id": "b", "location": {"directory": "/other"},
+                    "time": {"created": 1, "updated": 3}}],
+                "cursor": {}
+            }),
+        );
+        assert!(second.path.contains("cursor=a%2Fb"));
+        assert!(!second.path.contains("directory"));
+        let listed = receiver.try_recv().unwrap().unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|item| (item.id.as_str(), item.folder.as_deref()))
+                .collect::<Vec<_>>(),
+            [("a", Some("/w")), ("b", Some("/other"))]
+        );
+    }
+}
+
+#[test]
 fn listings_leave_out_sub_agents_and_sessions_never_prompted() {
     let listed = json!([
         { "id": "a", "title": "Fix the build", "directory": "/w", "time": { "created": 1, "updated": 5 } },

@@ -950,12 +950,11 @@ impl CompiApp {
             .items_center()
             .gap_2()
             .child(
-                div().flex_1().min_w_0().child(
+                div().flex_1().min_w_0().child(controls::input(
                     Input::new(&picker.path)
                         .aria_label(path_caption)
-                        .appearance(true)
                         .disabled(busy),
-                ),
+                )),
             )
             .when(picker.browse_available, |row| {
                 row.child(
@@ -1080,12 +1079,11 @@ impl CompiApp {
                                         .flex_col()
                                         .gap_1()
                                         .child(caption("Repository URL"))
-                                        .child(
+                                        .child(controls::input(
                                             Input::new(&picker.url)
                                                 .aria_label("Repository URL")
-                                                .appearance(true)
                                                 .disabled(busy),
-                                        ),
+                                        )),
                                 )
                             })
                             .child(

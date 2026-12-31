@@ -1,8 +1,8 @@
-//! Export as Markdown: the daemon writes a thread as Markdown from its own copy (no agent
-//! or model is asked), and Compi saves it in the Downloads folder under the thread's title
+//! The daemon renders a saved thread or agent transcript as Markdown without a new
+//! turn. Compi saves it in the Downloads folder under the conversation's title
 //! and date, never over another file, then says where in the window's corner.
 use super::*;
-use compi_protocol::chat::ThreadExport;
+use compi_protocol::chat::{SessionExportSource, ThreadExport};
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -74,19 +74,40 @@ fn save(folder: &Path, export: &ThreadExport) -> std::io::Result<PathBuf> {
     }
 }
 
+pub(super) enum Source {
+    Thread(String),
+    Agent {
+        chat: String,
+        session: SessionExportSource,
+    },
+}
+
 impl CompiApp {
     /// Exports thread `chat` as Markdown into the Downloads folder; the window's corner
     /// says where, or the window why not.
     pub(in crate::gui::workspace) fn export_thread(&mut self, chat: &str, cx: &mut Context<Self>) {
+        self.save_export(Source::Thread(chat.to_owned()), None, cx);
+    }
+
+    pub(super) fn save_export(
+        &mut self,
+        source: Source,
+        picker: Option<(String, gpui::EntityId)>,
+        cx: &mut Context<Self>,
+    ) {
         let target = self.target.clone();
-        let chat = chat.to_owned();
         cx.spawn(async move |this, cx| {
             let saved = cx
                 .background_executor()
                 .spawn(async move {
-                    let export =
-                        (|| -> crate::Result<_> { target.connect()?.export_thread(&chat) })()
-                            .map_err(|error| error.to_string())?;
+                    let mut client = target.connect().map_err(|error| error.to_string())?;
+                    let export = match source {
+                        Source::Thread(chat) => client.export_thread(&chat),
+                        Source::Agent { chat, session } => {
+                            client.export_chat_session(chat, session)
+                        }
+                    }
+                    .map_err(|error| error.to_string())?;
                     let folder =
                         downloads_folder().ok_or("Compi can't find your Downloads folder")?;
                     save(&folder, &export).map_err(|error| {
@@ -94,11 +115,29 @@ impl CompiApp {
                     })
                 })
                 .await;
-            this.update(cx, |this, cx| match saved {
-                Ok(path) => this.note_saved("Thread exported as Markdown".to_owned(), path, cx),
-                Err(error) => {
-                    this.global_error = Some(format!("Couldn't export the thread: {error}"));
-                    cx.notify();
+            this.update(cx, |this, cx| {
+                let sheet = picker.and_then(|(chat, id)| {
+                    this.chat
+                        .chats
+                        .get_mut(&chat)?
+                        .sessions
+                        .as_mut()
+                        .filter(|sheet| sheet.search_id() == id)
+                });
+                if let Some(sheet) = sheet {
+                    sheet.exporting = false;
+                    if let Err(error) = &saved {
+                        sheet.export_error = Some(format!("Couldn't export: {error}"));
+                        cx.notify();
+                        return;
+                    }
+                }
+                match saved {
+                    Ok(path) => this.note_saved("Thread exported as Markdown".to_owned(), path, cx),
+                    Err(error) => {
+                        this.global_error = Some(format!("Couldn't export the thread: {error}"));
+                        cx.notify();
+                    }
                 }
             })
             .ok();

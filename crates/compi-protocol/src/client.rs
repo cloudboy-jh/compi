@@ -1169,12 +1169,22 @@ impl DaemonClient {
 
     /// Thread `chat` as Markdown.
     pub fn export_thread(&mut self, chat: &str) -> Result<crate::chat::ThreadExport> {
-        match self.request_bounded(
-            ClientMessage::ExportThread {
-                chat: chat.to_owned(),
-            },
-            Duration::from_secs(15),
-        )? {
+        self.read_export(ClientMessage::ExportThread {
+            chat: chat.to_owned(),
+        })
+    }
+
+    /// Read the harness's own transcript without resuming it.
+    pub fn export_chat_session(
+        &mut self,
+        chat: String,
+        session: crate::chat::SessionExportSource,
+    ) -> Result<crate::chat::ThreadExport> {
+        self.read_export(ClientMessage::ExportChatSession { chat, session })
+    }
+
+    fn read_export(&mut self, request: ClientMessage) -> Result<crate::chat::ThreadExport> {
+        match self.request_bounded(request, Duration::from_secs(15))? {
             ServerMessage::ThreadExported { export } => Ok(export),
             message => Err(unexpected_response(message)),
         }

@@ -940,7 +940,7 @@ impl CompiApp {
             .py_2()
             .gap_1();
         if let Some(input) = &ui.notes.search {
-            panel = panel.child(Input::new(input).w_full());
+            panel = panel.child(controls::input(Input::new(input).w_full()));
         }
         panel = panel.child(
             div()

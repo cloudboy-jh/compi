@@ -277,6 +277,7 @@ mod tests {
         chat.id = "chat-1".into();
         let now = 10 * 3_600_000;
         let threads = [ThreadInfo {
+            checkout: None,
             chat,
             title: Some("Fix the build".into()),
             title_source: Some(compi_protocol::thread_metadata::TitleSource::Generated),
@@ -355,6 +356,7 @@ mod tests {
             }],
         }];
         let saved = [ThreadInfo {
+            checkout: None,
             chat: chat("thread"),
             title: Some("Release notes".into()),
             title_source: Some(compi_protocol::thread_metadata::TitleSource::User),

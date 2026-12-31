@@ -140,20 +140,29 @@ fn finish_text(inner: &mut Inner, item: &str, kind: Text, text: &str) {
     }
 }
 
+/// Live prompts already show; historical ones come from the thread. An export
+/// needs only the public conversation and the tool cards' labels and statuses.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Source {
+    Live,
+    Resume,
+    Export,
+}
+
 /// An item of the chat's thread began.
 pub(super) fn started(inner: &mut Inner, item: &Value) {
     match item["type"].as_str().unwrap_or_default() {
         "agentMessage" | "plan" | "reasoning" | "userMessage" => {}
-        "collabAgentToolCall" => collab(inner, item, false, false),
+        "collabAgentToolCall" => collab(inner, item, false, Source::Live),
         "subAgentActivity" => sub_agent_activity(inner, item),
         _ => {
-            tool_item(inner, item, false, false);
+            tool_item(inner, item, false, Source::Live);
         }
     }
 }
 
-/// An item of the chat's thread finished, or one a resumed thread replays (`replay`).
-pub(super) fn completed(inner: &mut Inner, item: &Value, replay: bool) {
+/// An item of the chat's thread finished, or one from a thread's history.
+pub(super) fn completed(inner: &mut Inner, item: &Value, source: Source) {
     let id = item["id"].as_str().unwrap_or_default();
     match item["type"].as_str().unwrap_or_default() {
         "agentMessage" | "plan" => {
@@ -165,6 +174,7 @@ pub(super) fn completed(inner: &mut Inner, item: &Value, replay: bool) {
             );
             inner.activity_ms = now_ms();
         }
+        "reasoning" if source == Source::Export => {}
         "reasoning" => {
             let parts = |key: &str| -> String {
                 item[key]
@@ -184,22 +194,22 @@ pub(super) fn completed(inner: &mut Inner, item: &Value, replay: bool) {
             };
             finish_text(inner, id, Text::Thought, &text);
         }
-        "userMessage" if replay => replay_prompt(inner, &item["content"]),
+        "userMessage" if source != Source::Live => replay_prompt(inner, &item["content"]),
         "userMessage" => {}
-        "collabAgentToolCall" => collab(inner, item, true, replay),
+        "collabAgentToolCall" => collab(inner, item, true, source),
         "subAgentActivity" => sub_agent_activity(inner, item),
         _ => {
-            tool_item(inner, item, true, replay);
+            tool_item(inner, item, true, source);
         }
     }
 }
 
 /// A resumed thread's turns, as its items finished: its prompts, replies, reasoning
 /// and calls, and how each turn ended when it did not complete.
-pub(super) fn replay(inner: &mut Inner, turns: &Value) {
+pub(super) fn replay(inner: &mut Inner, turns: &Value, source: Source) {
     for turn in turns.as_array().into_iter().flatten() {
         for item in turn["items"].as_array().into_iter().flatten() {
-            completed(inner, item, true);
+            completed(inner, item, source);
         }
         inner.end_thought();
         match turn["status"].as_str() {
@@ -270,12 +280,12 @@ fn item_status(item: &Value, interrupting: bool) -> ChatToolStatus {
 }
 
 /// A tool-like item's card, begun or finished; false for an item that is none.
-fn tool_item(inner: &mut Inner, item: &Value, ended: bool, replay: bool) -> bool {
+fn tool_item(inner: &mut Inner, item: &Value, ended: bool, source: Source) -> bool {
     let Some(id) = item["id"].as_str() else {
         return false;
     };
     let mut tool = inner.tool_call(id);
-    if !describe(&mut tool, item) {
+    if !describe(&mut tool, item, source != Source::Export) {
         return false;
     }
     let was = tool.status;
@@ -286,14 +296,16 @@ fn tool_item(inner: &mut Inner, item: &Value, ended: bool, replay: bool) -> bool
             super::AskKind::Permission { shown, .. } => shown.tool.as_deref() == Some(id),
             super::AskKind::Question { .. } => false,
         });
-        status = match (ended, replay) {
+        status = match (ended, source) {
             (false, _) if asked => ChatToolStatus::Pending,
             (false, _) => ChatToolStatus::Running,
-            (true, false) => ChatToolStatus::Completed,
-            (true, true) => ChatToolStatus::Stopped,
+            (true, Source::Live) => ChatToolStatus::Completed,
+            (true, _) => ChatToolStatus::Stopped,
         };
     }
-    if let Some(output) = output(item) {
+    if source != Source::Export
+        && let Some(output) = output(item)
+    {
         tool.output = Some(tail(output, MAX_CHAT_TOOL_OUTPUT_BYTES));
     }
     tool.status = status;
@@ -316,9 +328,9 @@ fn input_text(value: &Value) -> String {
     )
 }
 
-/// Fills in a card from a tool-like item: its name, kind, title, input, files and
-/// changes; false for an item that is no tool call.
-fn describe(tool: &mut ChatTool, item: &Value) -> bool {
+/// Fills in a card from a tool-like item. Exports and sub-agent steps need only
+/// the label, not the arguments, files or diffs.
+fn describe(tool: &mut ChatTool, item: &Value, details: bool) -> bool {
     let text = |key: &str| {
         item[key]
             .as_str()
@@ -331,8 +343,9 @@ fn describe(tool: &mut ChatTool, item: &Value) -> bool {
             item["command"].as_str().unwrap_or_default(),
             &item["commandActions"],
             &item["cwd"],
+            details,
         ),
-        "fileChange" => describe_changes(tool, &item["changes"]),
+        "fileChange" => describe_changes(tool, &item["changes"], details),
         "mcpToolCall" => {
             let (server, name) = (
                 text("server").unwrap_or("mcp"),
@@ -341,7 +354,8 @@ fn describe(tool: &mut ChatTool, item: &Value) -> bool {
             tool.name = Some(format!("mcp__{server}__{name}"));
             tool.kind = "other".into();
             tool.title = format!("{server}: {name}");
-            tool.input = (!item["arguments"].is_null()).then(|| input_text(&item["arguments"]));
+            tool.input =
+                (details && !item["arguments"].is_null()).then(|| input_text(&item["arguments"]));
         }
         "dynamicToolCall" => {
             let name = text("tool").unwrap_or("tool");
@@ -351,7 +365,8 @@ fn describe(tool: &mut ChatTool, item: &Value) -> bool {
                 Some(namespace) => format!("{namespace}: {name}"),
                 None => name.to_owned(),
             };
-            tool.input = (!item["arguments"].is_null()).then(|| input_text(&item["arguments"]));
+            tool.input =
+                (details && !item["arguments"].is_null()).then(|| input_text(&item["arguments"]));
         }
         "webSearch" => {
             let action = &item["action"];
@@ -366,19 +381,19 @@ fn describe(tool: &mut ChatTool, item: &Value) -> bool {
             let (title, input) = match action["type"].as_str() {
                 Some("openPage") => {
                     let url = field("url").unwrap_or_default();
-                    (url.to_owned(), json!({ "url": url }))
+                    (url.to_owned(), details.then(|| json!({ "url": url })))
                 }
                 Some("findInPage") => {
                     let pattern = field("pattern").unwrap_or_default();
                     let url = field("url").unwrap_or_default();
                     (
                         format!("{pattern} in {url}"),
-                        json!({ "pattern": pattern, "url": url }),
+                        details.then(|| json!({ "pattern": pattern, "url": url })),
                     )
                 }
                 _ => {
                     let query = field("query").or_else(|| text("query")).unwrap_or_default();
-                    (query.to_owned(), json!({ "query": query }))
+                    (query.to_owned(), details.then(|| json!({ "query": query })))
                 }
             };
             tool.title = if title.trim().is_empty() {
@@ -386,21 +401,25 @@ fn describe(tool: &mut ChatTool, item: &Value) -> bool {
             } else {
                 title
             };
-            tool.input = Some(input_text(&input));
+            tool.input = input.as_ref().map(input_text);
         }
         "imageView" => {
             let path = text("path").unwrap_or_default();
             tool.name = Some("view_image".into());
             tool.kind = "read".into();
             tool.title = format!("View {path}");
-            tool.locations = vec![path.to_owned()];
+            if details {
+                tool.locations = vec![path.to_owned()];
+            }
         }
         "imageGeneration" => {
             tool.name = Some("image_generation".into());
             tool.kind = "other".into();
             tool.title = "Generate an image".into();
-            tool.input = text("revisedPrompt").map(str::to_owned);
-            tool.locations = text("savedPath").map(str::to_owned).into_iter().collect();
+            if details {
+                tool.input = text("revisedPrompt").map(str::to_owned);
+                tool.locations = text("savedPath").map(str::to_owned).into_iter().collect();
+            }
         }
         "contextCompaction" => {
             tool.name = Some("compact".into());
@@ -453,8 +472,18 @@ fn output(item: &Value) -> Option<String> {
 
 /// A command's card: the command as Codex parsed it, run, or read or searched when that
 /// is all it does.
-pub(super) fn describe_command(tool: &mut ChatTool, command: &str, actions: &Value, cwd: &Value) {
-    let line = command_line(command, actions);
+pub(super) fn describe_command(
+    tool: &mut ChatTool,
+    command: &str,
+    actions: &Value,
+    cwd: &Value,
+    details: bool,
+) {
+    tool.name = Some("shell".into());
+    tool.title = command_line(command, actions);
+    if !details {
+        return;
+    }
     let actions: Vec<&Value> = actions.as_array().into_iter().flatten().collect();
     let all = |kinds: &[&str]| {
         !actions.is_empty()
@@ -464,7 +493,6 @@ pub(super) fn describe_command(tool: &mut ChatTool, command: &str, actions: &Val
                     .is_some_and(|kind| kinds.contains(&kind))
             })
     };
-    tool.name = Some("shell".into());
     tool.kind = if all(&["read"]) {
         "read"
     } else if all(&["read", "listFiles", "search"]) {
@@ -478,12 +506,11 @@ pub(super) fn describe_command(tool: &mut ChatTool, command: &str, actions: &Val
         .filter(|action| action["type"] == "read")
         .filter_map(|action| action["path"].as_str().map(str::to_owned))
         .collect();
-    let mut input = json!({ "command": line });
+    let mut input = json!({ "command": tool.title });
     if let Some(cwd) = cwd.as_str() {
         input["cwd"] = cwd.into();
     }
     tool.input = Some(input_text(&input));
-    tool.title = line;
 }
 
 /// A command as people read it: the commands Codex parsed out of it, else the command
@@ -538,31 +565,37 @@ fn unwrap_shell(command: &str) -> &str {
 }
 
 /// A file change's card: an edit of its files, each change a diff.
-fn describe_changes(tool: &mut ChatTool, changes: &Value) {
-    let changes: Vec<&Value> = changes.as_array().into_iter().flatten().collect();
+fn describe_changes(tool: &mut ChatTool, changes: &Value, details: bool) {
+    let changes = changes.as_array().map(Vec::as_slice).unwrap_or_default();
     tool.name = Some("apply_patch".into());
+    let mut paths = changes.iter().filter_map(change_path);
+    tool.title = match (paths.next(), paths.next()) {
+        (Some(path), None) => format!("Edit {path}"),
+        (None, _) => "Change files".to_owned(),
+        _ => format!("Edit {} files", 2 + paths.count()),
+    };
+    if !details {
+        return;
+    }
     let deletes = !changes.is_empty()
         && changes
             .iter()
             .all(|change| change["kind"]["type"] == "delete");
     tool.kind = if deletes { "delete" } else { "edit" }.to_owned();
-    tool.diffs = changes
-        .iter()
-        .filter_map(|change| change_diff(change))
-        .collect();
+    tool.diffs = changes.iter().filter_map(change_diff).collect();
     tool.locations = tool.diffs.iter().map(|diff| diff.path.clone()).collect();
-    tool.title = match tool.locations.as_slice() {
-        [path] => format!("Edit {path}"),
-        [] => "Change files".to_owned(),
-        paths => format!("Edit {} files", paths.len()),
-    };
+}
+
+fn change_path(change: &Value) -> Option<&str> {
+    let path = change["path"].as_str()?;
+    Some(change["kind"]["move_path"].as_str().unwrap_or(path))
 }
 
 /// One file's change as a diff: an added file's text, a deleted file's, or an update's
 /// unified diff split into its sides, its hunks one after another. A moved file shows
 /// under its new path.
 fn change_diff(change: &Value) -> Option<ChatDiff> {
-    let path = change["path"].as_str()?;
+    let path = change_path(change)?;
     let diff = change["diff"].as_str().unwrap_or_default();
     let side = |text: String| (text.len() <= MAX_CHAT_DIFF_BYTES).then_some(text);
     let kind = &change["kind"];
@@ -583,7 +616,7 @@ fn change_diff(change: &Value) -> Option<ChatDiff> {
                 None => (None, None),
             };
             ChatDiff {
-                path: kind["move_path"].as_str().unwrap_or(path).to_owned(),
+                path: path.to_owned(),
                 old_text,
                 new_text,
             }
@@ -646,7 +679,7 @@ pub(super) fn patch_updated(inner: &mut Inner, item: &str, changes: &Value) {
         return;
     }
     let mut tool = inner.tool_call(item);
-    describe_changes(&mut tool, changes);
+    describe_changes(&mut tool, changes, true);
     inner.put_tool(tool);
 }
 
@@ -852,7 +885,7 @@ fn add_agent(
 /// A call of Codex's sub-agent tools: `spawnAgent` gets a card with the agents it
 /// started; the others (messages, waits, closes) a card of their own. Each reports
 /// the states of the agents it names.
-fn collab(inner: &mut Inner, item: &Value, ended: bool, replay: bool) {
+fn collab(inner: &mut Inner, item: &Value, ended: bool, source: Source) {
     let Some(id) = item["id"].as_str() else {
         return;
     };
@@ -870,7 +903,9 @@ fn collab(inner: &mut Inner, item: &Value, ended: bool, replay: bool) {
     let mut tool = inner.tool_call(id);
     let was = tool.status;
     tool.kind = "other".into();
-    tool.input = prompt.map(|prompt| head(prompt.to_owned(), MAX_CHAT_TOOL_INPUT_BYTES));
+    if source != Source::Export {
+        tool.input = prompt.map(|prompt| head(prompt.to_owned(), MAX_CHAT_TOOL_INPUT_BYTES));
+    }
     if kind == "spawnAgent" {
         tool.name = Some("task".into());
         tool.title = prompt
@@ -912,7 +947,7 @@ fn collab(inner: &mut Inner, item: &Value, ended: bool, replay: bool) {
     }
     let mut status = item_status(item, inner.codex_state().interrupting);
     if status.is_open() && ended {
-        status = if replay {
+        status = if source != Source::Live {
             ChatToolStatus::Stopped
         } else {
             ChatToolStatus::Completed
@@ -927,7 +962,9 @@ fn collab(inner: &mut Inner, item: &Value, ended: bool, replay: bool) {
     inner.end_thought();
     inner.put_tool(tool);
     inner.activity_ms = now;
-    agent_states(inner, &item["agentsStates"]);
+    if source != Source::Export {
+        agent_states(inner, &item["agentsStates"]);
+    }
 }
 
 /// The sub-agents' states a collab call reports, by thread: status, and the answer of
@@ -1102,7 +1139,7 @@ fn step_text(item: &Value) -> Option<String> {
         agents: Vec::new(),
         waits_on_agents: false,
     };
-    if !describe(&mut tool, item) {
+    if !describe(&mut tool, item, false) {
         return None;
     }
     short_line(&tool.title)

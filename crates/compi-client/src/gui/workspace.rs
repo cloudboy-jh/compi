@@ -6589,7 +6589,7 @@ impl CompiApp {
                                         press.mix(controls::CLEAR, colors.pressed, colors.pressed);
                                     div()
                                         .id(("close-tab", index))
-                                        .size(px(HEIGHT_INLINE))
+                                        .size(px(HEIGHT_COMPACT))
                                         .flex()
                                         .items_center()
                                         .justify_center()

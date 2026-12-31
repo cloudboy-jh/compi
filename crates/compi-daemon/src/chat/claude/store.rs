@@ -1,73 +1,77 @@
-//! Claude Code's saved sessions, read from its files for the session list: it keeps a
+//! Claude Code's saved sessions, read for the session list and export: it keeps a
 //! folder's sessions as `<config>/projects/<folder key>/<session>.jsonl`, one JSON
 //! entry a line, where the key is the folder with every character but letters and
 //! digits as `-`, as the running `claude` names the folder (a Windows `claude` in WSL
 //! names it by its `\\wsl.localhost` path). Pi keeps its sessions the same way, one file
 //! a session, and lists them with the same reader in its own `Format`.
-use compi_protocol::ContentEnvironment;
-use compi_protocol::chat::{ChatContent, ChatSessionInfo, MAX_CHAT_SESSION_PREVIEW_CHARS};
+use compi_protocol::chat::{ChatHarness, ChatSessionInfo, MAX_CHAT_SESSION_PREVIEW_CHARS};
+use compi_protocol::{ContentEnvironment, MAX_DIRECTORY_PATH_BYTES};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, mpsc};
 use std::time::SystemTime;
 #[cfg(test)]
 use std::time::UNIX_EPOCH;
 
-use super::super::rfc3339;
+use super::super::{SessionsReply, rfc3339};
 
 /// How far into a file the first prompt and the title are looked for.
 const HEAD_BYTES: u64 = 1024 * 1024;
 /// How much of a file's end is read for the last reply and the latest title.
 const TAIL_BYTES: u64 = 512 * 1024;
+/// Bound the daemon's cache, not the number of sessions people can find.
+const MAX_CACHED: usize = 4096;
 
-/// What an agent's session files hold: the session a file is, by its name without
-/// `.jsonl`, and what an entry says of the session's title, first prompt and last reply.
+/// How to recognize an agent's project folders, session filenames and entries.
 pub(in crate::chat) struct Format {
+    pub(in crate::chat) store: &'static str,
+    pub(in crate::chat) project: fn(&str) -> bool,
     pub(in crate::chat) id: fn(&str) -> Option<&str>,
-    pub(in crate::chat) title: fn(&Value) -> Option<String>,
+    pub(in crate::chat) cwd: fn(&Value) -> Option<&str>,
+    /// Entry type and the field that names the session.
+    pub(in crate::chat) titles: &'static [(&'static str, &'static str)],
     pub(in crate::chat) prompt: fn(&Value) -> Option<String>,
     pub(in crate::chat) reply: fn(&Value) -> Option<String>,
 }
 
 /// Claude Code's session files, each named by its session.
 pub(super) const CLAUDE: Format = Format {
+    store: "projects",
+    project: |key| key.starts_with('-') || key.as_bytes().get(1..3) == Some(b"--"),
     id: |name| Some(name),
-    title,
+    cwd: |entry| {
+        if entry["isSidechain"].as_bool() == Some(true) {
+            return None;
+        }
+        entry["cwd"].as_str()
+    },
+    titles: &[
+        ("custom-title", "customTitle"),
+        ("ai-title", "aiTitle"),
+        ("summary", "summary"),
+    ],
     prompt,
     reply,
 };
 
-/// The folder holding the chat's sessions, as this daemon reaches it, for Claude Code
-/// configured in `config` (its folder, as the running `claude` names it) and seeing the
-/// chat's folder as `cwd`, when it said.
+/// Both paths are as the running Claude Code sees them, even when the chat and
+/// the program run on opposite sides of WSL.
 pub(super) fn sessions_folder(
-    content: &ChatContent,
+    environment: &ContentEnvironment,
     config: &str,
-    cwd: Option<&str>,
-) -> Option<PathBuf> {
-    let windows = is_windows_path(config);
-    let projects = reachable(&content.environment, config)?.join("projects");
-    let folder = match cwd {
-        Some(cwd) => cwd.to_owned(),
-        None => claude_folder(&content.environment, &content.folder, windows),
-    };
-    Some(projects.join(project_key(&folder)))
-}
-
-/// `folder` as a `claude` sees it: by its `\\wsl.localhost` path for a Windows one in
-/// WSL, else as it is.
-fn claude_folder(environment: &ContentEnvironment, folder: &str, windows: bool) -> String {
-    match environment {
-        ContentEnvironment::Wsl { distribution } if windows => {
+    cwd: &str,
+) -> Result<PathBuf, String> {
+    let config = reachable(environment, config)
+        .filter(|_| !cwd.is_empty())
+        .ok_or_else(|| {
             format!(
-                r"\\wsl.localhost\{distribution}{}",
-                folder.replace('/', r"\")
+                "{}'s sessions can't be read from here",
+                ChatHarness::Claude.name()
             )
-        }
-        _ => folder.to_owned(),
-    }
+        })?;
+    Ok(config.join(CLAUDE.store).join(project_key(cwd)))
 }
 
 /// A Windows path: a drive's or a share's.
@@ -85,8 +89,11 @@ pub(in crate::chat) fn reachable(environment: &ContentEnvironment, path: &str) -
     if is_windows_path(path) {
         return cfg!(windows).then(|| PathBuf::from(path));
     }
+    if !path.starts_with('/') {
+        return None;
+    }
     match environment {
-        ContentEnvironment::Host => Some(PathBuf::from(path)),
+        ContentEnvironment::Host => cfg!(unix).then(|| PathBuf::from(path)),
         #[cfg(windows)]
         ContentEnvironment::Wsl { distribution } => {
             crate::file_tree::resolve_root(path, Some(distribution))
@@ -106,34 +113,96 @@ fn project_key(folder: &str) -> String {
         .collect()
 }
 
-/// The sessions saved in `folder` as `format` reads them, each with its title, first
-/// prompt, last reply, last change and size; sessions without a prompt or reply are left
-/// out.
-pub(in crate::chat) fn list(folder: &Path, format: &Format) -> Vec<ChatSessionInfo> {
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return Vec::new();
-    };
-    entries
+/// File I/O stays off the chat's thread.
+pub(in crate::chat) fn list_sessions(
+    harness: ChatHarness,
+    folder: PathBuf,
+    cwd: &str,
+    format: &'static Format,
+) -> Result<SessionsReply, String> {
+    let cwd = cwd.to_owned();
+    let (reply, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("compi-chat-sessions".into())
+        .spawn(move || {
+            let _ = reply.send(Ok(list(&folder, &cwd, format)));
+        })
+        .map_err(|error| format!("Couldn't list {}'s sessions: {error}", harness.name()))?;
+    Ok(receiver)
+}
+
+/// Only look beside the active project when it belongs to the agent's usual
+/// store. In particular, Pi can open a file in an arbitrary directory.
+fn files(current: &Path, format: &Format) -> impl Iterator<Item = std::fs::DirEntry> {
+    let key = current.file_name().and_then(|s| s.to_str());
+    let root = current
+        .parent()
+        .filter(|root| root.ends_with(format.store) && key.is_some_and(format.project));
+    let directory = |path: &&Path| path.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+    let local = root
+        .is_none()
+        .then_some(current)
+        .filter(directory)
+        .map(Path::to_owned);
+    root.filter(directory)
+        .and_then(|root| std::fs::read_dir(root).ok())
+        .into_iter()
         .flatten()
+        .filter_map(move |project| {
+            let project = project.ok()?;
+            (project.file_name().to_str().is_some_and(format.project)
+                && project.file_type().ok()?.is_dir())
+            .then(|| project.path())
+        })
+        .chain(local)
+        .flat_map(|folder| std::fs::read_dir(folder).into_iter().flatten())
+        .filter_map(Result::ok)
+}
+
+fn session_id<'a>(name: &'a std::ffi::OsStr, format: &Format) -> Option<&'a str> {
+    (format.id)(name.to_str()?.strip_suffix(".jsonl")?).filter(|id| valid_id(id))
+}
+
+/// Resolve only names enumerated by the agent's store, never a path from the client.
+pub(in crate::chat) fn session_file(
+    current: &Path,
+    format: &Format,
+    session: &str,
+) -> Result<PathBuf, String> {
+    files(current, format)
+        .find(|entry| {
+            session_id(&entry.file_name(), format) == Some(session)
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
+        .map(|entry| entry.path())
+        .ok_or_else(|| "The saved session file is missing or inaccessible.".to_owned())
+}
+
+/// Keys are lossy: never decode one or substitute the open chat's folder for
+/// another project's missing cwd. Do not descend into sub-agent directories.
+fn list(current: &Path, cwd: &str, format: &Format) -> Vec<ChatSessionInfo> {
+    files(current, format)
         .filter_map(|entry| {
-            let path = entry.path();
-            let id = path
-                .file_name()?
-                .to_str()?
-                .strip_suffix(".jsonl")
-                .and_then(format.id)
-                .filter(|id| !id.is_empty())?
-                .to_owned();
+            let name = entry.file_name();
+            let id = session_id(&name, format)?;
             let metadata = entry.metadata().ok().filter(std::fs::Metadata::is_file)?;
+            let path = entry.path();
             let saved = read(&path, &metadata, format);
             if saved.first_prompt.is_none() && saved.last_reply.is_none() {
                 return None;
             }
+            let cwd = saved
+                .cwd
+                .or_else(|| (path.parent() == Some(current)).then(|| cwd.to_owned()))?;
+            if !cwd.starts_with('/') && !is_windows_path(&cwd) {
+                return None;
+            }
             Some(ChatSessionInfo {
-                id,
+                id: id.to_owned(),
                 title: saved.title,
                 updated: metadata.modified().ok().map(rfc3339),
-                folder: None,
+                folder: Some(cwd),
+                checkout: None,
                 size: Some(metadata.len()),
                 first_prompt: saved.first_prompt,
                 last_reply: saved.last_reply,
@@ -142,8 +211,15 @@ pub(in crate::chat) fn list(folder: &Path, format: &Format) -> Vec<ChatSessionIn
         .collect()
 }
 
+pub(super) fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('-')
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
 #[derive(Clone, Default)]
 struct Saved {
+    cwd: Option<String>,
     title: Option<String>,
     first_prompt: Option<String>,
     last_reply: Option<String>,
@@ -166,13 +242,25 @@ fn read(path: &Path, metadata: &std::fs::Metadata, format: &Format) -> Saved {
         return Saved::default();
     };
     let mut saved = Saved::default();
-    let mut head_title = None;
+    // Once the preview is known, skip decoding tool inputs, images and other
+    // large entries that cannot carry a title.
+    let may_title = |line: &str| format.titles.iter().any(|(kind, _)| line.contains(*kind));
     let mut reader = BufReader::new((&mut file).take(HEAD_BYTES));
     let mut line = String::new();
     while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
-        if let Ok(entry) = serde_json::from_str::<Value>(&line) {
-            if let Some(found) = (format.title)(&entry) {
-                head_title = Some(found);
+        if (saved.cwd.is_none() || saved.first_prompt.is_none() || may_title(&line))
+            && let Ok(entry) = serde_json::from_str::<Value>(&line)
+        {
+            if saved.cwd.is_none()
+                && let Some(cwd) = (format.cwd)(&entry)
+            {
+                if cwd.len() > MAX_DIRECTORY_PATH_BYTES || cwd.contains('\0') {
+                    return Saved::default();
+                }
+                saved.cwd = Some(cwd.to_owned());
+            }
+            if let Some(found) = title(&entry, format) {
+                saved.title = Some(found);
             }
             if saved.first_prompt.is_none() {
                 saved.first_prompt = (format.prompt)(&entry).map(|text| head(&text));
@@ -192,36 +280,37 @@ fn read(path: &Path, metadata: &std::fs::Metadata, format: &Format) -> Saved {
     } else {
         &tail
     };
-    for entry in whole
-        .lines()
-        .rev()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-    {
-        if saved.title.is_none() {
-            saved.title = (format.title)(&entry);
+    let mut tail_title = None;
+    for line in whole.lines().rev() {
+        if saved.last_reply.is_some() && !may_title(line) {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if tail_title.is_none() {
+            tail_title = title(&entry, format);
         }
         if saved.last_reply.is_none() {
             saved.last_reply = (format.reply)(&entry).map(|text| end(&text));
         }
-        if saved.title.is_some() && saved.last_reply.is_some() {
+        if tail_title.is_some() && saved.last_reply.is_some() {
             break;
         }
     }
-    saved.title = saved.title.or(head_title);
-    super::super::lock(&READ).insert(path.to_owned(), (stamp, saved.clone()));
+    saved.title = tail_title.or(saved.title);
+    let mut cache = super::super::lock(&READ);
+    if cache.len() < MAX_CACHED || cache.contains_key(path) {
+        cache.insert(path.to_owned(), (stamp, saved.clone()));
+    }
     saved
 }
 
-/// The session's title an entry gives: the user's, else Claude Code's.
-fn title(entry: &Value) -> Option<String> {
-    let title = match entry["type"].as_str()? {
-        "custom-title" => entry["customTitle"].as_str(),
-        "ai-title" => entry["aiTitle"].as_str(),
-        "summary" => entry["summary"].as_str(),
-        _ => None,
-    }?;
-    let title = title.trim();
-    (!title.is_empty()).then(|| title.to_owned())
+fn title(entry: &Value, format: &Format) -> Option<String> {
+    let kind = entry["type"].as_str()?;
+    let (_, field) = format.titles.iter().find(|(name, _)| *name == kind)?;
+    let title = entry[*field].as_str()?.trim();
+    (!title.is_empty()).then(|| head(title))
 }
 
 /// What the person typed, when the entry is a prompt of theirs: not a tool result, not
@@ -229,12 +318,25 @@ fn title(entry: &Value) -> Option<String> {
 fn prompt(entry: &Value) -> Option<String> {
     if entry["type"] != "user"
         || entry["isMeta"].as_bool() == Some(true)
+        || entry["isCompactSummary"].as_bool() == Some(true)
         || entry["isSidechain"].as_bool() == Some(true)
     {
         return None;
     }
-    let text = text(&entry["message"]["content"])?;
-    (!text.starts_with('<') && !text.starts_with("[Request interrupted")).then_some(text)
+    let text = message_text(&entry["message"]["content"])?;
+    // A prompt can itself start with markup. Only hide Claude Code's own records.
+    let hidden = [
+        "<local-command-",
+        "<command-name>",
+        "<bash-input>",
+        "<bash-stdout>",
+        "<bash-stderr>",
+        "<system-reminder>",
+        "<task-notification>",
+        "[Request interrupted",
+    ];
+    let start = text.trim_start();
+    (!hidden.iter().any(|prefix| start.starts_with(*prefix))).then_some(text)
 }
 
 /// A reply's text, when the entry is one of the session's own replies.
@@ -247,8 +349,18 @@ fn reply(entry: &Value) -> Option<String> {
 
 /// A message's text blocks, joined and trimmed; none when blank.
 pub(in crate::chat) fn text(content: &Value) -> Option<String> {
+    let mut text = message_text(content)?;
+    let end = text.trim_end().len();
+    text.truncate(end);
+    let start = text.len() - text.trim_start().len();
+    text.drain(..start);
+    Some(text)
+}
+
+/// Keep indentation in a saved prompt, including the first line of a code block.
+fn message_text(content: &Value) -> Option<String> {
     let text = match content {
-        Value::String(text) => text.clone(),
+        Value::String(text) => return (!text.trim().is_empty()).then(|| text.clone()),
         Value::Array(blocks) => blocks
             .iter()
             .filter(|block| block["type"] == "text")
@@ -257,8 +369,7 @@ pub(in crate::chat) fn text(content: &Value) -> Option<String> {
             .join("\n"),
         _ => return None,
     };
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_owned())
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// `text`'s start, cut to the preview's length.
@@ -297,15 +408,8 @@ mod tests {
     }
 
     #[test]
-    fn a_windows_claude_in_wsl_names_the_folder_by_its_share() {
-        let wsl = ContentEnvironment::Wsl {
-            distribution: "Ubuntu".into(),
-        };
-        assert_eq!(
-            claude_folder(&wsl, "/home/me/work", true),
-            r"\\wsl.localhost\Ubuntu\home\me\work"
-        );
-        assert_eq!(claude_folder(&wsl, "/home/me/work", false), "/home/me/work");
+    fn stores_require_an_absolute_path_on_the_agents_side() {
+        assert!(reachable(&ContentEnvironment::Host, "agent/sessions").is_none());
         assert!(is_windows_path(r"C:\Users\me\.claude"));
         assert!(is_windows_path(r"\\wsl.localhost\Ubuntu"));
         assert!(!is_windows_path("/home/me/.claude"));
@@ -318,6 +422,48 @@ mod tests {
         assert_eq!(rfc3339(time), "2026-11-20T21:19:48Z");
         let leap = UNIX_EPOCH + Duration::from_secs(951_782_400);
         assert_eq!(rfc3339(leap), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn only_the_active_project_can_supply_a_missing_cwd() {
+        let root =
+            std::env::temp_dir().join(format!("compi-claude-projects-{}", std::process::id()));
+        let projects = root.join("projects");
+        let current = projects.join("-work");
+        let other = projects.join("-elsewhere");
+        let nested = other.join("subagents");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        let legacy = r#"{"type":"user","message":{"content":"legacy"}}"#;
+        let known = r#"{"type":"user","cwd":"/elsewhere","message":{"content":"known"}}"#;
+        std::fs::write(current.join("here.jsonl"), legacy).unwrap();
+        std::fs::write(other.join("there.jsonl"), legacy).unwrap();
+        std::fs::write(nested.join("agent.jsonl"), known).unwrap();
+        std::fs::write(
+            other.join("invalid.jsonl"),
+            known.replace("/elsewhere", ".."),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&nested, projects.join("-linked")).unwrap();
+            std::os::unix::fs::symlink(nested.join("agent.jsonl"), other.join("link.jsonl"))
+                .unwrap();
+        }
+
+        assert!(session_file(&current, &CLAUDE, "agent").is_err());
+        assert!(session_file(&current, &CLAUDE, "link").is_err());
+        assert!(session_file(&current, &CLAUDE, "../-elsewhere/there").is_err());
+        let sessions = list(&current, "/work", &CLAUDE);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "here");
+        assert_eq!(sessions[0].folder.as_deref(), Some("/work"));
+        // A cached preview must not cache the previous chat's fallback.
+        let sessions = list(&other, "/elsewhere", &CLAUDE);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "there");
+        assert_eq!(sessions[0].folder.as_deref(), Some("/elsewhere"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -339,10 +485,11 @@ mod tests {
         // Nothing said yet: left out.
         std::fs::write(folder.join("s2.jsonl"), lines[0].to_owned() + "\n").unwrap();
         std::fs::create_dir_all(folder.join("memory")).unwrap();
-        let sessions = list(&folder, &CLAUDE);
+        let sessions = list(&folder, "/work", &CLAUDE);
         assert_eq!(sessions.len(), 1);
         let session = &sessions[0];
         assert_eq!(session.id, "s1");
+        assert_eq!(session.folder.as_deref(), Some("/work"));
         assert_eq!(session.title.as_deref(), Some("Picker fix"));
         assert_eq!(session.first_prompt.as_deref(), Some("fix the picker"));
         assert_eq!(session.last_reply.as_deref(), Some("done"));

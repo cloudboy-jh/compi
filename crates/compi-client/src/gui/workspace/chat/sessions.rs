@@ -1,13 +1,11 @@
-//! The header's ⋯ menu (New session, Resume…, Restart, Export as Markdown) and the
-//! session picker Resume… and `/resume` open over the pane: the harness's sessions in the
-//! chat's folder, and the sessions of the project's threads in its other checkouts (its
-//! worktrees, or the main checkout from a worktree), which the harness lists only by their
-//! own folders; newest first under the day they last changed, kept to every word of the
-//! search, the current one checked, with a preview of the highlighted one. Enter, a double
-//! click or a click on the highlighted one resumes it; another checkout's session opens
-//! its thread. Export saves the highlighted session as Markdown when a thread holds it.
+//! Resume and /sessions share a picker. Compi's threads span checkouts, agents and
+//! environments. Only sessions without a saved thread go to the current agent to load.
 use super::*;
-use compi_protocol::chat::ThreadInfo;
+use compi_protocol::Project;
+use compi_protocol::chat::{ThreadActivity, ThreadInfo};
+use filters::Filter;
+
+mod filters;
 
 /// The sheet's size at the default text size; it shrinks to the pane.
 const SHEET_WIDTH: f32 = 880.0;
@@ -19,7 +17,9 @@ const PREVIEW_MIN_WIDTH: f32 = 640.0;
 const PREVIEW_WIDTH: f32 = 340.0;
 /// Sessions Page Up and Page Down move the highlight by.
 const PAGE_ROWS: usize = 10;
-/// The most characters of a row's label and detail.
+/// The two-line rows and their group headings share a uniform scroll height.
+const SESSION_ROW: f32 = 50.0;
+/// The most characters of a row's label.
 const LABEL_CHARS: usize = 160;
 
 /// Seconds since the Unix epoch of an RFC 3339 time (`2026-11-08T09:30:00.5Z`,
@@ -150,11 +150,9 @@ fn search_text(session: &ChatSessionInfo) -> String {
     .to_lowercase()
 }
 
-/// Whether `text` (from [`search_text`]) holds every word of `query`, ignoring case.
+/// Both strings are folded once, not once per word per row.
 fn text_matches(text: &str, query: &str) -> bool {
-    query
-        .split_whitespace()
-        .all(|word| text.contains(&word.to_lowercase()))
+    query.split_whitespace().all(|word| text.contains(word))
 }
 
 /// `text` on one line, its whitespace runs single spaces, cut to [`LABEL_CHARS`].
@@ -166,86 +164,165 @@ fn one_line(text: &str) -> String {
     }
 }
 
-/// A session as the picker shows it, worked out once as it is listed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionOrder {
+    ProjectFirst,
+    Recent,
+}
+
+#[derive(Clone)]
 struct SessionItem {
     info: ChatSessionInfo,
-    /// Its title, else its first prompt on one line, else its id.
+    project: Project,
+    project_key: String,
+    branch: Option<SharedString>,
+    linked: bool,
+    missing: bool,
+    harness: ChatHarness,
+    environment: SharedString,
+    activity: ThreadActivity,
     label: SharedString,
-    /// Its first prompt on one line, beside a title.
-    detail: Option<SharedString>,
-    /// When it last changed, in seconds since the epoch.
+    place: SharedString,
     updated: Option<i64>,
-    /// What a search looks in.
     text: String,
-    /// The thread holding it in another checkout of the project, which picking it opens.
     thread: Option<ChatContent>,
-    /// That checkout: its worktree's branch, else its folder's name.
-    place: Option<SharedString>,
-    /// The thread whose transcript holds it, which Export writes out; none for a session
-    /// Compi never ran.
-    saved: Option<String>,
+    in_project: bool,
 }
 
 impl SessionItem {
-    fn new(info: ChatSessionInfo) -> Self {
-        let title = info
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|title| !title.is_empty())
-            .map(one_line);
-        let prompt = info
-            .first_prompt
-            .as_deref()
-            .map(one_line)
-            .filter(|prompt| !prompt.is_empty());
-        let (label, detail) = match (title, prompt) {
-            (Some(title), prompt) => (title, prompt),
-            (None, Some(prompt)) => (prompt, None),
-            (None, None) => (info.id.clone(), None),
+    fn new(
+        mut info: ChatSessionInfo,
+        chat: &ChatContent,
+        fallback: impl FnOnce() -> Project,
+        host: &SharedString,
+    ) -> Self {
+        let (project, branch, linked, missing) = match info.checkout.take() {
+            Some(checkout) => (
+                checkout.project,
+                checkout.branch,
+                checkout.linked,
+                checkout.missing,
+            ),
+            None => (fallback(), None, false, false),
         };
+        let saved = chat.worktree.as_ref().filter(|_| {
+            info.folder.as_deref() == Some(chat.folder.as_str())
+                && project.environment == chat.environment
+        });
+        let branch = branch
+            .as_deref()
+            .or_else(|| saved.map(|tree| tree.branch.as_str()));
+        let environment = match &project.environment {
+            ContentEnvironment::Wsl { .. } => project.environment.to_string().into(),
+            ContentEnvironment::Host => host.clone(),
+        };
+        let mut place = format!("{} · {}", project.name(), chat.harness.name());
+        if project.environment != ContentEnvironment::Host {
+            place.push_str(&format!(" · {environment}"));
+        }
+        let label = [info.title.as_deref(), info.first_prompt.as_deref(), branch]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or_else(|| project.name());
+        let mut text = search_text(&info);
+        for field in [place.as_str(), &project.root, &environment]
+            .into_iter()
+            .chain(branch)
+        {
+            text.push('\n');
+            text.push_str(&field.to_lowercase());
+        }
         Self {
-            label: label.into(),
-            detail: detail.map(Into::into),
+            label: one_line(label).into(),
             updated: info.updated.as_deref().and_then(rfc3339_seconds),
-            text: search_text(&info),
+            place: place.into(),
+            branch: branch.map(SharedString::from),
+            linked: linked || saved.is_some(),
+            missing,
+            harness: chat.harness,
+            environment,
+            activity: ThreadActivity::Idle,
+            project_key: crate::config::project_folder_key(&project),
+            project,
+            text,
             info,
             thread: None,
-            place: None,
-            saved: None,
+            in_project: true,
         }
     }
 
-    /// Thread `thread`'s session, `session`, held in another checkout of the project.
-    fn of_thread(thread: ThreadInfo, session: String) -> Self {
-        let place = match &thread.chat.worktree {
-            Some(worktree) => worktree.branch.clone(),
-            None => thread
-                .chat
-                .folder
-                .trim_end_matches(['/', '\\'])
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or_default()
-                .to_owned(),
-        };
-        let saved = Some(thread.chat.id.clone());
-        let mut item = Self::new(ChatSessionInfo {
-            id: session,
-            title: thread.title,
-            updated: None,
-            folder: Some(thread.chat.folder.clone()),
-            size: None,
-            first_prompt: None,
-            last_reply: None,
-        });
-        item.updated = i64::try_from(thread.updated_ms / 1000).ok();
-        item.text.push('\n');
-        item.text.push_str(&place.to_lowercase());
-        item.place = Some(place.into());
-        item.thread = Some(thread.chat);
-        item.saved = saved;
-        item
+    fn context_line(&self, muted: Hsla) -> gpui::Div {
+        div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_color(muted)
+            .when_some(self.branch.as_ref(), |line, branch| {
+                line.child(controls::glyph(IconName::GitBranch, muted))
+                    .child(div().min_w_0().truncate().child(branch.clone()))
+                    .child("·")
+            })
+            .child(div().min_w_0().truncate().child(self.place.clone()))
+    }
+
+    fn matches(&self, filters: &[Filter], query: &str) -> bool {
+        filters.iter().all(|filter| filter.matches(self)) && text_matches(&self.text, query)
+    }
+
+    fn export_source(&self, chat: &str) -> export::Source {
+        if let Some(thread) = &self.thread {
+            return export::Source::Thread(thread.id.clone());
+        }
+        export::Source::Agent {
+            chat: chat.to_owned(),
+            session: compi_protocol::chat::SessionExportSource {
+                id: self.info.id.clone(),
+                title: self.label.to_string(),
+                folder: self.info.folder.clone(),
+                updated_ms: self
+                    .updated
+                    .and_then(|seconds| u64::try_from(seconds).ok())
+                    .and_then(|seconds| seconds.checked_mul(1000)),
+            },
+        }
+    }
+
+    fn resume_reason(&self) -> Option<&'static str> {
+        if self.missing {
+            Some("The original checkout is missing. Restore it before resuming.")
+        } else {
+            None
+        }
+    }
+
+    /// An agent session from another checkout needs its own process. Never attach a
+    /// borrowed Git worktree as a Compi-owned worktree that Compi can remove.
+    fn resume_target(&self, chat: &ChatContent) -> Option<ChatContent> {
+        if let Some(thread) = &self.thread {
+            return Some(thread.clone());
+        }
+        let folder = self.info.folder.as_ref()?;
+        if *folder == chat.folder && self.project.environment == chat.environment {
+            return None;
+        }
+        let mut target = crate::chat::new_chat(
+            self.harness,
+            self.project.environment.clone(),
+            folder.clone(),
+            chat.prefer,
+        );
+        target.session = Some(self.info.id.clone());
+        Some(target)
+    }
+
+    fn is_current(&self, chat: &str, session: Option<&str>) -> bool {
+        match &self.thread {
+            Some(saved) => saved.id == chat,
+            None => Some(self.info.id.as_str()) == session,
+        }
     }
 
     /// How long ago it last changed, as the list shows it.
@@ -261,55 +338,157 @@ impl SessionItem {
     }
 }
 
-/// The sessions of chat `chat`'s project that threads in its other checkouts hold, the
-/// ones `listed` leaves out: the harness lists a folder's sessions only, so a worktree
-/// thread's never shows from the main checkout, nor the main checkout's from a worktree.
-/// Only threads of the same harness and environment count. A chat not kept as a thread
-/// yet, or without a project, finds none.
-fn other_checkouts(
+/// A draft has no thread yet. Use its checkout, not the selected tab (which may
+/// belong to a different project in a split). Prefer the daemon's resolved root.
+fn session_project(chat: &ChatContent, top: Option<&str>, threads: &[ThreadInfo]) -> Project {
+    let same_folder =
+        |other: &ChatContent| other.environment == chat.environment && other.folder == chat.folder;
+    threads
+        .iter()
+        .find(|t| t.chat.id == chat.id)
+        .or_else(|| {
+            threads
+                .iter()
+                .find(|t| same_folder(&t.chat) && t.chat.worktree.is_some())
+        })
+        .or_else(|| threads.iter().find(|t| same_folder(&t.chat)))
+        .and_then(|t| {
+            t.checkout
+                .as_ref()
+                .map(|c| &c.project)
+                .or(t.project.as_ref())
+                .cloned()
+        })
+        .unwrap_or_else(|| Project {
+            environment: chat.environment.clone(),
+            root: chat.worktree.as_ref().map_or_else(
+                || top.unwrap_or(&chat.folder).to_owned(),
+                |tree| tree.repo.clone(),
+            ),
+        })
+}
+
+fn saved_sessions(
     threads: Vec<ThreadInfo>,
-    chat: &str,
-    listed: &[ChatSessionInfo],
+    project: &Project,
+    host: &SharedString,
 ) -> Vec<SessionItem> {
-    let Some(own) = threads.iter().find(|thread| thread.chat.id == chat) else {
-        return Vec::new();
-    };
-    let Some(project) = own.project.clone() else {
-        return Vec::new();
-    };
-    let (harness, environment, folder) = (
-        own.chat.harness,
-        own.chat.environment.clone(),
-        own.chat.folder.clone(),
-    );
+    let key = crate::config::project_folder_key(project);
     threads
         .into_iter()
-        .filter(|thread| {
-            thread.chat.id != chat
-                && thread.chat.harness == harness
-                && thread.chat.environment == environment
-                && thread.chat.folder != folder
-                && thread.project.as_ref() == Some(&project)
-        })
-        .filter_map(|thread| {
-            let session = thread.chat.session.clone()?;
-            (!listed.iter().any(|info| info.id == session))
-                .then(|| SessionItem::of_thread(thread, session))
+        .map(|thread| {
+            let chat = thread.chat;
+            let owner = || {
+                thread.project.unwrap_or_else(|| Project {
+                    environment: chat.environment.clone(),
+                    root: chat.project_folder().to_owned(),
+                })
+            };
+            let info = ChatSessionInfo {
+                checkout: thread.checkout,
+                id: chat.session.clone().unwrap_or_else(|| chat.id.clone()),
+                title: thread.title,
+                folder: Some(chat.folder.clone()),
+                updated: None,
+                size: None,
+                first_prompt: None,
+                last_reply: None,
+            };
+            let mut item = SessionItem::new(info, &chat, owner, host);
+            item.in_project = item.project_key == key;
+            item.activity = thread.activity;
+            item.updated = i64::try_from(thread.updated_ms / 1000).ok();
+            item.text.push('\n');
+            item.text.push_str(&chat.id.to_lowercase());
+            item.thread = Some(chat);
+            item
         })
         .collect()
 }
 
-/// The harness's sessions in the chat's folder, read as the picker opens.
-enum Listing {
-    Reading,
-    Listed(Rc<Vec<SessionItem>>),
-    Failed(String),
+/// The agent can also list a session held by a saved thread. Keep the original
+/// thread as the open/export target and enrich it with the agent's preview.
+fn merge_sessions(
+    items: &mut Vec<SessionItem>,
+    sessions: Vec<ChatSessionInfo>,
+    chat: &ChatContent,
+    project: &Project,
+    host: &SharedString,
+) {
+    let key = crate::config::project_folder_key(project);
+    let mut saved = HashMap::new();
+    for (index, item) in items.iter().enumerate() {
+        if let Some(owner) = &item.thread
+            && owner.harness == chat.harness
+            && let Some(id) = &owner.session
+        {
+            saved.entry(id.clone()).or_insert_with(Vec::new).push(index);
+        }
+    }
+    for info in sessions {
+        let env = info
+            .checkout
+            .as_ref()
+            .map_or(&chat.environment, |c| &c.project.environment);
+        let found = saved.get(&info.id).and_then(|indices| {
+            indices.iter().copied().find(|&index| {
+                let item = &items[index];
+                if &item.project.environment == env {
+                    return true;
+                }
+                // A Linux agent can see a Windows thread under /mnt/<drive>.
+                info.folder
+                    .as_deref()
+                    .zip(item.info.folder.as_deref())
+                    .is_some_and(|(listed, stored)| {
+                        crate::config::folder_key(env, listed)
+                            == crate::config::folder_key(&item.project.environment, stored)
+                    })
+            })
+        });
+        let Some(index) = found else {
+            let mut item = SessionItem::new(info, chat, || project.clone(), host);
+            item.in_project = item.project_key == key;
+            items.push(item);
+            continue;
+        };
+        let item = &mut items[index];
+        if item
+            .info
+            .title
+            .as_deref()
+            .is_none_or(|title| title.trim().is_empty())
+            && let Some(label) = [info.title.as_deref(), info.first_prompt.as_deref()]
+                .into_iter()
+                .flatten()
+                .find(|s| !s.trim().is_empty())
+        {
+            item.label = one_line(label).into();
+        }
+        item.text.push('\n');
+        item.text.push_str(&search_text(&info));
+        item.updated = item
+            .updated
+            .max(info.updated.as_deref().and_then(rfc3339_seconds));
+        item.info.size = info.size;
+        item.info.first_prompt = info.first_prompt;
+        item.info.last_reply = info.last_reply;
+    }
+}
+
+fn order_sessions(items: &mut [SessionItem], order: SessionOrder) {
+    items.sort_by_key(|item| {
+        (
+            order == SessionOrder::ProjectFirst && !item.in_project,
+            std::cmp::Reverse(item.updated),
+        )
+    });
 }
 
 /// A row of the picker's list.
 #[derive(Clone, Copy)]
 enum SheetRow {
-    Heading(Day),
+    Heading(&'static str, usize),
     /// By index into the listing.
     Session(usize),
 }
@@ -318,12 +497,21 @@ enum SheetRow {
 pub(super) struct SessionSheet {
     search: Entity<InputState>,
     _events: Subscription,
-    listing: Listing,
+    order: SessionOrder,
+    filters: Vec<Filter>,
+    filters_open: bool,
+    items: Rc<Vec<SessionItem>>,
+    loading: bool,
+    error: Option<String>,
+    pub(super) exporting: bool,
+    pub(super) export_error: Option<String>,
     /// The sessions matching the search under their days' headings.
     rows: Rc<Vec<SheetRow>>,
     /// The row of each matching session, in order.
     matches: Vec<usize>,
-    /// Index into `matches`.
+    /// Preserve a deliberate choice when the agent finishes listing, but don't
+    /// scroll past newer results just to keep an automatic highlight.
+    navigated: bool,
     highlight: usize,
     scroll: UniformListScrollHandle,
     /// Whether the sheet was last drawn wide enough for the preview.
@@ -331,6 +519,10 @@ pub(super) struct SessionSheet {
 }
 
 impl SessionSheet {
+    pub(super) fn search_id(&self) -> gpui::EntityId {
+        self.search.entity_id()
+    }
+
     pub(super) fn search_focus(&self, cx: &App) -> FocusHandle {
         self.search.focus_handle(cx)
     }
@@ -338,22 +530,31 @@ impl SessionSheet {
     /// Lays the listing out again for the search, highlighting the first match.
     fn arrange(&mut self, cx: &App) {
         let mut rows = Vec::new();
+        self.export_error = None;
         self.matches.clear();
-        if let Listing::Listed(items) = &self.listing {
-            let query = self.search.read(cx).value();
+        {
+            let query = self.search.read(cx).value().to_lowercase();
             let now = now_seconds();
             let offset = crate::monitor::local_offset(u64::try_from(now).unwrap_or_default());
-            let mut last = None;
-            for (index, item) in items.iter().enumerate() {
-                if !text_matches(&item.text, &query) {
+            let mut heading = 0;
+            for (index, item) in self.items.iter().enumerate() {
+                if !item.matches(&self.filters, &query) {
                     continue;
                 }
-                let day = item
-                    .updated
-                    .map_or(Day::Earlier, |updated| day_group(updated, now, offset));
-                if last != Some(day) {
-                    rows.push(SheetRow::Heading(day));
-                    last = Some(day);
+                let day = match self.order {
+                    SessionOrder::Recent => item
+                        .updated
+                        .map_or(Day::Earlier, |updated| day_group(updated, now, offset))
+                        .title(),
+                    SessionOrder::ProjectFirst if item.in_project => "This project",
+                    SessionOrder::ProjectFirst => "Other projects",
+                };
+                match rows.get_mut(heading) {
+                    Some(SheetRow::Heading(group, count)) if *group == day => *count += 1,
+                    _ => {
+                        heading = rows.len();
+                        rows.push(SheetRow::Heading(day, 1));
+                    }
                 }
                 self.matches.push(rows.len());
                 rows.push(SheetRow::Session(index));
@@ -361,17 +562,15 @@ impl SessionSheet {
         }
         self.rows = Rc::new(rows);
         self.highlight = 0;
+        self.navigated = false;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
 
     /// The highlighted session.
     fn highlighted(&self) -> Option<&SessionItem> {
-        let Listing::Listed(items) = &self.listing else {
-            return None;
-        };
         match self.rows.get(*self.matches.get(self.highlight)?)? {
-            SheetRow::Session(index) => items.get(*index),
-            SheetRow::Heading(_) => None,
+            SheetRow::Session(index) => self.items.get(*index),
+            SheetRow::Heading(..) => None,
         }
     }
 
@@ -380,8 +579,12 @@ impl SessionSheet {
         let Some(&row) = self.matches.get(position) else {
             return;
         };
+        if self.highlight != position {
+            self.export_error = None;
+        }
         self.highlight = position;
-        let row = if row > 0 && matches!(self.rows[row - 1], SheetRow::Heading(_)) {
+        self.navigated = true;
+        let row = if row > 0 && matches!(self.rows[row - 1], SheetRow::Heading(..)) {
             row - 1
         } else {
             row
@@ -397,6 +600,7 @@ impl CompiApp {
         &mut self,
         chat: &str,
         query: &str,
+        order: SessionOrder,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -405,7 +609,8 @@ impl CompiApp {
         };
         model.menu = None;
         let search = cx.new(|cx| {
-            let mut search = InputState::new(window, cx).placeholder("Search sessions");
+            let mut search =
+                InputState::new(window, cx).placeholder("Search sessions, branches or projects");
             search.set_value(query.to_owned(), window, cx);
             search
         });
@@ -440,9 +645,17 @@ impl CompiApp {
         model.sessions = Some(SessionSheet {
             search,
             _events: events,
-            listing: Listing::Reading,
+            order,
+            filters: Vec::new(),
+            filters_open: false,
+            items: Rc::default(),
+            loading: true,
+            error: None,
+            exporting: false,
+            export_error: None,
             rows: Rc::default(),
             matches: Vec::new(),
+            navigated: false,
             highlight: 0,
             scroll: UniformListScrollHandle::new(),
             wide: true,
@@ -450,84 +663,99 @@ impl CompiApp {
         self.read_chat_sessions(chat, cx);
     }
 
-    /// Reads the harness's sessions into chat `chat`'s picker, with the sessions of the
-    /// project's threads in other checkouts, highlighting the newest that is not the
-    /// chat's own.
+    /// Show saved threads without waiting for the agent to start. A late response
+    /// must not update a picker that was closed and reopened on the same chat.
     fn read_chat_sessions(&mut self, chat: &str, cx: &mut Context<Self>) {
-        let Some(sheet) = self
-            .chat
-            .chats
-            .get_mut(chat)
-            .and_then(|model| model.sessions.as_mut())
-        else {
+        let Some((_, content)) = self.chat_pane(chat) else {
             return;
         };
-        sheet.listing = Listing::Reading;
-        sheet.arrange(cx);
+        let Some(model) = self.chat.chats.get_mut(chat) else {
+            return;
+        };
+        let Some(sheet) = model.sessions.as_mut() else {
+            return;
+        };
+        let top = match &model.repo {
+            Repo::At { top, .. } => Some(top.clone()),
+            _ => None,
+        };
+        sheet.loading = true;
+        sheet.error = None;
+        let request = sheet.search.entity_id();
+        let host: SharedString = match self.target.ssh_host() {
+            Some(host) => format!("SSH · {host}").into(),
+            None if cfg!(windows) => "Windows".into(),
+            None if cfg!(target_os = "macos") => "macOS".into(),
+            None => "Linux".into(),
+        };
+        let order = sheet.order;
         let target = self.target.clone();
-        let chat = chat.to_owned();
+        let asked = chat.to_owned();
+        let agent = cx.background_executor().spawn(async move {
+            (|| -> crate::Result<_> { target.connect()?.chat_sessions(&asked) })()
+                .map_err(|error| error.to_string())
+        });
+        let target = self.target.clone();
+        let saved = cx.background_executor().spawn(async move {
+            let threads = crate::gui::workspace::palette::fetch_threads(&target);
+            let project = session_project(
+                &content,
+                top.as_deref(),
+                threads.as_deref().unwrap_or_default(),
+            );
+            let items = threads.map(|threads| {
+                let mut items = saved_sessions(threads, &project, &host);
+                order_sessions(&mut items, order);
+                items
+            });
+            (content, project, host, items)
+        });
         cx.spawn(async move |this, cx| {
-            let asked = chat.clone();
-            let listed = cx
-                .background_executor()
-                .spawn(async move {
-                    let sessions =
-                        (|| -> crate::Result<_> { target.connect()?.chat_sessions(&asked) })()
-                            .map_err(|error| error.to_string())?;
-                    // Without the threads the harness's own listing still stands.
-                    let threads = crate::gui::workspace::palette::fetch_threads(&target).ok();
-                    let others = threads
-                        .clone()
-                        .map(|threads| other_checkouts(threads, &asked, &sessions))
-                        .unwrap_or_default();
-                    let mut items: Vec<SessionItem> = sessions
-                        .into_iter()
-                        .map(|info| {
-                            let mut item = SessionItem::new(info);
-                            item.saved = threads
-                                .iter()
-                                .flatten()
-                                .find(|thread| {
-                                    thread.chat.session.as_deref() == Some(item.info.id.as_str())
-                                })
-                                .map(|thread| thread.chat.id.clone());
-                            item
-                        })
-                        .collect();
-                    items.extend(others);
-                    items.sort_by_key(|item| std::cmp::Reverse(item.updated));
-                    Ok::<_, String>(items)
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                let Some(model) = this.chat.chats.get_mut(&chat) else {
-                    return;
-                };
-                let current = model
-                    .state
-                    .as_ref()
-                    .and_then(|state| state.session.as_deref());
-                let Some(sheet) = model.sessions.as_mut() else {
-                    return;
-                };
-                sheet.listing = match listed {
-                    Ok(items) => Listing::Listed(Rc::new(items)),
-                    Err(error) => Listing::Failed(error),
-                };
+            let (content, project, host, items) = saved.await;
+            let chat = &content.id;
+            let active = this.update(cx, |this, cx| {
+                let model = this.chat.chats.get_mut(chat)?;
+                let sheet = model.sessions.as_mut().filter(|s| s.search.entity_id() == request)?;
+                match items {
+                    Ok(items) => sheet.items = Rc::new(items),
+                    Err(error) => sheet.error = Some(format!("Could not read saved threads: {error}")),
+                }
                 sheet.arrange(cx);
-                if let Listing::Listed(items) = &sheet.listing
-                    && let Some(position) = sheet.matches.iter().position(|&row| {
-                        matches!(sheet.rows[row], SheetRow::Session(index)
-                            if Some(items[index].info.id.as_str()) != current)
-                    })
-                {
-                    sheet.highlight(position);
+                cx.notify();
+                Some(())
+            });
+            if !matches!(active, Ok(Some(()))) { return; }
+            let sessions = agent.await;
+            this.update(cx, |this, cx| {
+                let Some(model) = this.chat.chats.get_mut(chat) else { return };
+                let Some(sheet) = model.sessions.as_mut().filter(|s| s.search.entity_id() == request) else { return };
+                sheet.loading = false;
+                match sessions {
+                    Ok(sessions) => {
+                        if sessions.is_empty() {
+                            cx.notify();
+                            return;
+                        }
+                        let selected = sheet.highlighted().filter(|_| sheet.navigated)
+                            .and_then(|i| i.thread.as_ref()).map(|t| t.id.clone());
+                        let items = Rc::make_mut(&mut sheet.items);
+                        merge_sessions(items, sessions, &content, &project, &host);
+                        order_sessions(items, sheet.order);
+                        sheet.arrange(cx);
+                        if let Some(id) = selected
+                            && let Some(position) = sheet.matches.iter().position(|&row| {
+                                matches!(sheet.rows[row], SheetRow::Session(index)
+                                    if sheet.items[index].thread.as_ref().is_some_and(|t| t.id == id))
+                            })
+                        {
+                            sheet.highlight(position);
+                        }
+                    }
+                    Err(error) => sheet.error = Some(format!("Could not read agent sessions: {error}")),
                 }
                 cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+            }).ok();
+        }).detach();
     }
 
     /// Closes chat `chat`'s session picker, handing the keyboard back to its composer.
@@ -550,41 +778,51 @@ impl CompiApp {
         let Some(model) = self.chat.chats.get(chat) else {
             return;
         };
-        let Some((session, thread)) = model
-            .sessions
-            .as_ref()
-            .and_then(SessionSheet::highlighted)
-            .map(|item| (item.info.id.clone(), item.thread.clone()))
-        else {
+        let Some(item) = model.sessions.as_ref().and_then(SessionSheet::highlighted) else {
             return;
         };
         let current = model
             .state
             .as_ref()
-            .and_then(|state| state.session.as_ref());
-        let resume = current != Some(&session);
-        self.close_chat_sessions(chat, window, cx);
-        match thread {
-            Some(thread) => self.open_thread(thread, window, cx),
-            None if resume => self.resume_chat(chat, Some(session), window, cx),
-            None => {}
+            .and_then(|state| state.session.as_deref());
+        if item.resume_reason().is_some() {
+            return;
+        }
+        let Some((_, source)) = self.chat_pane(chat) else {
+            return;
+        };
+        if item.is_current(chat, current) {
+            self.close_chat_sessions(chat, window, cx);
+        } else if let Some(thread) = item.resume_target(&source) {
+            self.close_chat_sessions(chat, window, cx);
+            self.open_thread(thread, window, cx);
+        } else {
+            let session = item.info.id.clone();
+            self.close_chat_sessions(chat, window, cx);
+            self.resume_chat(chat, Some(session), window, cx);
         }
     }
 
     /// Exports the highlighted session of chat `chat`'s picker as Markdown, the picker
     /// staying open.
     fn export_highlighted_session(&mut self, chat: &str, cx: &mut Context<Self>) {
-        let Some(thread) = self
+        let Some(sheet) = self
             .chat
             .chats
-            .get(chat)
-            .and_then(|model| model.sessions.as_ref())
-            .and_then(SessionSheet::highlighted)
-            .and_then(|item| item.saved.clone())
+            .get_mut(chat)
+            .and_then(|model| model.sessions.as_mut())
+            .filter(|sheet| !sheet.exporting)
         else {
             return;
         };
-        self.export_thread(&thread, cx);
+        let Some(item) = sheet.highlighted() else {
+            return;
+        };
+        let source = item.export_source(chat);
+        sheet.exporting = true;
+        sheet.export_error = None;
+        let picker = (chat.to_owned(), sheet.search_id());
+        self.save_export(source, Some(picker), cx);
     }
 
     /// A click on row `row` of chat `chat`'s picker: highlights its session, and resumes
@@ -607,7 +845,11 @@ impl CompiApp {
         let Some(position) = sheet.matches.iter().position(|&listed| listed == row) else {
             return;
         };
-        if position == sheet.highlight {
+        if position == sheet.highlight
+            && sheet
+                .highlighted()
+                .is_some_and(|item| item.resume_reason().is_none())
+        {
             self.resume_highlighted_session(chat, window, cx);
             return;
         }
@@ -646,6 +888,11 @@ impl CompiApp {
         else {
             return false;
         };
+        if key.key == "tab" {
+            sheet.filters_open = !sheet.filters_open;
+            cx.notify();
+            return true;
+        }
         let last = sheet.matches.len().saturating_sub(1);
         let position = match key.key.as_str() {
             "down" => (sheet.highlight + 1).min(last),
@@ -747,7 +994,7 @@ impl CompiApp {
             .icon(IconName::MessageSquarePlus)
             .into(),
             item("Resume…", |this, chat, window, cx| {
-                this.open_chat_sessions(chat, "", window, cx);
+                this.open_chat_sessions(chat, "", SessionOrder::ProjectFirst, window, cx);
             })
             .icon(IconName::RotateCcwClock)
             .into(),
@@ -804,7 +1051,7 @@ impl CompiApp {
 
     /// The session picker over chat `chat`'s pane: a dimmed backdrop, a click on which
     /// closes it, under a sheet with the search, the list, the highlighted session's
-    /// preview where there is room, and Resume, New session and Close.
+    /// preview where there is room, and a fixed action row.
     pub(super) fn render_chat_sessions(
         &self,
         chat: &ChatContent,
@@ -815,12 +1062,6 @@ impl CompiApp {
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
         let query = sheet.search.read(cx).value();
-        let count = match &sheet.listing {
-            Listing::Listed(items) if !query.trim().is_empty() => {
-                Some(format!("{} of {}", sheet.matches.len(), items.len()))
-            }
-            _ => None,
-        };
         let highlighted = sheet.highlighted();
         // The sheet's width as last laid out decides the preview.
         let measure = {
@@ -855,40 +1096,35 @@ impl CompiApp {
             .flex_none()
             .flex()
             .items_center()
-            .gap_2()
-            .px_2()
+            .gap_3()
+            .px_1()
             .pt_1()
-            .pb_2()
+            .pb_3()
             .border_b_1()
-            .border_color(color(colors.border))
-            .child(controls::glyph(IconName::RotateCcwClock, muted))
-            .child(
-                div()
-                    .flex_none()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Resume a session"),
-            )
+            .border_color(color(colors.line()))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&sheet.search).appearance(true)),
+                    .h(ui_rems(34.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .rounded(ui_rems(RADIUS_CONTROL))
+                    .bg(color(colors.sunken()))
+                    .border_1()
+                    .border_color(color(colors.line()))
+                    .child(controls::glyph(IconName::Search, muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&sheet.search).appearance(false).cleanable(true)),
+                    )
+                    .when(sheet.loading, |field| field.child(controls::spinner(muted))),
             )
-            .when_some(count, |head, count| {
-                head.child(
-                    div()
-                        .flex_none()
-                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                        .text_color(muted)
-                        .child(count),
-                )
-            })
-            .children(controls::kbd("escape").map(|key| {
-                key.outline()
-                    .flex_none()
-                    .text_color(muted)
-                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-            }));
+            .child(self.session_filters(&chat.id, sheet, cx));
         let body = div()
             .flex_1()
             .min_h_0()
@@ -911,42 +1147,34 @@ impl CompiApp {
             chat.id.clone(),
             chat.id.clone(),
         );
-        let export_reason = match highlighted {
-            None => Some("Pick a session first"),
-            Some(item) if item.saved.is_none() => {
-                Some("Compi didn't run this session, so it keeps no copy to export")
-            }
-            Some(_) => None,
-        };
-        let foot = div()
-            .flex_none()
+        let export_reason = highlighted.is_none().then_some("Pick a session first");
+        let new_session = text_button("chat-sessions-new", "New session")
+            .header()
+            .icon(IconName::Plus)
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.close_chat_sessions(&new, window, cx);
+                this.resume_chat(&new, None, window, cx);
+                cx.notify();
+            }));
+        let export = text_button("chat-sessions-export", "Export")
+            .header()
+            .icon(IconName::FileDown)
+            .detail("Save the selected session as Markdown in Downloads")
+            .loading(sheet.exporting)
+            .disabled_because(export_reason)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.export_highlighted_session(&export, cx);
+                cx.notify();
+            }));
+        let actions = div()
             .flex()
+            .flex_none()
             .items_center()
             .gap_2()
-            .px_1()
-            .pt_2()
-            .border_t_1()
-            .border_color(color(colors.border))
             .child(
-                text_button("chat-sessions-new", "New session").on_click(cx.listener(
-                    move |this, _: &ClickEvent, window, cx| {
-                        this.close_chat_sessions(&new, window, cx);
-                        this.resume_chat(&new, None, window, cx);
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(div().flex_1())
-            .child(
-                text_button("chat-sessions-export", "Export")
-                    .disabled_because(export_reason)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.export_highlighted_session(&export, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                text_button("chat-sessions-close", "Close")
+                text_button("chat-sessions-close", "Cancel")
+                    .header()
+                    .ghost()
                     .key("escape")
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.close_chat_sessions(&close, window, cx);
@@ -954,15 +1182,51 @@ impl CompiApp {
                     })),
             )
             .child(
-                text_button("chat-sessions-resume", "Resume")
-                    .primary()
-                    .key("enter")
-                    .disabled_because(highlighted.is_none().then_some("Pick a session first"))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.resume_highlighted_session(&resume, window, cx);
-                        cx.notify();
-                    })),
+                text_button(
+                    "chat-sessions-resume",
+                    if highlighted.is_some_and(|item| item.thread.is_some()) {
+                        "Open thread"
+                    } else {
+                        "Resume"
+                    },
+                )
+                .primary()
+                .header()
+                .key("enter")
+                .disabled_because(match highlighted {
+                    None => Some("Pick a session first"),
+                    Some(item) => item.resume_reason(),
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.resume_highlighted_session(&resume, window, cx);
+                    cx.notify();
+                })),
             );
+        // Keep every button in the measured flex row, including when it wraps.
+        let foot = div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .px_1()
+            .pt_3()
+            .pb_1()
+            .border_t_1()
+            .border_color(color(colors.line()))
+            .child(
+                div()
+                    .flex()
+                    .flex_grow(1.)
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(new_session)
+                    .child(export),
+            )
+            .child(actions);
         let id = chat.id.clone();
         // A click in the sheet keeps the keyboard on its search, not the pane behind.
         let search = sheet.search_focus(cx);
@@ -998,7 +1262,41 @@ impl CompiApp {
             })
             .child(measure)
             .child(head)
+            .when(!sheet.filters.is_empty(), |card| {
+                card.child(self.session_filter_chips(&chat.id, sheet, cx))
+            })
+            .when_some(
+                sheet.error.as_ref().filter(|_| !sheet.loading),
+                |card, error| {
+                    let id = chat.id.clone();
+                    card.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(muted)
+                                    .child(error.clone()),
+                            )
+                            .child(text_button("chat-sessions-retry", "Retry").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.read_chat_sessions(&id, cx);
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                },
+            )
             .child(body)
+            .when_some(sheet.export_error.as_ref(), |card, error| {
+                card.child(div().px_2().py_1().text_color(muted).child(error.clone()))
+            })
             .child(foot);
         super::super::motion::reveal(
             chat_element_id("chat-sessions-in", &chat.id),
@@ -1037,50 +1335,49 @@ impl CompiApp {
                 .min_h_0()
                 .into_any_element()
         };
-        let items = match &sheet.listing {
-            Listing::Reading => return note("Reading sessions…".to_owned(), None),
-            Listing::Failed(error) => {
-                let id = chat.id.clone();
-                let retry = text_button("chat-sessions-retry", "Retry").on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
-                        this.read_chat_sessions(&id, cx);
-                        cx.notify();
-                    },
-                ));
-                return note(
-                    format!("Could not read sessions: {error}"),
-                    Some(retry.into_any_element()),
-                );
+        if sheet.matches.is_empty() {
+            if sheet.loading {
+                return note("Reading sessions…".to_owned(), None);
             }
-            Listing::Listed(items) if items.is_empty() => {
-                return note("No earlier sessions in this project".to_owned(), None);
-            }
-            Listing::Listed(_) if sheet.matches.is_empty() => {
+            if !sheet.filters.is_empty() {
                 let id = chat.id.clone();
-                let clear = text_button("chat-sessions-clear", "Clear search").on_click(
-                    cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        if let Some(sheet) = this
-                            .chat
-                            .chats
-                            .get_mut(&id)
-                            .and_then(|model| model.sessions.as_mut())
-                        {
-                            // Setting the value reports no change.
-                            sheet
-                                .search
-                                .update(cx, |search, cx| search.set_value("", window, cx));
-                            sheet.arrange(cx);
-                        }
-                        cx.notify();
+                let clear = text_button("clear-session-filters", "Clear filters").on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.change_session_filter(&id, None, None, window, cx)
                     }),
                 );
                 return note(
-                    format!("No session matches “{}”", query.trim()),
+                    "No sessions match these filters".to_owned(),
                     Some(clear.into_any_element()),
                 );
             }
-            Listing::Listed(items) => items.clone(),
-        };
+            if query.trim().is_empty() {
+                return note("No earlier sessions".to_owned(), None);
+            }
+            let id = chat.id.clone();
+            let clear = text_button("chat-sessions-clear", "Clear search").on_click(cx.listener(
+                move |this, _: &ClickEvent, window, cx| {
+                    if let Some(sheet) = this
+                        .chat
+                        .chats
+                        .get_mut(&id)
+                        .and_then(|model| model.sessions.as_mut())
+                    {
+                        // Setting the value reports no change.
+                        sheet
+                            .search
+                            .update(cx, |search, cx| search.set_value("", window, cx));
+                        sheet.arrange(cx);
+                    }
+                    cx.notify();
+                },
+            ));
+            return note(
+                format!("No session matches “{}”", query.trim()),
+                Some(clear.into_any_element()),
+            );
+        }
+        let items = sheet.items.clone();
         let rows = sheet.rows.clone();
         let highlighted = sheet.matches.get(sheet.highlight).copied();
         let current = model.state.as_ref().and_then(|state| state.session.clone());
@@ -1089,70 +1386,75 @@ impl CompiApp {
         uniform_list(
             "chat-sessions-list",
             rows.len(),
-            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                 range
                     .map(|row| match rows[row] {
-                        SheetRow::Heading(day) => div()
+                        SheetRow::Heading(day, count) => div()
                             .id(("chat-sessions-heading", row))
-                            .h(ui_rems(HEIGHT_ROW))
-                            .px_2()
-                            .pb_1()
+                            .w_full()
+                            .h(ui_rems(SESSION_ROW))
+                            .px_3()
                             .flex()
-                            .items_end()
+                            .items_center()
+                            .justify_between()
                             .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(muted)
-                            .child(day.title())
+                            .child(div().child(day))
+                            .child(div().child(count.to_string()))
                             .into_any_element(),
                         SheetRow::Session(index) => {
                             let item = &items[index];
                             let lit = Some(row) == highlighted;
-                            let here = current.as_deref() == Some(item.info.id.as_str());
+                            let here = item.is_current(&id, current.as_deref());
                             let dim = |text: gpui::Div| {
                                 text.text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                                     .text_color(muted)
                             };
                             let age = item.age(now);
                             let id = id.clone();
-                            controls::menu_row(("chat-session", row), lit, false, cx)
+                            div()
+                                .id(("chat-session", row))
                                 .w_full()
-                                .h(ui_rems(HEIGHT_ROW))
-                                .gap_x_2()
-                                .child(div().flex_none().w(ui_rems(ICON_GLYPH)).when(
-                                    here,
-                                    |mark| {
-                                        mark.child(
-                                            gpui_component::Icon::new(IconName::Check)
-                                                .with_size(Size::XSmall)
-                                                .text_color(muted),
-                                        )
-                                    },
-                                ))
-                                .child(div().min_w_0().truncate().child(item.label.clone()))
+                                .h(ui_rems(SESSION_ROW))
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .px_3()
+                                .rounded(ui_rems(RADIUS_CONTROL))
+                                .cursor_pointer()
+                                .when(lit, |line| {
+                                    line.bg(color(blend_rgb(colors.overlay(), colors.accent, 0.14)))
+                                })
+                                .when(!lit, |line| {
+                                    line.hover(|s| s.bg(color(colors.surface_hover)))
+                                })
+                                .child(this.project_icon(Some(&item.project), ICON_MARK))
                                 .child(
-                                    dim(div().flex_1().min_w_0().truncate())
-                                        .children(item.detail.clone()),
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(item.label.clone()),
+                                        )
+                                        .child(dim(item.context_line(muted))),
                                 )
-                                .when(here, |line| {
+                                .when(here && !item.missing, |line| {
                                     line.child(dim(div().flex_none()).child("current"))
                                 })
-                                .children(item.place.clone().map(|place| {
-                                    dim(div().flex_none().max_w(ui_rems(160.0)))
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            gpui_component::Icon::new(IconName::GitBranch)
-                                                .with_size(Size::XSmall)
-                                                .text_color(muted),
-                                        )
-                                        .child(div().min_w_0().truncate().child(place))
-                                }))
-                                .children(age.map(|age| dim(div().flex_none()).child(age)))
-                                .children(item.info.size.map(|size| {
-                                    dim(div().flex_none().w(ui_rems(56.0)).text_right())
-                                        .child(size_label(size))
-                                }))
+                                .when(item.missing, |line| {
+                                    line.child(dim(div().flex_none()).child("Missing checkout"))
+                                })
+                                .children(
+                                    age.filter(|_| !item.missing)
+                                        .map(|age| dim(div().flex_none()).child(age)),
+                                )
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.click_chat_session(&id, row, window, cx);
                                     cx.notify();
@@ -1175,81 +1477,92 @@ impl CompiApp {
     fn render_session_preview(&self, item: &SessionItem) -> AnyElement {
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
-        let fact = |name: &'static str, value: String| {
-            div()
-                .flex()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_none()
-                        .w(ui_rems(64.0))
-                        .text_color(muted)
-                        .child(name),
-                )
-                .child(div().flex_1().min_w_0().child(value))
-        };
         let block = |name: &'static str, text: Option<&String>| {
             text.filter(|text| !text.trim().is_empty()).map(|text| {
                 div()
+                    .flex_none()
                     .flex()
                     .flex_col()
                     .gap_1()
                     .child(
                         div()
+                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                             .text_color(muted)
                             .font_weight(FontWeight::MEDIUM)
                             .child(name),
                     )
-                    .child(div().child(text.trim().to_owned()))
+                    .child(
+                        div()
+                            .line_height(ui_rems(UI_BODY_LINE_HEIGHT))
+                            .child(text.trim().to_owned()),
+                    )
             })
         };
         let info = &item.info;
-        let updated = item.age(now_seconds()).map(|age| {
-            match item
-                .updated
-                .and_then(|at| u64::try_from(at).ok())
-                .map(crate::monitor::format_local_time)
-            {
-                Some(date) => format!("{age} · {}", date.get(..16).unwrap_or(&date)),
-                None => age,
+        let mut details = item
+            .updated
+            .and_then(|at| u64::try_from(at).ok())
+            .map(crate::monitor::format_local_time)
+            .or_else(|| info.updated.clone())
+            .unwrap_or_default();
+        if let Some(size) = info.size {
+            if !details.is_empty() {
+                details.push_str(" · ");
             }
-        });
+            details.push_str(&size_label(size));
+        }
         div()
             .id("chat-session-preview")
             .flex_none()
             .w(ui_rems(PREVIEW_WIDTH))
             .ml_2()
-            .pl_3()
-            .pr_1()
-            .py_2()
+            .pl_4()
+            .pr_2()
+            .py_4()
             .border_l_1()
-            .border_color(color(colors.border))
+            .border_color(color(colors.line()))
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_4()
             .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
             .child(
                 div()
-                    .text_size(ui_rems(UI_BODY_TEXT_SIZE))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(item.label.clone()),
-            )
-            .child(
-                div()
+                    .flex_none()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                    .children(info.folder.clone().map(|folder| fact("Folder", folder)))
-                    .children(
-                        item.place
-                            .clone()
-                            .map(|place| fact("Checkout", place.to_string())),
+                    .child(
+                        div()
+                            .text_size(ui_rems(17.))
+                            .line_height(ui_rems(23.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(item.label.clone()),
                     )
-                    .children(updated.map(|updated| fact("Updated", updated)))
-                    .children(info.size.map(|size| fact("Size", size_label(size)))),
+                    .child(div().child(item.place.clone()))
+                    .when_some(item.branch.as_ref(), |header, branch| {
+                        header.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(controls::glyph(IconName::GitBranch, muted))
+                                .child(div().min_w_0().flex_1().child(branch.clone())),
+                        )
+                    })
+                    .when(!details.is_empty(), |header| {
+                        header.child(
+                            div()
+                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                                .text_color(muted)
+                                .child(details),
+                        )
+                    }),
             )
+            .when_some(item.resume_reason(), |preview, reason| {
+                preview.child(div().text_color(muted).child(reason))
+            })
+            .children(block("Folder", info.folder.as_ref()))
             .children(block("First prompt", info.first_prompt.as_ref()))
             .children(block("Last reply", info.last_reply.as_ref()))
             .into_any_element()
@@ -1259,8 +1572,9 @@ impl CompiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use compi_protocol::chat::{ChatHarness, ChatWorktree, ThreadActivity};
+    use compi_protocol::chat::{ChatHarness, ChatWorktree, SessionCheckout};
     use compi_protocol::{ContentEnvironment, Project};
+    use filters::Facet;
 
     #[test]
     fn session_times_read_as_ages() {
@@ -1306,6 +1620,7 @@ mod tests {
     #[test]
     fn sessions_match_every_word_anywhere() {
         let session = ChatSessionInfo {
+            checkout: None,
             id: "0193-ABC".to_owned(),
             title: Some("Fix login".to_owned()),
             updated: None,
@@ -1317,7 +1632,7 @@ mod tests {
         let text = search_text(&session);
         assert!(text_matches(&text, ""));
         assert!(text_matches(&text, "oauth"));
-        assert!(text_matches(&text, "LOGIN  fix"));
+        assert!(text_matches(&text, "login  fix"));
         assert!(text_matches(&text, "work abc"));
         assert!(text_matches(&text, "page hangs"));
         assert!(!text_matches(&text, "login logout"));
@@ -1339,6 +1654,7 @@ mod tests {
             branch: branch.to_owned(),
         });
         ThreadInfo {
+            checkout: None,
             chat,
             title: Some(format!("{id} title")),
             title_source: None,
@@ -1356,6 +1672,7 @@ mod tests {
 
     fn listed(id: &str) -> ChatSessionInfo {
         ChatSessionInfo {
+            checkout: None,
             id: id.to_owned(),
             title: None,
             updated: None,
@@ -1366,54 +1683,188 @@ mod tests {
         }
     }
 
-    fn ids(items: &[SessionItem]) -> Vec<&str> {
-        items.iter().map(|item| item.info.id.as_str()).collect()
+    fn matches(items: &[SessionItem], filters: &[Filter], query: &str) -> Vec<String> {
+        items
+            .iter()
+            .filter(|item| item.matches(filters, &query.to_lowercase()))
+            .map(|item| {
+                item.thread
+                    .as_ref()
+                    .map_or(&item.info.id, |chat| &chat.id)
+                    .clone()
+            })
+            .collect()
     }
 
     #[test]
-    fn the_main_checkout_finds_its_worktree_threads_sessions() {
-        let mut other_harness = thread("claude", "/wt/c", Some("s-claude"), Some("compi/c"));
-        other_harness.chat.harness = ChatHarness::Claude;
-        let mut other_project = thread("elsewhere", "/wt/x", Some("s-x"), Some("compi/x"));
-        other_project.project.as_mut().unwrap().root = "/work/other".to_owned();
+    fn fresh_drafts_find_the_main_checkout_and_sibling_worktrees() {
+        let mut sibling = thread("other", "/wt/b", Some("s-b"), Some("compi/login"));
+        sibling.title = Some("  ".into());
+        sibling.chat.harness = ChatHarness::Claude;
+        let mut unrelated = thread("unrelated", "/other", Some("s-c"), None);
+        unrelated.project.as_mut().unwrap().root = "/other".into();
         let threads = vec![
             thread("main", REPO, Some("s-main"), None),
-            thread("worktree", "/wt/a", Some("s-a"), Some("compi/rubbery")),
-            // Not started yet: no session to open.
-            thread("draft", "/wt/b", None, Some("compi/b")),
-            // The harness listed it already.
-            thread("sibling", REPO, Some("s-listed"), None),
-            other_harness,
-            other_project,
+            thread("a", "/wt/a", Some("s-a"), Some("compi/tests")),
+            sibling,
+            unrelated,
         ];
-        let found = other_checkouts(threads, "main", &[listed("s-listed")]);
-        assert_eq!(ids(&found), ["s-a"]);
-        let item = &found[0];
-        assert_eq!(item.place.as_deref(), Some("compi/rubbery"));
-        assert_eq!(
-            item.thread.as_ref().map(|chat| chat.id.as_str()),
-            Some("worktree")
+        for draft in [
+            thread("draft", REPO, None, None),
+            thread("draft", "/wt/a", None, None),
+            thread("draft", "/wt/new", None, Some("compi/new")),
+        ] {
+            let project = session_project(&draft.chat, None, &threads);
+            let mut items = saved_sessions(threads.clone(), &project, &"Linux".into());
+            order_sessions(&mut items, SessionOrder::ProjectFirst);
+            assert_eq!(
+                matches(&items, &[], ""),
+                ["main", "a", "other", "unrelated"]
+            );
+            let project_filter = Filter::new(Facet::Project, &items[0]);
+            assert_eq!(
+                matches(&items, &[project_filter], ""),
+                ["main", "a", "other"]
+            );
+            assert_eq!(matches(&items, &[], "LOGIN app Claude"), ["other"]);
+            assert_eq!(matches(&items, &[], "s-c"), ["unrelated"]);
+            assert_eq!(items[2].label.as_ref(), "compi/login");
+            assert_eq!(items[2].branch.as_deref(), Some("compi/login"));
+            assert_eq!(items[2].project, items[0].project);
+            assert!(items[0].branch.is_none());
+            assert_eq!(items[2].thread.as_ref().unwrap().folder, "/wt/b");
+        }
+    }
+
+    #[test]
+    fn a_draft_inside_a_repo_matches_its_worktrees_even_before_a_main_thread_exists() {
+        let mut worktree = thread("reviews", "/wt/r", Some("review"), Some("compi/review"));
+        worktree.project = None;
+        let draft = thread("new", "/work/app/src", None, None);
+        let project = session_project(&draft.chat, Some(REPO), &[]);
+        let items = saved_sessions(vec![worktree], &project, &"Linux".into());
+        assert!(items[0].in_project);
+        assert_eq!(matches(&items, &[], "review"), ["reviews"]);
+    }
+
+    #[test]
+    fn agent_previews_enrich_the_correct_saved_thread_without_hiding_others() {
+        let main = thread("owner", REPO, Some("shared"), None);
+        let mut wsl = thread("linux", "/mnt/c/app", Some("shared"), None);
+        wsl.chat.environment = ContentEnvironment::Wsl {
+            distribution: "Ubuntu".into(),
+        };
+        wsl.project = Some(Project {
+            environment: wsl.chat.environment.clone(),
+            root: "/mnt/c/app".into(),
+        });
+        let project = main.project.as_ref().unwrap();
+        let mut items = saved_sessions(
+            vec![wsl, main.clone(), thread("offline", REPO, None, None)],
+            project,
+            &"Linux".into(),
         );
-        assert_eq!(item.label.as_ref(), "worktree title");
-        assert_eq!(item.updated, Some(1000));
-        assert!(text_matches(&item.text, "rubbery"));
+        let mut info = listed("shared");
+        info.first_prompt = Some("OAuth redirect".into());
+        merge_sessions(
+            &mut items,
+            vec![info, listed("external")],
+            &main.chat,
+            project,
+            &"Linux".into(),
+        );
+        assert_eq!(
+            matches(&items, &[Filter::new(Facet::Project, &items[1])], ""),
+            ["owner", "offline", "external"]
+        );
+        assert_eq!(matches(&items, &[], "shared ubuntu"), ["linux"]);
+        assert_eq!(matches(&items, &[], "owner OAuth"), ["owner"]);
+        assert!(!items[0].is_current("owner", Some("shared")));
+        assert!(items[1].is_current("owner", Some("shared")));
     }
 
     #[test]
-    fn a_worktree_finds_the_main_checkouts_and_other_worktrees_threads() {
-        let threads = vec![
-            thread("main", REPO, Some("s-main"), None),
-            thread("a", "/wt/a", Some("s-a"), Some("compi/a")),
-            thread("a-too", "/wt/a", Some("s-a2"), Some("compi/a")),
-            thread("b", "/wt/b", Some("s-b"), Some("compi/b")),
-        ];
-        // Its own folder's other thread is the harness's to list.
-        assert_eq!(ids(&other_checkouts(threads, "a", &[])), ["s-main", "s-b"]);
+    fn order_never_hides_another_project_and_filters_can_be_combined() {
+        let mut local = thread("local", REPO, None, None);
+        let project = local.project.clone().unwrap();
+        local.checkout = Some(SessionCheckout {
+            project: project.clone(),
+            branch: Some("main".into()),
+            linked: false,
+            missing: false,
+        });
+        let mut linked = thread("linked", "/wt/a", Some("wt"), Some("topic"));
+        linked.activity = ThreadActivity::Working;
+        linked.updated_ms += 2000;
+        let mut other = thread("other", "/other", None, None);
+        other.project.as_mut().unwrap().root = "/other".into();
+        other.updated_ms += 5000;
+        let mut items = saved_sessions(vec![local, linked, other], &project, &"SSH · dev".into());
+        order_sessions(&mut items, SessionOrder::Recent);
+        assert_eq!(matches(&items, &[], ""), ["other", "linked", "local"]);
+        order_sessions(&mut items, SessionOrder::ProjectFirst);
+        assert_eq!(matches(&items, &[], ""), ["linked", "local", "other"]);
+        assert_eq!(matches(&items, &[], "main"), ["local"]);
+        let mut filters: Vec<_> = [
+            Facet::Branch,
+            Facet::Activity,
+            Facet::Environment,
+            Facet::Agent,
+        ]
+        .into_iter()
+        .map(|facet| Filter::new(facet, &items[0]))
+        .collect();
+        assert_eq!(matches(&items, &filters, "topic"), ["linked"]);
+        filters.push(Filter::new(Facet::Checkout, &items[1]));
+        assert!(matches(&items, &filters, "").is_empty());
+        assert_eq!(
+            matches(&items, &[Filter::new(Facet::Checkout, &items[1])], ""),
+            ["local"]
+        );
     }
 
     #[test]
-    fn a_chat_not_kept_as_a_thread_finds_none() {
-        let threads = vec![thread("a", "/wt/a", Some("s-a"), Some("compi/a"))];
-        assert!(other_checkouts(threads, "unsaved", &[]).is_empty());
+    fn cross_checkout_resume_keeps_location_and_missing_history_stays_exportable() {
+        let mut saved = thread("removed", "/wt/old", Some("old"), Some("retired"));
+        let project = saved.project.clone().unwrap();
+        saved.checkout = Some(SessionCheckout {
+            project: project.clone(),
+            branch: Some("retired".into()),
+            linked: true,
+            missing: true,
+        });
+        let host = "Linux".into();
+        let mut items = saved_sessions(vec![saved], &project, &host);
+        let source = thread("source", "/wt/current", None, Some("current"));
+        let mut external = listed("elsewhere");
+        external.folder = Some("/different".into());
+        external.checkout = Some(SessionCheckout {
+            project: Project {
+                root: "/different".into(),
+                environment: ContentEnvironment::Host,
+            },
+            branch: Some("release".into()),
+            linked: false,
+            missing: false,
+        });
+        merge_sessions(&mut items, vec![external], &source.chat, &project, &host);
+        assert_eq!(matches(&items, &[], "retired"), ["removed"]);
+        assert!(items[0].resume_reason().is_some());
+        assert!(
+            matches!(items[0].export_source("source"), export::Source::Thread(id) if id == "removed")
+        );
+        assert!(!items[1].in_project && !items[1].linked);
+        let target = items[1].resume_target(&source.chat).unwrap();
+        assert_eq!(target.folder, "/different");
+        assert_eq!(target.session.as_deref(), Some("elsewhere"));
+        assert!(target.worktree.is_none());
+        items[1].missing = true;
+        assert!(items[1].resume_reason().is_some());
+        let export::Source::Agent { chat, session } = items[1].export_source("source") else {
+            panic!("agent-only transcript must remain exportable");
+        };
+        assert_eq!(chat, "source");
+        assert_eq!(session.id, "elsewhere");
+        assert_eq!(session.folder.as_deref(), Some("/different"));
     }
 }

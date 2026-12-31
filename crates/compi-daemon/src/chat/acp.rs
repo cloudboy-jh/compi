@@ -38,13 +38,6 @@ const AGENT_POLL: Duration = Duration::from_secs(2);
 pub(super) struct Acp {
     can_load: bool,
     can_list: bool,
-    /// The folder each listed session was saved under. OMP lists a folder's sessions
-    /// under every name of it (a link and its target) but loads one only under the name
-    /// it was saved with.
-    session_folders: HashMap<String, String>,
-    /// Titles from listings Compi already needed. Loading doesn't necessarily
-    /// repeat the session's name in session_info_update.
-    session_titles: HashMap<String, String>,
     /// The harness takes prompts into a running turn (`_session/steering`).
     can_steer: bool,
     /// A plans request is out; another waits for it.
@@ -530,7 +523,6 @@ impl Chat {
                 },
                 Ok(result),
             ) => {
-                inner.note_folders(&result);
                 listed.extend(sessions(&result));
                 match next_cursor(&result, pages) {
                     Some(cursor) => self.list_page(
@@ -551,24 +543,28 @@ impl Chat {
                 let _ = reply.send(Err(error));
             }
             (Pending::Locate { session, pages }, result) => {
-                let cursor = result.ok().and_then(|result| {
-                    inner.note_folders(&result);
-                    next_cursor(&result, pages)
-                });
-                match (inner.acp().session_folders.get(&session).cloned(), cursor) {
-                    (Some(folder), _) => self.load_session(inner, session, &folder),
-                    (None, Some(cursor)) => self.list_page(
+                if inner.state.session.as_deref() != Some(&session) {
+                    return;
+                }
+                let page = result.unwrap_or(Value::Null);
+                let saved = page["sessions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|item| item["sessionId"] == session);
+                if saved.is_none()
+                    && let Some(cursor) = next_cursor(&page, pages)
+                {
+                    self.list_page(
                         inner,
                         Some(cursor),
                         Pending::Locate {
                             session,
                             pages: pages + 1,
                         },
-                    ),
-                    (None, None) => {
-                        let folder = inner.agent_folder().to_owned();
-                        self.load_session(inner, session, &folder);
-                    }
+                    );
+                } else {
+                    self.load_session(inner, session, saved);
                 }
             }
             (Pending::Steer(prompt), Ok(result)) if result["outcome"] == "injected" => {
@@ -618,25 +614,15 @@ impl Chat {
         inner.request("_omp/usage", json!({}), Pending::Plans);
     }
 
-    /// Loads `session`, whose history the harness replays, in the folder it was saved
-    /// under (looked up in the listing first when not known yet), or starts a new one.
+    /// Only a listing scoped to this chat can supply an alias for its folder. OMP
+    /// may list a link and its target together but load only with the saved spelling.
     pub(super) fn open_session(&self, inner: &mut Inner, session: Option<String>) {
         let acp = inner.acp_state();
-        let (can_load, can_list) = (acp.can_load, acp.can_list);
-        let saved_in = session
-            .as_ref()
-            .and_then(|session| acp.session_folders.get(session).cloned());
-        match session.filter(|_| can_load) {
-            Some(session) => match saved_in {
-                Some(folder) => self.load_session(inner, session, &folder),
-                None if can_list => {
-                    self.list_page(inner, None, Pending::Locate { session, pages: 1 });
-                }
-                None => {
-                    let folder = inner.agent_folder().to_owned();
-                    self.load_session(inner, session, &folder);
-                }
-            },
+        match session.filter(|_| acp.can_load) {
+            Some(session) if acp.can_list => {
+                self.list_page(inner, None, Pending::Locate { session, pages: 1 });
+            }
+            Some(session) => self.load_session(inner, session, None),
             None => {
                 let cwd = inner.agent_folder().to_owned();
                 inner.request(
@@ -648,12 +634,19 @@ impl Chat {
         }
     }
 
-    fn load_session(&self, inner: &mut Inner, session: String, folder: &str) {
+    fn load_session(&self, inner: &mut Inner, session: String, saved: Option<&Value>) {
+        // Loading doesn't necessarily repeat the name in session_info_update.
         if (inner.generated || inner.state.title.is_none())
-            && let Some(title) = inner.acp_state().session_titles.get(&session).cloned()
+            && let Some(title) = saved.and_then(|item| item["title"].as_str())
+            && !title.trim().is_empty()
         {
-            inner.emit(ChatEvent::Title { title: Some(title) });
+            inner.emit(ChatEvent::Title {
+                title: Some(title.to_owned()),
+            });
         }
+        let folder = saved
+            .and_then(|item| item["cwd"].as_str())
+            .unwrap_or_else(|| inner.agent_folder());
         inner.request(
             "session/load",
             json!({ "sessionId": session, "cwd": folder, "mcpServers": [] }),
@@ -661,9 +654,13 @@ impl Chat {
         );
     }
 
-    /// Asks for a page of the sessions in the chat's folder; `None` is the first.
+    /// Without `cwd` OMP lists all projects. Only locating a session to load
+    /// in this chat is scoped to its checkout.
     fn list_page(&self, inner: &mut Inner, cursor: Option<String>, pending: Pending) {
-        let mut params = json!({ "cwd": inner.agent_folder() });
+        let mut params = json!({});
+        if matches!(pending, Pending::Locate { .. }) {
+            params["cwd"] = inner.agent_folder().into();
+        }
         if let Some(cursor) = cursor {
             params["cursor"] = cursor.into();
         }
@@ -810,7 +807,7 @@ pub(super) fn set_option(inner: &mut Inner, option: String, value: String) -> Re
     Ok(())
 }
 
-/// Asks the running harness for its sessions in the chat's folder, page by page.
+/// Asks the running harness for its sessions across projects, page by page.
 pub(super) fn list_sessions(
     chat: &Chat,
     inner: &mut Inner,
@@ -1021,26 +1018,6 @@ impl Inner {
         #[cfg(test)]
         self.acp().sent.push(message.clone());
         self.write(&message);
-    }
-
-    /// Remembers the folder each session in a listing page was saved under.
-    fn note_folders(&mut self, result: &Value) {
-        for session in result["sessions"].as_array().into_iter().flatten() {
-            if let (Some(id), Some(folder)) =
-                (session["sessionId"].as_str(), session["cwd"].as_str())
-            {
-                self.acp()
-                    .session_folders
-                    .insert(id.to_owned(), folder.to_owned());
-                if let Some(title) = session["title"].as_str().filter(|s| !s.trim().is_empty()) {
-                    self.acp()
-                        .session_titles
-                        .insert(id.to_owned(), title.to_owned());
-                } else {
-                    self.acp().session_titles.remove(id);
-                }
-            }
-        }
     }
 
     /// The harness's settings, from `configOptions`; only select settings are offered.
@@ -1732,7 +1709,7 @@ fn plans(result: &Value) -> Vec<ChatPlan> {
 
 /// OMP filters empty sessions itself. Its message count only covers the file prefix,
 /// which a large system prompt can fill before the first message.
-fn sessions(result: &Value) -> Vec<ChatSessionInfo> {
+fn sessions(result: &Value) -> impl Iterator<Item = ChatSessionInfo> {
     result["sessions"]
         .as_array()
         .into_iter()
@@ -1746,12 +1723,12 @@ fn sessions(result: &Value) -> Vec<ChatSessionInfo> {
                     .map(str::to_owned),
                 updated: session["updatedAt"].as_str().map(str::to_owned),
                 folder: session["cwd"].as_str().map(str::to_owned),
+                checkout: None,
                 size: session["_meta"]["size"].as_u64(),
                 first_prompt: None,
                 last_reply: None,
             })
         })
-        .collect()
 }
 
 /// The cursor of a listing's next page, unless `pages` were read already.

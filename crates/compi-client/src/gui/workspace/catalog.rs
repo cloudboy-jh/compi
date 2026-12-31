@@ -7,7 +7,6 @@ use crate::theme::{AppearanceMode, ThemeDefinition, ThemeId};
 use crate::theme_store::ThemeLibrary;
 use gpui::Entity;
 use gpui::PathPromptOptions;
-use gpui_component::Sizable as _;
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 
 // One local store job at a time, including across native windows. The library also
@@ -1406,12 +1405,9 @@ impl CompiApp {
                     .relative()
                     .flex_1()
                     .min_w(ui_rems(120.0))
-                    .child(
-                        gpui_component::input::Input::new(search)
-                            .appearance(true)
-                            .cleanable(true)
-                            .with_size(gpui_component::Size::Small),
-                    )
+                    .child(controls::input(
+                        gpui_component::input::Input::new(search).cleanable(true),
+                    ))
                     .child(self.settings_focus_anchor(
                         self.settings_focused(row, SettingsAction::ThemeSearch),
                         cx,
@@ -1683,7 +1679,7 @@ impl CompiApp {
         let star = div()
             .id(("theme-star", index))
             .flex_none()
-            .size(ui_rems(HEIGHT_INLINE))
+            .size(ui_rems(HEIGHT_COMPACT))
             .flex()
             .items_center()
             .justify_center()

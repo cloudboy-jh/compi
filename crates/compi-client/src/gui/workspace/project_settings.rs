@@ -12,8 +12,7 @@
 //! and deletes its threads, after asking; never while a tab is open in it.
 
 use super::settings::{
-    ITEM_MARK_TILE, RowCx, SettingsAction, SettingsHost, Stop, settings_card, settings_group_label,
-    share_config_change,
+    ITEM_MARK_TILE, RowCx, SettingsAction, SettingsHost, Stop, settings_card, share_config_change,
 };
 use super::*;
 use crate::config::{ChatWorktreeMode, ProjectSettings, project_folder_key, project_from_key};
@@ -21,7 +20,6 @@ use crate::gui::controls::{ChipTone, IconName};
 use compi_protocol::chat::ChatHarness;
 use compi_protocol::{ContentEnvironment, Project, SettingsSection};
 use gpui::Entity;
-use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -1165,12 +1163,7 @@ impl CompiApp {
                 .relative()
                 .w_full()
                 .max_w(ui_rems(360.0))
-                .child(
-                    Input::new(&fields.search)
-                        .appearance(true)
-                        .cleanable(true)
-                        .with_size(gpui_component::Size::Small),
-                )
+                .child(controls::input(Input::new(&fields.search).cleanable(true)))
                 .child(self.settings_focus_anchor(focused, cx))
         });
         let list = |members: &[usize]| {
@@ -1233,32 +1226,20 @@ impl CompiApp {
         folded: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let colors = *self.colors();
-        let muted = color(modal_text_color(colors.muted, &colors));
-        let action = SettingsAction::ArchivedProjects;
-        let focused = self.settings_focused(row, action);
-        controls::highlight(
-            focused,
-            div()
-                .id("projects-archived")
-                .flex()
-                .items_center()
-                .gap_1()
-                .cursor_pointer()
-                .on_click(self.settings_click(row, action, cx))
-                .child(controls::glyph(
-                    if folded {
-                        IconName::ChevronRight
-                    } else {
-                        IconName::ChevronDown
-                    },
-                    muted,
-                ))
-                .child(settings_group_label(format!("Archived · {count}"), &colors)),
+        self.settings_control(
+            row,
+            SettingsAction::ArchivedProjects,
+            controls::text_button("projects-archived", format!("Archived · {count}"))
+                .header()
+                .ghost()
+                .quiet()
+                .icon(if folded {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                }),
             cx,
         )
-        .child(self.settings_focus_anchor(focused, cx))
-        .into_any_element()
     }
 
     /// A compact row opens the project's dedicated detail.
@@ -1371,11 +1352,20 @@ impl CompiApp {
                 controls::text_button(id, "Reset")
                     .header()
                     .ghost()
+                    .quiet()
                     .detail(back),
                 cx,
             )
         };
-        let buttons = || div().flex().flex_wrap().items_center().gap_2();
+        let buttons = || {
+            div()
+                .min_w_0()
+                .max_w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+        };
         let line = |child: AnyElement| {
             div()
                 .min_w_0()
@@ -1437,13 +1427,12 @@ impl CompiApp {
             div()
                 .relative()
                 // A stacked row gives the field the row's width, its Reset beside it.
-                .when(row.compact, |field| field.flex_1().min_w(ui_rems(120.0)))
+                .min_w_0()
+                .when(row.compact, |field| {
+                    field.flex_1().flex_basis(ui_rems(120.0))
+                })
                 .when(!row.compact, |field| field.w(ui_rems(220.0)))
-                .child(
-                    Input::new(&fields.name)
-                        .appearance(true)
-                        .with_size(gpui_component::Size::Small),
-                )
+                .child(controls::input(Input::new(&fields.name)))
                 .child(self.settings_focus_anchor(focused, cx))
         });
         let name_detail = match &settings.name {
@@ -1520,8 +1509,8 @@ impl CompiApp {
             .when_some(settings.group.clone(), |controls, group| {
                 controls.child(
                     div()
-                        .flex_none()
-                        .mr_1()
+                        .min_w_0()
+                        .max_w_full()
                         .truncate()
                         .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
                         .text_color(muted)
@@ -1613,6 +1602,7 @@ impl CompiApp {
             controls::text_button("project-remove", "Remove from Compi…")
                 .header()
                 .danger()
+                .shrink()
                 .icon(IconName::Trash)
                 .detail("Forgets its settings and deletes its threads; files on disk stay")
                 .disabled_because(self.project_tabs_refusal(project)),

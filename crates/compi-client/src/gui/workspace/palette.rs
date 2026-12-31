@@ -602,14 +602,6 @@ impl CompiApp {
     /// Deletes thread `chat` off the UI thread, then lists the threads again. The daemon
     /// refuses while a pane or view holds the thread; its reason shows.
     pub(super) fn delete_thread(&mut self, chat: String, cx: &mut Context<Self>) {
-        let worktree_chat = self
-            .palette_thread(&chat)
-            .filter(|thread| thread.chat.worktree.is_some())
-            .map(|thread| thread.chat.clone());
-        if let Some(chat_content) = worktree_chat {
-            self.remove_worktree_flow(chat_content, None, false, cx);
-            return;
-        }
         let target = self.target.clone();
         cx.spawn(async move |this, cx| {
             let asked = chat.clone();
@@ -635,7 +627,7 @@ impl CompiApp {
     }
 
     /// Updates palette and sidebar thread lists after thread `chat` is deleted.
-    pub(super) fn finish_thread_deleted(&mut self, chat: &str, cx: &mut Context<Self>) {
+    fn finish_thread_deleted(&mut self, chat: &str, cx: &mut Context<Self>) {
         if let ThreadList::Listed(threads) = &mut self.palette.threads {
             threads.retain(|thread| thread.chat.id != chat);
         }
@@ -1349,6 +1341,7 @@ mod tests {
         );
         chat.id = id.into();
         ThreadInfo {
+            checkout: None,
             chat,
             title: title.map(str::to_owned),
             title_source: None,

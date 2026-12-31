@@ -31,8 +31,6 @@ use compi_protocol::chat::{
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::mpsc;
-use std::thread;
 
 /// Pi's driver, as the chat core calls it.
 pub(super) const WIRE: Wire = Wire {
@@ -52,7 +50,7 @@ pub(super) const WIRE: Wire = Wire {
     answer: |_, _| Err("Pi never asks before it runs a tool".into()),
     answer_question,
     set_option: |_, inner, option, value| set_option(inner, option, value),
-    list_sessions: |chat, inner| list_sessions(chat, inner),
+    list_sessions: |_, inner| list_sessions(inner),
     // Its files say each session's first prompt and last reply.
     fill_sessions: |_, _| {},
     switch_session: Some(switch_session),
@@ -65,11 +63,11 @@ pub(super) const WIRE: Wire = Wire {
 /// Pi's session files: `<time>_<session>.jsonl`, a `session` header, then its entries
 /// (`message`, `session_info` naming it, model and thinking level changes).
 const FILES: Format = Format {
+    store: "sessions",
+    project: |key| key.starts_with("--") && key.ends_with("--"),
     id: |name| name.rsplit_once('_').map(|(_, id)| id),
-    title: |entry| {
-        let name = entry["name"].as_str().map(str::trim)?;
-        (entry["type"] == "session_info" && !name.is_empty()).then(|| name.to_owned())
-    },
+    cwd: |entry| entry["cwd"].as_str().filter(|_| entry["type"] == "session"),
+    titles: &[("session_info", "name")],
     prompt: |entry| message_text(entry, "user"),
     reply: |entry| message_text(entry, "assistant"),
 };
@@ -1195,33 +1193,55 @@ fn parent_folder(path: &str) -> Option<&str> {
         .filter(|parent| !parent.is_empty())
 }
 
-/// Lists Pi's sessions in the chat's folder, from the files beside the session's, on a
-/// thread of its own.
-fn list_sessions(chat: &Chat, inner: &mut Inner) -> Result<SessionsReply, String> {
-    let harness = ChatHarness::Pi.name();
-    let file = inner
+/// The active file locates Pi's own store, including a custom agent directory.
+fn sessions_folder(inner: &Inner) -> Result<&str, String> {
+    inner
         .pi_state()
         .session_file
-        .clone()
-        .ok_or_else(|| format!("{harness} didn't say where it keeps its sessions"))?;
-    let folder = parent_folder(&file)
-        .and_then(|folder| files::reachable(&chat.content.environment, folder))
-        .ok_or_else(|| format!("{harness}'s sessions can't be read from here"))?;
-    let (reply, receiver) = mpsc::channel();
-    thread::Builder::new()
-        .name("compi-chat-sessions".into())
-        .spawn(move || {
-            let _ = reply.send(Ok(files::list(&folder, &FILES)));
+        .as_deref()
+        .and_then(parent_folder)
+        .ok_or_else(|| {
+            format!(
+                "{} didn't say where it keeps its sessions",
+                ChatHarness::Pi.name()
+            )
         })
-        .map_err(|error| format!("Couldn't list {harness}'s sessions: {error}"))?;
-    Ok(receiver)
+}
+
+fn list_sessions(inner: &Inner) -> Result<SessionsReply, String> {
+    let folder =
+        files::reachable(&inner.agent_environment(), sessions_folder(inner)?).ok_or_else(|| {
+            format!(
+                "{}'s sessions can't be read from here",
+                ChatHarness::Pi.name()
+            )
+        })?;
+    files::list_sessions(ChatHarness::Pi, folder, inner.agent_folder(), &FILES)
+}
+
+pub(super) fn export_entries(chat: &Chat, session: &str) -> Result<Vec<ChatEntry>, String> {
+    let (environment, folder) = {
+        let inner = chat.lock();
+        (
+            inner.agent_environment(),
+            sessions_folder(&inner)?.to_owned(),
+        )
+    };
+    let current = files::reachable(&environment, &folder).ok_or_else(|| {
+        format!(
+            "{}'s sessions can't be read from here",
+            ChatHarness::Pi.name()
+        )
+    })?;
+    let path = files::session_file(&current, &FILES, session)?;
+    super::saved::export_entries(&path)
 }
 
 /// The file of session `session` beside the running session's, as Pi names it.
-fn session_path(chat: &Chat, inner: &Inner, session: &str) -> Option<String> {
+fn session_path(inner: &Inner, session: &str) -> Option<String> {
     let file = inner.pi_state().session_file.as_deref()?;
     let folder = parent_folder(file)?;
-    let reachable = files::reachable(&chat.content.environment, folder)?;
+    let reachable = files::reachable(&inner.agent_environment(), folder)?;
     let suffix = format!("_{session}.jsonl");
     let name = std::fs::read_dir(reachable)
         .ok()?
@@ -1237,7 +1257,7 @@ fn session_path(chat: &Chat, inner: &Inner, session: &str) -> Option<String> {
 }
 
 /// Opens `session`, or a new session, in the running Pi.
-fn switch_session(chat: &Chat, inner: &mut Inner, session: Option<String>) {
+fn switch_session(_: &Chat, inner: &mut Inner, session: Option<String>) {
     let pi = inner.pi();
     pi.interrupting = false;
     pi.stop = None;
@@ -1251,7 +1271,7 @@ fn switch_session(chat: &Chat, inner: &mut Inner, session: Option<String>) {
         );
         return;
     };
-    match session_path(chat, inner, &session) {
+    match session_path(inner, &session) {
         Some(path) => request(
             inner,
             "switch_session",
@@ -1275,4 +1295,54 @@ fn switch_session(chat: &Chat, inner: &mut Inner, session: Option<String>) {
             );
         }
     }
+}
+
+#[test]
+fn export_finds_pis_timestamped_session_only_in_its_store() {
+    let root = std::env::temp_dir().join(format!("compi-pi-export-{}", std::process::id()));
+    let store = root.join("sessions");
+    let project = store.join("--gone--");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("time_other.jsonl"), [
+        r#"{"type":"session","id":"other","cwd":"/gone"}"#,
+        r#"{"type":"message","id":"u","parentId":null,"message":{"role":"user","content":"first"}}"#,
+        r#"{"type":"message","id":"a","parentId":"u","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}"#,
+    ].join("\n")).unwrap();
+    let chat = Chat {
+        content: compi_protocol::chat::ChatContent {
+            id: "pi-export".into(),
+            harness: ChatHarness::Pi,
+            environment: compi_protocol::ContentEnvironment::Host,
+            folder: "/here".into(),
+            prefer: None,
+            session: Some("current".into()),
+            worktree: None,
+            draft_location: None,
+        },
+        instance: None,
+        inner: std::sync::Mutex::new(Inner {
+            driver: Driver::Pi(Box::default()),
+            ..Inner::default()
+        }),
+    };
+    chat.lock().pi().session_file = Some(
+        store
+            .join("--here--/time_current.jsonl")
+            .display()
+            .to_string(),
+    );
+    let entries = export_entries(&chat, "other").unwrap();
+    assert!(matches!(entries.as_slice(),
+        [ChatEntry::User { text, .. }, ChatEntry::Agent { text: answer }]
+        if text == "first" && answer == "done"));
+    assert!(export_entries(&chat, "../--gone--/time_other.jsonl").is_err());
+    chat.lock().pi().session_file = Some(
+        store
+            .join("custom/time_current.jsonl")
+            .display()
+            .to_string(),
+    );
+    assert!(export_entries(&chat, "other").is_err());
+    assert!(chat.lock().pi_state().sent.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
 }

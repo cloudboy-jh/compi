@@ -130,7 +130,8 @@ use std::fmt;
 // Version 51 adds ReadThreadMetadata and a separate checked SendThreadFollowUp.
 // Version 50 clients can still connect and opt in to the read-only snapshot.
 // Version 52 adds configured first prompts and individual thread status.
-pub const PROTOCOL_VERSION: u32 = 52;
+// Version 53 exports a harness session without opening it.
+pub const PROTOCOL_VERSION: u32 = 53;
 pub const CONTROL_FRAME: u8 = 1;
 pub const SCREEN_FRAME: u8 = 2;
 /// A content file of `MAX_CONTENT_FILE_BYTES` stays within this even if JSON escapes every
@@ -648,7 +649,7 @@ pub enum ClientMessage {
         option: String,
         value: String,
     },
-    /// The harness's sessions in the chat's folder, answered by `ChatSessions`.
+    /// The harness's discoverable sessions, answered by `ChatSessions`.
     ListChatSessions {
         chat: String,
     },
@@ -683,6 +684,12 @@ pub enum ClientMessage {
     /// Answered by `ThreadExported`.
     ExportThread {
         chat: String,
+    },
+    /// Read a session listed by `chat`'s harness without changing its active session.
+    /// Answered by `ThreadExported`.
+    ExportChatSession {
+        chat: String,
+        session: chat::SessionExportSource,
     },
     /// Starts the chat over in `session`, its history replayed, or in a new session
     /// (`None`).

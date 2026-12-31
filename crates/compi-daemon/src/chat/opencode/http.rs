@@ -69,22 +69,75 @@ pub(super) fn call_within(
     body: Option<&Value>,
     timeout: Duration,
 ) -> Result<Value, String> {
+    let (head, answer) = exchange(server, method, path, body, timeout, MAX_ANSWER_BYTES)?;
+    decode(head.status, &answer)
+}
+
+/// The classic messages API puts its `before` cursor in a response header.
+pub(super) fn message_page(server: &Server, path: &str) -> Result<(Value, Option<String>), String> {
+    let (head, answer) = exchange(server, "GET", path, None, ANSWER_TIMEOUT, MAX_ANSWER_BYTES)?;
+    Ok((decode(head.status, &answer)?, head.next_cursor))
+}
+
+/// Classic global history is an array with the cursor in a header. Return the
+/// same page shape as 2.x. Servers predating this route answer 404 or serve
+/// their web app instead; their project listing is still available.
+pub(super) fn session_page(server: &Server, path: &str) -> Result<Value, String> {
+    let get = |path: &str| {
+        exchange(
+            server,
+            "GET",
+            path,
+            None,
+            ANSWER_TIMEOUT,
+            compi_protocol::MAX_CONTROL_PAYLOAD as u64,
+        )
+    };
+    let (mut head, mut answer) = get(path)?;
+    let Some(query) = path.strip_prefix("/experimental/session?") else {
+        return decode(head.status, &answer);
+    };
+    let unavailable = matches!(head.status, 404 | 405)
+        || (head.status == 200 && answer.trim_ascii_start().first() == Some(&b'<'));
+    if unavailable && !query.contains("cursor=") {
+        (head, answer) = get(&format!("/session?{query}"))?;
+    }
+    let mut page = serde_json::json!({ "cursor": { "next": head.next_cursor } });
+    page["data"] = decode(head.status, &answer)?;
+    Ok(page)
+}
+
+fn exchange(
+    server: &Server,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    timeout: Duration,
+    limit: u64,
+) -> Result<(Head, Vec<u8>), String> {
     let stream = connect(server, timeout)?;
     send(&stream, server, method, path, body, "application/json")?;
     let mut reader = BufReader::new(stream);
     let head = read_head(&mut reader)?;
     let mut answer = Vec::new();
     body_reader(reader, &head)
-        .take(MAX_ANSWER_BYTES)
+        .take(limit + 1)
         .read_to_end(&mut answer)
         .map_err(|error| format!("OpenCode's answer broke off: {error}"))?;
-    if !(200..300).contains(&head.status) {
-        return Err(error_text(head.status, &answer));
+    if answer.len() as u64 > limit {
+        return Err("OpenCode's answer was too large".into());
+    }
+    Ok((head, answer))
+}
+
+fn decode(status: u16, answer: &[u8]) -> Result<Value, String> {
+    if !(200..300).contains(&status) {
+        return Err(error_text(status, answer));
     }
     if answer.iter().all(u8::is_ascii_whitespace) {
         return Ok(Value::Null);
     }
-    serde_json::from_slice(&answer).map_err(|error| format!("OpenCode answered no JSON: {error}"))
+    serde_json::from_slice(answer).map_err(|error| format!("OpenCode answered no JSON: {error}"))
 }
 
 /// Reads the server's events on `path`, each to `event`, until it returns false or the
@@ -218,6 +271,7 @@ struct Head {
     status: u16,
     chunked: bool,
     length: Option<u64>,
+    next_cursor: Option<String>,
 }
 
 fn read_head(reader: &mut impl BufRead) -> Result<Head, String> {
@@ -235,6 +289,7 @@ fn read_head(reader: &mut impl BufRead) -> Result<Head, String> {
         status,
         chunked: false,
         length: None,
+        next_cursor: None,
     };
     loop {
         line.clear();
@@ -253,6 +308,8 @@ fn read_head(reader: &mut impl BufRead) -> Result<Head, String> {
             head.chunked = value.to_ascii_lowercase().contains("chunked");
         } else if name.eq_ignore_ascii_case("content-length") {
             head.length = value.parse().ok();
+        } else if name.eq_ignore_ascii_case("x-next-cursor") {
+            head.next_cursor = Some(value.to_owned());
         }
     }
 }
@@ -373,7 +430,7 @@ mod tests {
 
     #[test]
     fn heads_and_chunked_bodies_read_as_sent() {
-        let answer = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n6\r\ndata: \r\n6\r\n{\"a\":1\r\n3\r\n}\n\n\r\n0\r\n\r\n";
+        let answer = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\nX-Next-Cursor: 5000\r\n\r\n6\r\ndata: \r\n6\r\n{\"a\":1\r\n3\r\n}\n\n\r\n0\r\n\r\n";
         let mut reader = BufReader::new(io::Cursor::new(answer.as_bytes().to_vec()));
         let head = read_head(&mut reader).unwrap();
         assert_eq!(
@@ -381,7 +438,8 @@ mod tests {
             Head {
                 status: 200,
                 chunked: true,
-                length: None
+                length: None,
+                next_cursor: Some("5000".into()),
             }
         );
         let mut body = String::new();

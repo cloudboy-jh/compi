@@ -38,16 +38,16 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::text::{TextView, TextViewMotion, TextViewState};
-use gpui_component::{RopeExt as _, Sizable as _, Size};
+use gpui_component::{RopeExt as _, Sizable as _};
 use std::rc::Rc;
 
 mod composer;
-#[cfg(target_os = "macos")]
 mod composer_field;
 mod draft;
 mod export;
 mod models;
 mod plan_strip;
+mod question;
 mod rows;
 mod run_review;
 mod scroller;
@@ -59,12 +59,11 @@ mod svg;
 mod timeline;
 mod transcript;
 
-use composer::{
-    CompiCommand, Completion, DraftImage, QuestionForm, QueuedEdit, Recall, cost_label, fenced,
-};
+use composer::{CompiCommand, Completion, DraftImage, QueuedEdit, Recall, cost_label, fenced};
 pub(in crate::gui) use draft::split_draft;
 use draft::{DiscardNotice, Discarded, DraftReturn};
 use models::{ModelPicker, PickerAnchor, PickerColumn};
+use question::QuestionForm;
 use rows::{ChatRow, RowFrame};
 use scroller::TranscriptScroll;
 use sessions::SessionSheet;
@@ -296,6 +295,8 @@ fn restored_draft(sent: &str, typed: &str) -> String {
 enum FromComposer {
     /// Nothing: the request did not come from it.
     No,
+    /// The question stays locked until the watcher retires it, unless the reply fails.
+    Answer(u64),
     /// `draft` clears once accepted, unless the reader typed on (`ChatModel::clear_sent`).
     ClearOnAccept(SharedString),
     /// The prompt `ChatModel::take_sent` took as this send: let go once accepted, given
@@ -1931,7 +1932,7 @@ impl CompiApp {
                     match result {
                         Ok(()) => {
                             match composer {
-                                FromComposer::No => {}
+                                FromComposer::No | FromComposer::Answer(_) => {}
                                 FromComposer::ClearOnAccept(draft) => {
                                     model.clear_sent(&draft, window, cx);
                                 }
@@ -1948,6 +1949,12 @@ impl CompiApp {
                         Err(error) => {
                             if let FromComposer::Sent(send) = composer {
                                 model.unsend(send, window, cx);
+                            }
+                            if let FromComposer::Answer(id) = composer
+                                && let Some(form) = &mut model.question
+                                && form.id == id
+                            {
+                                form.sending = false;
                             }
                             model.error = Some(error);
                         }
@@ -2004,7 +2011,7 @@ impl CompiApp {
         }
     }
 
-    /// Starts removing `chat`'s worktree (and its branch and saved thread). When `force`
+    /// Removes the checkout and its branch, not the saved transcript. When `force`
     /// is false and `close` is `Some`, checks uncommitted changes before closing the open
     /// pane/tab; otherwise closes the pane/tab first (so the agent releases the directory
     /// handle), then runs `GitAction::RemoveWorktree`. If the worktree has uncommitted
@@ -2134,7 +2141,7 @@ impl CompiApp {
                             branch = listed.branch;
                         }
                     }
-                    let result = client
+                    client
                         .git_write(
                             env,
                             repo,
@@ -2144,17 +2151,13 @@ impl CompiApp {
                                 force,
                             },
                         )
-                        .map_err(|error| error.to_string())?;
-                    if matches!(result, compi_protocol::GitWriteResult::Done) {
-                        let _ = client.delete_thread(&chat_id);
-                    }
-                    Ok::<_, String>(result)
+                        .map_err(|error| error.to_string())
                 })
                 .await;
             this.update(cx, |this, cx| {
                 match outcome {
                     Ok(compi_protocol::GitWriteResult::Done) => {
-                        this.finish_thread_deleted(&chat.id, cx);
+                        this.sidebar.workspace_changed();
                     }
                     Ok(compi_protocol::GitWriteResult::WorktreeDirty { reason }) => {
                         this.open_overlay(
@@ -2216,6 +2219,9 @@ impl CompiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.chat.chats.get(chat).is_some_and(ChatModel::answering) {
+            return;
+        }
         self.acknowledge_chat_results(chat);
         if self.accept_chat_completion(chat, window, cx) {
             return;
@@ -2386,8 +2392,23 @@ impl CompiApp {
         });
         match command {
             CompiCommand::New => self.resume_chat(chat, None, window, cx),
-            CompiCommand::Resume | CompiCommand::Sessions => {
-                self.open_chat_sessions(chat, &argument, window, cx);
+            CompiCommand::Resume => {
+                self.open_chat_sessions(
+                    chat,
+                    &argument,
+                    sessions::SessionOrder::ProjectFirst,
+                    window,
+                    cx,
+                );
+            }
+            CompiCommand::Sessions => {
+                self.open_chat_sessions(
+                    chat,
+                    &argument,
+                    sessions::SessionOrder::Recent,
+                    window,
+                    cx,
+                );
             }
             CompiCommand::Model => {
                 self.open_model_picker(chat, PickerColumn::Models, window, cx);
@@ -2552,30 +2573,6 @@ impl CompiApp {
         true
     }
 
-    /// Answers the open question with `answers`, or turns it down (`None`).
-    fn answer_chat_question(
-        &mut self,
-        chat: &str,
-        answers: Option<ChatAnswers>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(question) = self
-            .chat
-            .chats
-            .get(chat)
-            .and_then(|model| model.state.as_ref()?.question.as_ref())
-        else {
-            return;
-        };
-        let message = ClientMessage::AnswerChatQuestion {
-            chat: chat.to_owned(),
-            question: question.id,
-            answers,
-        };
-        self.chat_action(chat, message, window, cx);
-    }
-
     /// Opens or closes one of the chat's menus.
     fn set_chat_menu(&mut self, chat: &str, menu: ChatMenu, open: bool) {
         let Some(model) = self.chat.chats.get_mut(chat) else {
@@ -2600,6 +2597,7 @@ impl CompiApp {
         let Some(model) = self.chat.chats.get_mut(chat) else {
             return;
         };
+        model.show_composer();
         model.recall = None;
         model.completion = None;
         model.composer.update(cx, |composer, cx| {
@@ -2833,10 +2831,8 @@ impl CompiApp {
         self.pane_chat(pane_id).map(|model| &model.focus)
     }
 
-    /// What should have the keyboard in chat pane `pane_id`: the session picker's search
-    /// while it is open, else its composer; `None` when that, the transcript's text, a
-    /// question's field or the pane already has it. A field focused in the frame that
-    /// created it is not yet inside the pane's focus.
+    /// Focus the session search, open question or draft, without taking focus from
+    /// another control inside the pane. Overlays can return focus to a now-hidden draft.
     pub(super) fn chat_keyboard(
         &self,
         pane_id: &PaneId,
@@ -2846,16 +2842,28 @@ impl CompiApp {
         let model = self.pane_chat(pane_id)?;
         let wanted = match &model.sessions {
             Some(sheet) => sheet.search_focus(cx),
+            None if model.answering() => {
+                let target = model.question.as_ref()?.target(cx);
+                if model.composer.focus_handle(cx).is_focused(window) {
+                    return Some(target);
+                }
+                target
+            }
             None => model.composer.focus_handle(cx),
         };
         let held = model.focus.contains_focused(window, cx) || wanted.is_focused(window);
         (!held).then_some(wanted)
     }
 
-    /// The focused chat pane's composer has the keyboard.
+    /// The focused chat pane's draft or the question in its place has the keyboard.
     pub(super) fn chat_composer_has_keyboard(&self, window: &Window, cx: &App) -> bool {
-        self.focused_chat()
-            .is_some_and(|model| model.composer.focus_handle(cx).is_focused(window))
+        self.focused_chat().is_some_and(|model| {
+            model.composer.focus_handle(cx).is_focused(window)
+                || model
+                    .question
+                    .as_ref()
+                    .is_some_and(|form| form.focused(window, cx))
+        })
     }
 
     /// Keys in the focused chat's composer, before the field's own: Ctrl+V (Cmd+V) with an
@@ -2885,6 +2893,22 @@ impl CompiApp {
         if self.dismiss_chat_overlay(&chat, key) || self.chat_run_review_key(&chat, key) {
             cx.notify();
             return true;
+        }
+        if let Some(model) = self.chat.chats.get(&chat)
+            && let Some(form) = &model.question
+        {
+            if !form.hidden {
+                return self.chat_question_key(&chat, key, window, cx);
+            }
+            if key.key == "tab"
+                && key.modifiers.shift
+                && !key.modifiers.control
+                && !key.modifiers.platform
+                && !key.modifiers.alt
+            {
+                self.show_chat_question(&chat, window, cx);
+                return true;
+            }
         }
         let modifiers = &key.modifiers;
         if let Some(inline) = chat_paste_key(key) {
@@ -3046,12 +3070,24 @@ impl CompiApp {
             }
             return;
         }
+        if model.answering()
+            && model.focus.is_focused(window)
+            && matches!(key.key.as_str(), "tab" | "escape")
+            && self.chat_question_key(&chat, key, window, cx)
+        {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.chat_scroll_key(&chat, key) {
             cx.stop_propagation();
             cx.notify();
             return;
         }
         if models::opens_picker(key) {
+            if let Some(model) = self.chat.chats.get_mut(&chat) {
+                model.show_composer();
+            }
             self.open_model_picker(&chat, PickerColumn::Models, window, cx);
             cx.stop_propagation();
             cx.notify();
@@ -3064,6 +3100,9 @@ impl CompiApp {
             return;
         }
         if search::opens_recall(key) {
+            if let Some(model) = self.chat.chats.get_mut(&chat) {
+                model.show_composer();
+            }
             self.open_chat_recall(&chat, window, cx);
             cx.stop_propagation();
             cx.notify();
@@ -3093,7 +3132,10 @@ impl CompiApp {
         // A paste with the chat itself focused (after a click on its thumbnails or page)
         // goes to the draft, as it would with the draft focused.
         if let Some(inline) = chat_paste_key(key) {
-            window.focus(&model.composer.focus_handle(cx), cx);
+            if let Some(model) = self.chat.chats.get_mut(&chat) {
+                model.show_composer();
+                window.focus(&model.composer.focus_handle(cx), cx);
+            }
             let handled = !inline
                 && (self.paste_chat_image(cx) || self.paste_chat_text(&chat, false, window, cx));
             if !handled {
@@ -3170,7 +3212,8 @@ impl CompiApp {
             .on_drop(
                 cx.listener(move |this, paths: &gpui::ExternalPaths, window, cx| {
                     this.focus_pane(drop_pane.clone());
-                    if let Some(model) = this.chat.chats.get(&drop_chat) {
+                    if let Some(model) = this.chat.chats.get_mut(&drop_chat) {
+                        model.show_composer();
                         window.focus(&model.composer.focus_handle(cx), cx);
                     }
                     this.attach_chat_paths(&drop_chat, paths.paths().to_vec(), cx);

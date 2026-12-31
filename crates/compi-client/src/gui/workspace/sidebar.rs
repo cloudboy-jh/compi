@@ -12,7 +12,6 @@ use compi_protocol::chat::{ChatChoice, ChatContent, ChatHarness, ThreadInfo};
 use compi_protocol::program_status::ProgramState;
 use compi_protocol::{MutationReceipt, PaneContent, Project, TabPlacement, WorkspaceSession};
 use gpui::{Entity, img, svg};
-use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -2163,13 +2162,11 @@ impl CompiApp {
                     .min_w_0()
                     // Typing here never reaches a shell.
                     .on_key_down(|_, _, cx| cx.stop_propagation())
-                    .child(
+                    .child(controls::input(
                         Input::new(&self.sidebar.search)
-                            .appearance(true)
                             .cleanable(true)
-                            .with_size(gpui_component::Size::Small)
                             .prefix(controls::glyph(IconName::Search, muted)),
-                    ),
+                    )),
             )
             .child(
                 self.sidebar_button_face(
@@ -2628,11 +2625,9 @@ impl CompiApp {
         div()
             .flex_1()
             .min_w_0()
-            .child(
-                Input::new(&rename.input)
-                    .appearance(true)
-                    .with_size(gpui_component::Size::Small),
-            )
+            .child(controls::input(
+                Input::new(&rename.input).max_h(ui_rems(HEIGHT_COMPACT)),
+            ))
             .into_any_element()
     }
 

@@ -3714,7 +3714,7 @@ impl CompiApp {
                 .gap_1()
                 .border_b_1()
                 .border_color(color(colors.border))
-                .child(Input::new(&commit.summary).appearance(true))
+                .child(controls::input(Input::new(&commit.summary)))
                 .child(Textarea::new(&commit.body).appearance(true))
                 .child(
                     div()

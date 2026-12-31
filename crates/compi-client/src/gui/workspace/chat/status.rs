@@ -1,5 +1,4 @@
-//! One stable line above the composer. The two disclosures float within the pane;
-//! neither participates in the transcript's layout or takes the draft's focus.
+//! Activity and running agents beside the docked task card.
 use super::*;
 use gpui::{Bounds, IntoElement, RenderOnce};
 use std::cell::Cell;
@@ -8,27 +7,40 @@ use std::cell::Cell;
 pub(super) struct Geometry {
     pub(super) top: Cell<Pixels>,
     width: Cell<f32>,
-    room: Cell<Pixels>,
-    tasks: Cell<Option<Bounds<Pixels>>>,
+    room: Cell<f32>,
     agents: Cell<Option<Bounds<Pixels>>>,
 }
 
 #[derive(Clone, Copy)]
 struct Fit {
-    task_name: bool,
+    card_width: f32,
+    stacked: bool,
     activity: bool,
     agent_name: bool,
 }
 
 impl Fit {
     fn new(width: f32, tasks: bool, agents: bool) -> Self {
-        // Width is in chat-scaled units. Keep the clock, count and agent target even
-        // after sacrificing the variable-length strings.
-        let available = width - if agents { 58. } else { 0. };
+        let stacked = tasks && width < if agents { 660. } else { 560. };
+        let card_width = if !tasks {
+            0.
+        } else if stacked {
+            width
+        } else {
+            (width * 0.6).min(rows::CARD_MAX_WIDTH)
+        };
+        let available = width
+            - if tasks && !stacked {
+                card_width + 8.
+            } else {
+                0.
+            }
+            - if agents { 58. } else { 0. };
         Self {
-            task_name: available >= 340.,
-            activity: available >= if tasks { 212. } else { 126. },
-            agent_name: available >= if tasks { 480. } else { 270. },
+            card_width,
+            stacked,
+            activity: available >= 126.,
+            agent_name: available >= 270.,
         }
     }
 }
@@ -102,20 +114,71 @@ impl RenderOnce for Label {
     }
 }
 
-fn trigger_bounds(geometry: &Rc<Geometry>, tasks: bool) -> impl IntoElement {
+fn trigger_bounds(geometry: &Rc<Geometry>) -> impl IntoElement {
     let geometry = geometry.clone();
     gpui::canvas(
-        move |bounds, _, _| {
-            if tasks {
-                geometry.tasks.set(Some(bounds));
-            } else {
-                geometry.agents.set(Some(bounds));
-            }
-        },
+        move |bounds, _, _| geometry.agents.set(Some(bounds)),
         |_, _, _, _| {},
     )
     .absolute()
     .inset_0()
+}
+
+/// Keep agent-written intent, but turn raw tool arguments into a glanceable status.
+/// The tool disclosure retains the original steps and paths.
+fn agent_action(activity: Option<&str>) -> (IconName, SharedString) {
+    let Some(text) = activity.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (IconName::Bot, "Working".into());
+    };
+    let (tool, args) = text.split_once(' ').unwrap_or((text, ""));
+    match tool {
+        "read" | "edit" | "write" => {
+            if args.starts_with("agent://") {
+                let update = if tool == "read" {
+                    "Checking a teammate’s update"
+                } else {
+                    "Sending an update"
+                };
+                return (IconName::MessageSquare, update.into());
+            }
+            let (icon, verb) = match tool {
+                "read" => (IconName::FileText, "Reading"),
+                "edit" => (IconName::FilePen, "Editing"),
+                _ => (IconName::FilePen, "Writing"),
+            };
+            let file = args
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .split(':')
+                .next()
+                .unwrap_or_default();
+            if file.is_empty() || args.starts_with('{') {
+                (icon, verb.into())
+            } else {
+                (icon, format!("{verb} {file}").into())
+            }
+        }
+        "bash" | "shell" => {
+            let mut parts = args.split_whitespace();
+            let action = match parts.next() {
+                Some("lsp") => return (IconName::FileSearch, "Checking code references".into()),
+                Some(program @ ("cargo" | "git" | "npm" | "pnpm" | "bun")) => match parts.next() {
+                    Some(subcommand) if subcommand.chars().all(|c| c.is_ascii_alphabetic()) => {
+                        format!("Running {program} {subcommand}").into()
+                    }
+                    _ => format!("Running {program}").into(),
+                },
+                _ => "Running a command".into(),
+            };
+            (IconName::SquareTerminal, action)
+        }
+        "grep" | "find" | "glob" => (IconName::FileSearch, "Searching the project".into()),
+        "web_search" => (IconName::Globe, "Searching the web".into()),
+        "eval" => (IconName::SquareTerminal, "Running code".into()),
+        "wait" => (IconName::Clock, "Waiting for results".into()),
+        _ => (IconName::Bot, text.into()),
+    }
 }
 
 impl CompiApp {
@@ -158,6 +221,7 @@ impl CompiApp {
         chat: &ChatContent,
         model: &ChatModel,
         state: &ChatState,
+        resume_question: Option<AnyElement>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let colors = *self.colors();
@@ -174,6 +238,7 @@ impl CompiApp {
             Vec::new()
         };
         let count = running.len();
+        let resume = resume_question.is_some();
         let fit = Fit::new(geometry.width.get(), plan.is_some(), count != 0);
         let measured = geometry.clone();
         let moving = strip.moving(now);
@@ -181,8 +246,10 @@ impl CompiApp {
             move |bounds, window, _| {
                 let unit = ui_rems(1.).to_pixels(window.rem_size());
                 let width = f32::from(bounds.size.width) / f32::from(unit);
-                let room =
-                    (bounds.top() - measured.top.get() - unit * 14.).clamp(px(0.), unit * 360.);
+                // Measure from the fixed composer edge, not the expanding card's top.
+                let room = (f32::from(bounds.bottom() - measured.top.get()) / f32::from(unit)
+                    - 14.)
+                    .clamp(0., 420.);
                 if measured.width.replace(width) != width || measured.room.get() != room {
                     measured.room.set(room);
                     window.refresh();
@@ -195,24 +262,41 @@ impl CompiApp {
         )
         .absolute()
         .inset_0();
-        let mut line = div()
+        let mut status = div()
             .id(chat_element_id("chat-status", &chat.id))
             .relative()
             .flex_none()
             .w_full()
             .min_w_0()
-            .h(ui_rems(HEIGHT_INLINE))
             .flex()
-            .items_center()
-            .gap_1p5()
+            .when(fit.stacked, |d| d.flex_col())
+            .items_start()
+            .justify_end()
+            .gap_2()
             .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
             .text_color(muted)
             .child(measure);
+        let line_height = if resume || plan.is_some() && !fit.stacked {
+            30.
+        } else {
+            HEIGHT_INLINE
+        };
+        let mut line = div()
+            .relative()
+            .min_w_0()
+            .when(fit.stacked, |d| d.w_full())
+            .when(!fit.stacked, |d| d.flex_1())
+            .h(ui_rems(line_height))
+            .flex()
+            .items_center()
+            .gap_1p5();
         let decision = model.unfolded.decision;
         let mut left = div().flex_1().min_w_0().flex().items_center().gap_1p5();
         let mut source = None;
         let mut elapsed = None;
-        let label = if state.permission.is_some() {
+        let label = if resume {
+            None
+        } else if state.permission.is_some() {
             Some("Awaiting approval".to_owned())
         } else if state.question.is_some() {
             Some("Awaiting answer".to_owned())
@@ -249,7 +333,10 @@ impl CompiApp {
                 ChatStatus::Ready | ChatStatus::Failed { .. } => None,
             }
         };
-        if label.is_some() || elapsed.is_some() || count > 0 {
+        let active = resume || label.is_some() || elapsed.is_some() || count > 0;
+        if let Some(button) = resume_question {
+            left = left.child(button);
+        } else if active {
             let id = chat.id.clone();
             let words = label.filter(|_| fit.activity || elapsed.is_none());
             let show_separator = words.is_some() && elapsed.is_some();
@@ -306,8 +393,10 @@ impl CompiApp {
                     .flex()
                     .items_center()
                     .whitespace_nowrap()
+                    .gap_1p5()
+                    .child(controls::glyph(IconName::Bot, muted))
                     .child(caption)
-                    .child(trigger_bounds(geometry, false))
+                    .child(trigger_bounds(geometry))
                     .when(!decision, |d| {
                         d.cursor_pointer()
                             .hover(|s| s.text_color(fg))
@@ -321,119 +410,74 @@ impl CompiApp {
                     }),
             );
         }
-        if let Some(plan) = plan {
-            let done = plan.all_done();
-            let tint = color(if done { colors.added } else { colors.accent });
-            let summary = if done {
-                "All done"
-            } else {
-                plan.active.as_deref().unwrap_or(plan.heading)
-            };
-            let label = if strip.open { plan.heading } else { summary };
-            let toggle = chat.id.clone();
-            line = line.child(
-                div()
-                    .id("chat-task-progress")
-                    .relative()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .max_w(gpui::relative(0.5))
-                    .min_w_0()
-                    .opacity(opacity)
-                    .child(div().flex_none().child(controls::context_ring(
-                        strip.progress(plan, now),
-                        tint,
-                        13.,
-                    )))
-                    .when(fit.task_name, |d| {
-                        d.child(Label {
-                            key: "task-text",
-                            text: label.to_owned().into(),
-                            duration: motion::overlay_in(),
-                        })
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .when(done, |d| d.text_color(tint))
-                            .child(format!("{}/{}", plan.done, plan.total)),
-                    )
-                    .when(fit.task_name, |d| {
-                        d.child(controls::glyph(
-                            if strip.open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronUp
-                            },
-                            muted,
-                        ))
-                    })
-                    .child(trigger_bounds(geometry, true))
-                    .when(!decision, |d| {
-                        d.cursor_pointer()
-                            .hover(|s| s.text_color(fg))
-                            .tooltip(controls::tooltip(summary.to_owned(), None, Some("alt-p")))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.toggle_chat_plan(&toggle);
-                                cx.notify();
-                            }))
-                    }),
-            );
-        }
         let room = geometry.room.get();
-        let progress = strip.popup_progress(now);
-        let agents = model.agents_open && count > 0;
-        if !decision && room > px(0.) && (agents || strip.open || progress > 0.) {
+        let agent_room = room
+            - if fit.stacked {
+                HEIGHT_INLINE + 38.
+            } else {
+                30.
+            };
+        if !decision && agent_room > 0. && model.agents_open && count > 0 {
             let close = chat.id.clone();
             let anchor = geometry.clone();
-            let content = if agents {
-                let listed = running
-                    .into_iter()
-                    .enumerate()
-                    .map(|(position, (tool, agent))| {
-                        let mut text = agent.id.clone();
-                        if let Some(doing) =
-                            agent.activity.clone().or_else(|| rows::agent_time(agent))
-                        {
-                            text.push_str(": ");
-                            text.push_str(&doing);
-                        }
-                        let id = chat.id.clone();
-                        let name = agent.id.clone();
-                        div()
-                            .id(("chat-status-agent", position))
-                            .px_2()
-                            .py_1()
-                            .truncate()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(color(colors.surface_hover)))
-                            .child(text)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.reveal_chat_tool(&id, tool, Some(&name));
-                                cx.notify();
-                            }))
-                    });
-                div()
-                    .id("running-agents")
-                    .max_h(room)
-                    .overflow_y_scroll()
-                    .children(listed)
-                    .into_any_element()
-            } else if let Some(plan) = &strip.plan {
-                self.render_checklist(&chat.id, strip, plan, room, cx)
-            } else {
-                return line.into_any_element();
-            };
-            let alpha = if agents { 1. } else { progress };
+            let listed = running
+                .into_iter()
+                .enumerate()
+                .map(|(position, (tool, agent))| {
+                    let id = chat.id.clone();
+                    let name: SharedString = agent.id.as_str().into();
+                    let (icon, action) = agent_action(agent.activity.as_deref());
+                    div()
+                        .id(("chat-status-agent", position))
+                        .px_3()
+                        .py_2()
+                        .rounded(ui_rems(RADIUS_CONTROL))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(color(colors.surface_hover)))
+                        .child(controls::glyph(
+                            icon,
+                            color(modal_text_color(colors.accent, &colors)),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                                        .child(name.clone()),
+                                )
+                                .child(div().truncate().text_color(muted).child(action)),
+                        )
+                        .when_some(rows::agent_time(agent), |line, elapsed| {
+                            line.child(div().flex_none().text_color(muted).child(elapsed))
+                        })
+                        .child(controls::glyph(IconName::ChevronRight, muted))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.reveal_chat_tool(&id, tool, Some(&name));
+                            cx.notify();
+                        }))
+                });
+            let content = div()
+                .id("running-agents")
+                .p_1()
+                .max_h(ui_rems(agent_room.min(360.)))
+                .overflow_y_scroll()
+                .children(listed);
             line = line.child(
                 div()
                     .absolute()
                     .right_0()
                     .bottom_full()
-                    .mb(ui_rems(4. * alpha))
+                    .mb(ui_rems(4.))
                     .w_full()
                     .max_w(ui_rems(380.))
                     .min_w_0()
@@ -443,36 +487,70 @@ impl CompiApp {
                     .bg(color(colors.raised()))
                     .shadow(controls::overlay_shadow(colors.is_dark()))
                     .text_color(fg)
-                    .opacity(alpha)
-                    .when(agents || strip.open, |d| {
-                        d.occlude().on_mouse_down_out(cx.listener(
-                            move |this, event: &MouseDownEvent, _, cx| {
-                                let trigger = if agents {
-                                    anchor.agents.get()
-                                } else {
-                                    anchor.tasks.get()
-                                };
-                                if trigger.is_some_and(|b| b.contains(&event.position)) {
-                                    return;
-                                }
-                                if let Some(model) = this.chat.chats.get_mut(&close) {
-                                    model.plan_strip.close();
-                                    model.agents_open = false;
-                                    cx.notify();
-                                }
-                            },
-                        ))
-                    })
+                    .occlude()
+                    .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        if anchor
+                            .agents
+                            .get()
+                            .is_some_and(|b| b.contains(&event.position))
+                        {
+                            return;
+                        }
+                        if let Some(model) = this.chat.chats.get_mut(&close) {
+                            model.agents_open = false;
+                            cx.notify();
+                        }
+                    }))
                     .child(content),
             );
         }
-        line.into_any_element()
+        if active {
+            status = status.child(line);
+        }
+        if let Some(plan) = plan {
+            let body_room = room
+                - 30.
+                - if fit.stacked && active {
+                    line_height + 8.
+                } else {
+                    0.
+                };
+            status = status.child(self.render_task_card(
+                chat,
+                model,
+                plan,
+                fit.card_width,
+                body_room,
+                cx,
+            ));
+        }
+        status.into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_rows_keep_intents_but_hide_long_commands_and_routing_ids() {
+        for (activity, label) in [
+            (
+                "read crates/compi-daemon/src/chat/acp.rs:191-279",
+                "Reading acp.rs",
+            ),
+            (r"edit C:\work\project\src\main.rs", "Editing main.rs"),
+            ("write agent://acp:long-identifier", "Sending an update"),
+            (
+                "bash lsp references --file crates/example.rs",
+                "Checking code references",
+            ),
+            ("bash cargo test -p compi-client", "Running cargo test"),
+            ("Checking saved sessions", "Checking saved sessions"),
+        ] {
+            assert_eq!(agent_action(Some(activity)).1.as_ref(), label);
+        }
+    }
 
     #[test]
     fn changing_labels_switch_only_at_zero_and_skip_superseded_text() {
@@ -524,13 +602,14 @@ mod tests {
     }
 
     #[test]
-    fn narrow_splits_surrender_task_name_then_activity_before_clock_and_count() {
-        let wide = Fit::new(620., true, true);
-        assert!(wide.task_name && wide.activity && wide.agent_name);
+    fn narrow_splits_budget_the_task_and_activity_lines_independently() {
+        let wide = Fit::new(960., true, true);
+        assert!(!wide.stacked && wide.activity && wide.agent_name);
         let split = Fit::new(300., true, true);
-        assert!(!split.task_name && split.activity && !split.agent_name);
-        let tiny = Fit::new(180., true, false);
-        assert!(!tiny.task_name && !tiny.activity);
-        assert!(Fit::new(180., false, false).activity);
+        assert!(split.stacked && split.activity && !split.agent_name);
+        assert_eq!(split.card_width, 300.);
+        let tiny = Fit::new(180., true, true);
+        assert!(tiny.stacked && !tiny.activity);
+        assert!(Fit::new(180., true, false).activity);
     }
 }

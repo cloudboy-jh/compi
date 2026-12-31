@@ -545,6 +545,7 @@ impl CompiApp {
     ) -> AnyElement {
         let colors = *self.colors();
         div()
+            .relative()
             .h(ui_rems(HEIGHT_CONTROL))
             .px_3()
             .flex()
@@ -552,7 +553,8 @@ impl CompiApp {
             .gap_2()
             .rounded(ui_rems(RADIUS_CONTROL))
             .border_1()
-            .border_color(color(colors.accent))
+            .border_color(color(colors.border))
+            .child(controls::keyboard_outline(RADIUS_CONTROL, cx))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {

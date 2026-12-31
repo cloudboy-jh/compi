@@ -9,15 +9,22 @@
 //! rendered Markdown and monogram glyphs.
 
 /// Controls, fields, chips, tooltips and menu rows.
-pub(crate) const RADIUS_CONTROL: f32 = 4.0;
+pub(crate) const RADIUS_CONTROL: f32 = 7.0;
 /// Cards, islands, popups, dialogs, the composer and message bubbles. Dots and
 /// pills are `rounded_full`.
 pub(crate) const RADIUS_CARD: f32 = 8.0;
 
-/// Controls inside list rows, diff lines and the tab strip.
+/// Controls constrained to a single line of text, and metadata.
 pub(crate) const HEIGHT_INLINE: f32 = 20.0;
-/// Controls and fields everywhere else.
-pub(crate) const HEIGHT_CONTROL: f32 = 24.0;
+/// Row actions and options inside a segmented control.
+pub(crate) const HEIGHT_COMPACT: f32 = 26.0;
+/// Standard buttons and fields.
+pub(crate) const HEIGHT_CONTROL: f32 = 30.0;
+pub(crate) const HEIGHT_ACTION: f32 = 32.0;
+pub(crate) const HEIGHT_SEGMENTED: f32 = HEIGHT_COMPACT + 6.0;
+pub(crate) const SWITCH_WIDTH: f32 = 36.0;
+pub(crate) const SWITCH_HEIGHT: f32 = 20.0;
+pub(crate) const SWITCH_THUMB: f32 = 16.0;
 /// List, picker and settings rows.
 pub(crate) const HEIGHT_ROW: f32 = 28.0;
 /// Menu and select-list rows: GPUI Kit's popup menus fix their rows at 26 px, and

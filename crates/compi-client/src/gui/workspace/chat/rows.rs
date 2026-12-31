@@ -1489,7 +1489,7 @@ fn render_fold_line(
     div()
         .id(("chat-fold", index))
         .relative()
-        .h(ui_rems(HEIGHT_CONTROL))
+        .h(ui_rems(HEIGHT_COMPACT))
         .px_1()
         .flex()
         .items_center()
@@ -1565,7 +1565,7 @@ fn render_group_line(
     div()
         .id(("chat-run", index))
         .relative()
-        .h(ui_rems(HEIGHT_CONTROL))
+        .h(ui_rems(HEIGHT_COMPACT))
         .px_1()
         .flex()
         .items_center()
@@ -1922,6 +1922,7 @@ fn render_agent_message(
                                         IconName::Copy,
                                         "Copy reply",
                                     )
+                                    .inline()
                                     .on_click(
                                         move |_, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -2406,7 +2407,7 @@ fn render_tool(index: usize, row: &ToolRow, open: bool, frame: &RowFrame) -> Any
     let head = div()
         .id(("chat-tool", index))
         .relative()
-        .h(ui_rems(HEIGHT_CONTROL))
+        .h(ui_rems(HEIGHT_COMPACT))
         .px_1()
         .flex()
         .items_center()
@@ -2688,7 +2689,7 @@ fn render_agent_card(
     let head = div()
         .id(("chat-agent-card", index))
         .relative()
-        .h(ui_rems(HEIGHT_CONTROL))
+        .h(ui_rems(HEIGHT_COMPACT))
         .px_1()
         .flex()
         .items_center()
@@ -2888,7 +2889,7 @@ fn render_agent(
     let head = div()
         .id(("chat-agent", index * 1000 + position))
         .relative()
-        .h(ui_rems(HEIGHT_CONTROL))
+        .h(ui_rems(HEIGHT_COMPACT))
         .px_1()
         .flex()
         .items_center()

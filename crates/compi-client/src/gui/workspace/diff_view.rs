@@ -1602,6 +1602,7 @@ fn hunk_slot(frame: &Frame, ix: usize) -> Option<AnyElement> {
     let shown = pending || frame.shown_hunks.contains(&Some(index));
     let view = frame.view.clone();
     let mut control = text_button(("hunk-button", index), button.label())
+        .inline()
         .tab_stop(false)
         .loading(pending)
         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -1966,7 +1967,7 @@ fn fold_row(
         div()
             .flex_none()
             .opacity(shown)
-            .child(control.tab_stop(false))
+            .child(control.inline().tab_stop(false))
     };
     let mut arrows = Vec::new();
     if partial && down {

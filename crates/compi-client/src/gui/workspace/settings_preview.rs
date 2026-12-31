@@ -242,7 +242,7 @@ impl CompiApp {
         };
         let plus = div()
             .flex_none()
-            .size(ui_rems(HEIGHT_CONTROL))
+            .size(ui_rems(HEIGHT_COMPACT))
             .flex()
             .items_center()
             .justify_center()
@@ -586,8 +586,9 @@ impl CompiApp {
         let colors = *self.colors();
         let border = color(colors.border);
         let tab = div()
-            .flex_none()
-            .h(ui_rems(HEIGHT_CONTROL))
+            .min_w_0()
+            .h(ui_rems(HEIGHT_COMPACT))
+            .overflow_hidden()
             .px(ui_rems(10.0))
             .flex()
             .items_center()
@@ -600,6 +601,7 @@ impl CompiApp {
             TabLook::Current => tab
                 .border_color(border)
                 .bg(color(colors.selected))
+                .shadow(controls::selected_shadow(colors.is_dark()))
                 .text_color(color(colors.foreground)),
             TabLook::Other => tab
                 .border_color(gpui::transparent_black())
@@ -731,8 +733,8 @@ impl CompiApp {
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    .min_h(ui_rems(HEIGHT_CONTROL))
                     .px(ui_rems(9.0))
-                    .py(ui_rems(5.0))
                     .rounded(ui_rems(RADIUS_CARD))
                     .border_1()
                     .border_color(border)

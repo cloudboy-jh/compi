@@ -1214,8 +1214,22 @@ pub fn valid_provider(provider: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
 }
 
-/// A session of the harness in the chat's folder, for resuming. Sessions without a
-/// message are left out.
+/// The checkout a session belongs to. Its project groups linked worktrees with the
+/// main checkout; resume in the session's own folder, not `project.root`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionCheckout {
+    pub project: crate::Project,
+    /// Current branch, or the recorded branch of a removed thread worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Includes worktrees created outside Compi. Only `ChatContent::worktree` denotes
+    /// a worktree Compi manages.
+    pub linked: bool,
+    /// The original folder is known to be gone.
+    pub missing: bool,
+}
+
+/// A session of the harness, for resuming. Sessions without a message are left out.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatSessionInfo {
     pub id: String,
@@ -1224,10 +1238,11 @@ pub struct ChatSessionInfo {
     /// When it last changed, as the harness reports it (RFC 3339).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated: Option<String>,
-    /// The folder the harness saved it under, which can be another name of the chat's
-    /// folder (a link's target).
+    /// The original working folder, in `checkout.project.environment` when resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<SessionCheckout>,
     /// The saved session's size in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
@@ -1275,6 +1290,19 @@ pub struct ThreadInfo {
     /// The project its folder belongs to: the Git top level above it, else the folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<crate::Project>,
+    /// Session picker grouping, including worktrees not created by Compi.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<SessionCheckout>,
+}
+
+/// A picker selection with no Compi thread. Only `id` identifies the transcript;
+/// the remaining fields are display metadata, never paths to open.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionExportSource {
+    pub id: String,
+    pub title: String,
+    pub folder: Option<String>,
+    pub updated_ms: Option<u64>,
 }
 
 /// A thread as Markdown (`ExportThread`): its prompts and replies in full and a line per

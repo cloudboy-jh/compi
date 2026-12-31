@@ -493,22 +493,26 @@ fn thread_list_pages_become_sessions_newest_first() {
     let request = sent(&mut inner).pop().unwrap();
     assert_eq!(request["method"], "thread/list");
     assert_eq!(request["params"]["sortKey"], "updated_at");
-    let thread = |id: &str, name: Value, preview: &str, updated: u64| {
+    assert!(request["params"].get("cwd").is_none());
+    let thread = |id: &str, name: Value, preview: &str, updated: u64, cwd: &str| {
         json!({ "id": id, "name": name, "preview": preview, "updatedAt": updated, "createdAt": 0,
-            "cwd": "/w", "ephemeral": false })
+            "cwd": cwd, "ephemeral": false })
     };
     handle(
         &mut inner,
         json!({ "id": request["id"], "result": { "data": [
-            thread("a", json!("Fix the build"), "fix it", 86_400),
-            thread("empty", Value::Null, "", 50),
+            thread("a", json!("Fix the build"), "fix it", 86_400, "/w"),
+            thread("empty", Value::Null, "", 50, "/w"),
         ], "nextCursor": "c2" } }),
     );
     let page = sent(&mut inner).pop().unwrap();
     assert_eq!(page["params"]["cursor"], "c2");
+    assert!(page["params"].get("cwd").is_none());
     handle(
         &mut inner,
-        json!({ "id": page["id"], "result": { "data": [thread("b", Value::Null, "hello", 0)], "nextCursor": null } }),
+        json!({ "id": page["id"], "result": {
+            "data": [thread("b", Value::Null, "hello", 0, "/other")], "nextCursor": null
+        } }),
     );
     let sessions = receiver.recv().unwrap().unwrap();
     let ids: Vec<&str> = sessions.iter().map(|session| session.id.as_str()).collect();
@@ -516,7 +520,90 @@ fn thread_list_pages_become_sessions_newest_first() {
     assert_eq!(sessions[0].title.as_deref(), Some("Fix the build"));
     assert_eq!(sessions[0].updated.as_deref(), Some("1970-01-02T00:00:00Z"));
     assert_eq!(sessions[0].first_prompt.as_deref(), Some("fix it"));
-    assert_eq!(sessions[1].folder.as_deref(), Some("/w"));
+    assert_eq!(sessions[0].folder.as_deref(), Some("/w"));
+    assert_eq!(sessions[1].folder.as_deref(), Some("/other"));
+}
+
+#[test]
+fn reading_another_thread_exports_full_turns_without_disturbing_the_live_turn() {
+    let mut inner = codex_chat();
+    turn(&mut inner, "still working");
+    let before = inner.state.clone();
+    let (id, receiver) = read_thread(&mut inner, "other");
+    assert_eq!(
+        sent(&mut inner),
+        [json!({
+            "id": id, "method": "thread/read", "params": { "threadId": "other", "includeTurns": true }
+        })]
+    );
+    handle(
+        &mut inner,
+        json!({ "id": id, "result": { "thread": {
+        "id": "other", "cwd": "/gone", "preview": "truncated",
+        "turns": [
+            { "items": [
+                { "type": "userMessage", "content": [{"type":"text", "text":"full\nprompt"}, {"type":"text", "text":"continued"}] },
+                { "type": "reasoning", "summary": ["private"] },
+                { "type": "commandExecution", "id":"c", "command":"pwd", "status":"completed", "exitCode":1, "aggregatedOutput":"private" },
+                { "type": "agentMessage", "text":"first\nreply" }
+            ] },
+            { "items": [
+                { "type": "userMessage", "content": [{"type":"text", "text":"follow up"}] },
+                { "type": "plan", "text":"second reply" }
+            ] }
+        ]
+    } } }),
+    );
+    let entries = export_response("other", &receiver.try_recv().unwrap()).unwrap();
+    assert!(matches!(entries.as_slice(), [
+        ChatEntry::User { text, .. }, ChatEntry::Tool(tool), ChatEntry::Agent { text: first },
+        ChatEntry::User { text: next, .. }, ChatEntry::Agent { text: second }
+    ] if text == "full\nprompt\ncontinued" && first == "first\nreply" && next == "follow up"
+        && second == "second reply" && tool.name.as_deref() == Some("shell") && tool.title == "pwd"
+        && tool.status == ChatToolStatus::Failed && tool.output.is_none()));
+    assert_eq!(inner.state, before);
+    assert_eq!(inner.codex().thread.as_deref(), Some("t1"));
+    assert_eq!(inner.codex().turn.as_deref(), Some("u1"));
+    assert!(sent(&mut inner).is_empty());
+}
+
+#[test]
+fn failed_thread_reads_never_fall_back_to_a_preview_or_another_session() {
+    let mut inner = codex_chat();
+    let (id, receiver) = read_thread(&mut inner, "other");
+    handle(
+        &mut inner,
+        json!({ "id": id, "error": { "message": "not found" } }),
+    );
+    let message = receiver.try_recv().unwrap();
+    assert!(
+        export_response("other", &message)
+            .unwrap_err()
+            .contains("not found")
+    );
+    assert!(
+        export_response(
+            "other",
+            &json!({ "result": { "thread": {
+        "id": "other", "preview": "truncated"
+    } } })
+        )
+        .is_err()
+    );
+    assert!(
+        export_response(
+            "other",
+            &json!({ "result": { "thread": {
+        "id": "t1", "turns": []
+    } } })
+        )
+        .is_err()
+    );
+    let (_, waiting) = read_thread(&mut inner, "other");
+    fail_pending(&mut inner);
+    assert_eq!(waiting.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    assert_eq!(inner.state.session.as_deref(), Some("t1"));
+    assert!(inner.state.entries.is_empty());
 }
 
 fn users(inner: &Inner) -> Vec<&str> {

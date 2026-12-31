@@ -1,4 +1,4 @@
-//! The checklist in the chat status line. Its clock belongs to the chat, not a frame.
+//! The docked task card. Its clock belongs to the chat, not a frame.
 //!
 //! Reads the most recent plan or todo tool entry across harnesses (OMP `todo`, Codex
 //! `update_plan`, OpenCode `todowrite`, Claude `TodoWrite`) without any protocol changes.
@@ -204,7 +204,7 @@ impl PlanStrip {
         value(self.fade, if self.dismissed { 0. } else { 1. }, now)
     }
 
-    pub(super) fn popup_progress(&self, now: Instant) -> f32 {
+    fn popup_progress(&self, now: Instant) -> f32 {
         value(self.popup, if self.open { 1. } else { 0. }, now)
     }
 
@@ -224,7 +224,7 @@ impl PlanStrip {
     }
 }
 
-/// One item in the floating checklist.
+/// One item in the docked checklist.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PlanItem {
     pub(super) text: String,
@@ -559,14 +559,157 @@ impl CompiApp {
         true
     }
 
-    pub(super) fn render_checklist(
+    pub(super) fn render_task_card(
+        &self,
+        chat: &ChatContent,
+        model: &ChatModel,
+        plan: &PlanSummary,
+        width: f32,
+        room: f32,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let strip = &model.plan_strip;
+        let colors = *self.colors();
+        let muted = color(modal_text_color(colors.muted, &colors));
+        let fg = color(modal_text_color(colors.foreground, &colors));
+        let done = plan.all_done();
+        let tint = color(if done { colors.added } else { colors.accent });
+        let summary = if done {
+            Some("All steps done")
+        } else {
+            plan.active.as_deref()
+        };
+        let now = Instant::now();
+        let toggle = chat.id.clone();
+        let dismiss = chat.id.clone();
+        let signature = plan.signature;
+        let header = div()
+            .id(chat_element_id("chat-plan-header", &chat.id))
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .px_2p5()
+            .flex()
+            .items_center()
+            .gap_2()
+            .whitespace_nowrap()
+            .when(!model.unfolded.decision, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(color(colors.surface_hover)))
+                    .tooltip(controls::tooltip(
+                        summary.unwrap_or(plan.heading).to_owned(),
+                        None,
+                        Some("alt-p"),
+                    ))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.toggle_chat_plan(&toggle);
+                        cx.notify();
+                    }))
+            })
+            .child(div().flex_none().child(controls::context_ring(
+                strip.progress(plan, now),
+                tint,
+                12.,
+            )))
+            .when(width >= 170., |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_color(fg)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(plan.heading),
+                )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .when(done, |d| d.text_color(tint))
+                    .child(format!("{}/{}", plan.done, plan.total)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when(done, |d| d.text_color(tint))
+                    .when_some(summary.filter(|_| width >= 220.), |d, text| {
+                        d.child(format!("·  {text}"))
+                    }),
+            )
+            .when(width >= 320., |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE - 1.))
+                        .text_color(muted.opacity(0.65))
+                        .child(if cfg!(target_os = "macos") {
+                            "⌥P"
+                        } else {
+                            "Alt+P"
+                        }),
+                )
+            })
+            .child(div().flex_none().child(controls::glyph(
+                if strip.open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronUp
+                },
+                muted,
+            )));
+        let row = div()
+            .flex_none()
+            .h(ui_rems(28.))
+            .flex()
+            .items_center()
+            .child(header)
+            .when(done, |row| {
+                row.pr_1().child(
+                    icon_button("chat-plan-dismiss", IconName::Close, "Hide finished tasks")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if let Some(model) = this.chat.chats.get_mut(&dismiss)
+                                && model
+                                    .plan_strip
+                                    .plan
+                                    .as_ref()
+                                    .is_some_and(|p| p.signature == signature)
+                            {
+                                model.plan_strip.dismiss();
+                                cx.notify();
+                            }
+                        })),
+                )
+            });
+        let reveal = strip.popup_progress(now);
+        div()
+            .w(ui_rems(width))
+            .max_w_full()
+            .min_w_0()
+            .rounded(ui_rems(RADIUS_CONTROL))
+            .border_1()
+            .border_color(color(colors.line_subtle()))
+            .bg(color(colors.surface))
+            .overflow_hidden()
+            .opacity(strip.opacity(now))
+            .flex()
+            .flex_col()
+            .child(row)
+            .when(reveal > 0. && room > 0., |card| {
+                card.child(
+                    self.render_checklist(&chat.id, strip, plan)
+                        .max_h(ui_rems(room.min(176.) * reveal))
+                        .opacity(reveal),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_checklist(
         &self,
         chat: &str,
         strip: &PlanStrip,
         plan: &PlanSummary,
-        room: Pixels,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    ) -> gpui::Stateful<gpui::Div> {
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
         let fg = color(modal_text_color(colors.foreground, &colors));
@@ -703,11 +846,10 @@ impl CompiApp {
                     .into_any_element(),
             );
         }
-        let id = chat.to_owned();
-        let sig = plan.signature;
         div()
             .id(chat_element_id("chat-plan-body", chat))
-            .max_h(room)
+            .border_t_1()
+            .border_color(color(colors.line_subtle()))
             .track_scroll(&strip.scroll)
             .overflow_y_scroll()
             .flex()
@@ -716,25 +858,6 @@ impl CompiApp {
             .px_2p5()
             .py_1p5()
             .children(rows)
-            .when(plan.all_done(), |list| {
-                list.child(div().flex_none().flex().justify_end().child(
-                    text_button("chat-plan-dismiss", "Hide finished tasks").on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            if let Some(model) = this.chat.chats.get_mut(&id)
-                                && model
-                                    .plan_strip
-                                    .plan
-                                    .as_ref()
-                                    .is_some_and(|p| p.signature == sig)
-                            {
-                                model.plan_strip.dismiss();
-                                cx.notify();
-                            }
-                        },
-                    )),
-                ))
-            })
-            .into_any_element()
     }
 }
 

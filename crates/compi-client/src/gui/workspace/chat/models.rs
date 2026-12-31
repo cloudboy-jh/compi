@@ -28,9 +28,14 @@ const NAMED_STRIP_WIDTH: f32 = 148.0;
 const LIST_WIDTH: f32 = 340.0;
 /// The strip, list and thinking levels keep this height in the project picker.
 const BODY_HEIGHT: f32 = 336.0;
+/// Two lines, a slider and space for the thumb to grow between them.
+const THINKING_HEIGHT: f32 = 2.0 * UI_SMALL_LINE_HEIGHT + HEIGHT_ROW + 28.0;
+const TRACK_HEIGHT: f32 = 5.0;
 /// A row and the gap under it.
 const ROW_PITCH: f32 = HEIGHT_ROW + ROW_GAP;
 const ROW_GAP: f32 = 2.0;
+/// Search, one result, the provider's sign-in action and their padding.
+const MIN_BODY_HEIGHT: f32 = HEIGHT_TOOLBAR + ROW_PITCH + HEIGHT_COMPACT + 32.0;
 /// Rows Page Up and Page Down move by.
 const PAGE_ROWS: usize = 8;
 /// Between the popover and the composer under it.
@@ -181,7 +186,8 @@ struct PickerGeometry {
     left: f32,
     top: f32,
     width: f32,
-    body_height: f32,
+    height: f32,
+    footer_height: f32,
     side: PickerSide,
     compact_strip: bool,
 }
@@ -196,20 +202,17 @@ fn place_picker_beside_composer(
     card: Option<(f32, f32, f32, f32)>,
     has_models: bool,
     has_thinking: bool,
+    footer_groups: usize,
 ) -> PickerGeometry {
     const RISE_GAP: f32 = 8.0;
     const RISE_MIN_W: f32 = 500.0;
     const RISE_MAX_W: f32 = 640.0;
     const RISE_MAX_H: f32 = 380.0;
-    const RISE_MIN_H: f32 = 220.0;
 
     let scale = scale.max(0.5);
-    let max_w = (viewport_w - 2.0 * RISE_GAP).max(260.0);
-    let chrome_h = (if has_thinking { 80.0 } else { 0.0 } + 42.0) * scale;
+    let max_w = (viewport_w - 2.0 * RISE_GAP).max(0.0);
     let top_safe = CHROME_HEIGHT + RISE_GAP;
-    let bottom_safe = (viewport_h - RISE_GAP).max(top_safe + chrome_h + 96.0);
-    let want_h = (RISE_MAX_H * scale).min(bottom_safe - top_safe);
-    let min_side_h = (RISE_MIN_H * scale).min(want_h);
+    let bottom_safe = (viewport_h - RISE_GAP).max(top_safe);
 
     let (card_x, card_y, card_w, card_h) = card.unwrap_or((
         (viewport_w - RISE_MIN_W * scale).max(RISE_GAP) * 0.5,
@@ -227,10 +230,27 @@ fn place_picker_beside_composer(
         card_w.clamp(340.0 * scale, 420.0 * scale).min(max_w)
     };
     let left = card_x.min(viewport_w - RISE_GAP - width).max(RISE_GAP);
+    let compact_strip = width < 460.0 * scale;
+    // On narrow windows the groups stack and replace the shortcut hint.
+    let footer_height = match (compact_strip, footer_groups) {
+        (true, 0) => 0.0,
+        (true, 2) => 2.0 * HEIGHT_SEGMENTED + 8.0 + 16.0,
+        (false, 0) => UI_SMALL_LINE_HEIGHT + 16.0,
+        _ => HEIGHT_SEGMENTED + 16.0,
+    };
+    let slider_height = if has_thinking { THINKING_HEIGHT } else { 0.0 };
+    let chrome_h = (slider_height + footer_height) * scale + 2.0;
+    let want_h = if has_models {
+        RISE_MAX_H * scale
+    } else {
+        chrome_h
+    }
+    .min(bottom_safe - top_safe);
+    let min_side_h = (chrome_h + MIN_BODY_HEIGHT * scale).min(want_h);
 
     let room_above = (card_y - RISE_GAP - top_safe).max(0.0);
     let room_below = (bottom_safe - (card_bottom + RISE_GAP)).max(0.0);
-    let room_over = (card_bottom - RISE_GAP - top_safe).max(chrome_h + 96.0);
+    let room_over = (card_bottom - RISE_GAP - top_safe).max(min_side_h);
 
     let (side, room) = if room_above < want_h && room_below > room_above {
         (PickerSide::Below, room_below)
@@ -243,26 +263,23 @@ fn place_picker_beside_composer(
         (side, room)
     };
 
-    let total_h = want_h
-        .min(room)
-        .max(chrome_h + 96.0 * scale)
-        .min(bottom_safe - top_safe);
-    let body_height = (total_h - chrome_h).max(96.0 * scale);
+    let height = want_h.min(room);
     let top = match side {
-        PickerSide::Above => (card_y - RISE_GAP - total_h).max(top_safe),
-        PickerSide::Below => (card_bottom + RISE_GAP)
-            .min(bottom_safe - total_h)
-            .max(top_safe),
-        PickerSide::Over => (card_bottom - RISE_GAP - total_h).max(top_safe),
-    };
+        PickerSide::Above => card_y - RISE_GAP - height,
+        PickerSide::Below => card_bottom + RISE_GAP,
+        PickerSide::Over => card_bottom - RISE_GAP - height,
+    }
+    .min(bottom_safe - height)
+    .max(top_safe);
 
     PickerGeometry {
         left,
         top,
         width,
-        body_height,
+        height,
+        footer_height,
         side,
-        compact_strip: width < 460.0 * scale,
+        compact_strip,
     }
 }
 
@@ -911,6 +928,7 @@ impl CompiApp {
         };
         let mut button = text_button("chat-models", label)
             .ghost()
+            .shrink()
             .tooltip(format!("Model and thinking ({})", picker_key_label()))
             .menu_open(open);
         let current_model = models.and_then(|option| {
@@ -927,7 +945,7 @@ impl CompiApp {
         // The picker opens from the card's top edge (`render_chat_model_popover`). A
         // press while it is open only closes it, as pressing anywhere outside it does.
         let id = chat.id.clone();
-        let trigger = div().child(button).on_mouse_down(
+        let trigger = div().flex().min_w_0().child(button).on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
@@ -970,7 +988,7 @@ impl CompiApp {
                         let fill = fade.mix(controls::CLEAR, colors.surface_hover, colors.pressed);
                         div()
                             .id("chat-effort-fade")
-                            .h(ui_rems(HEIGHT_CONTROL))
+                            .h(ui_rems(HEIGHT_COMPACT))
                             .px_2()
                             .rounded(ui_rems(RADIUS_CONTROL))
                             .bg(color(fill))
@@ -986,7 +1004,7 @@ impl CompiApp {
                             .child(controls::effort_ring_tier(
                                 fraction, tint, 12.0, tier, 0.85, dark,
                             ))
-                            .child(effort_name.clone())
+                            .child(div().min_w_0().truncate().child(effort_name))
                     },
                 ));
             shown.push(chip.into_any_element());
@@ -1000,6 +1018,7 @@ impl CompiApp {
             shown.push(
                 text_button("chat-mode", mode.current_name().to_owned())
                     .ghost()
+                    .shrink()
                     .tooltip(mode.name.clone())
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.open_model_picker(&id, PickerColumn::Mode, window, cx);
@@ -1063,7 +1082,7 @@ impl CompiApp {
 
         let (viewport_w, viewport_h) = overlay_viewport_size(window);
         let scale = self.ui_scale(crate::config::UiTextArea::Interface);
-        let [models, thinking, _] = model.picker_options();
+        let [models, thinking, mode] = model.picker_options();
         let card = model.picker_anchor.card_bounds.get().map(|bounds| {
             (
                 f32::from(bounds.origin.x),
@@ -1079,6 +1098,7 @@ impl CompiApp {
             card,
             models.is_some(),
             thinking.is_some_and(|option| option.choices.len() >= 2),
+            usize::from(mode.is_some()) + usize::from(chat.harness.asks_approval()),
         );
         let panel = self.render_model_picker(&chat, model, picker, geom, window, cx);
         let close_id = chat_id.clone();
@@ -1934,7 +1954,6 @@ impl CompiApp {
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
         let border = color(colors.line_subtle());
-        let selected = color(colors.selected);
         let [models, thinking, mode] = model.picker_options();
         let remembered = self.remembered_models(chat.harness);
         let plans = model
@@ -2055,17 +2074,16 @@ impl CompiApp {
                 } else {
                     color(colors.foreground)
                 };
-                // Subtle detent pips along the center of the 10 px glowing track.
+                // Keep the ticks, pointer range and thumb center on the same rail.
                 let ticks = (1..count.saturating_sub(1)).map(|index| {
                     let tick_pos = index as f32 / (count - 1) as f32;
                     let inside = tick_pos <= pos;
                     div()
                         .absolute()
                         .left(gpui::relative(tick_pos))
-                        .ml(px(-1.0))
-                        .top(px(3.0))
-                        .w(px(2.0))
-                        .h(px(2.0))
+                        .ml(ui_rems(-1.0))
+                        .top(ui_rems((TRACK_HEIGHT - 2.0) * 0.5))
+                        .size(ui_rems(2.0))
                         .rounded_full()
                         .bg(if inside {
                             gpui::hsla(0.0, 0.0, 1.0, if dark { 0.34 } else { 0.44 })
@@ -2088,20 +2106,18 @@ impl CompiApp {
                     };
                     let chip = div()
                         .id(("chat-thinking-stop", index))
-                        .flex_none()
-                        .whitespace_nowrap()
+                        .min_w_0()
+                        .truncate()
                         .cursor_pointer()
-                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE - 0.5))
+                        .tooltip_show_delay(controls::tooltip_delay())
+                        .tooltip(controls::tooltip(choice.name.clone(), None, None))
+                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                         .font_weight(if is_active {
                             FontWeight::MEDIUM
                         } else {
                             FontWeight::NORMAL
                         })
-                        .text_color(if is_active {
-                            active_color
-                        } else {
-                            muted.opacity(0.72)
-                        })
+                        .text_color(if is_active { active_color } else { muted })
                         .hover(|el| el.text_color(color(colors.foreground)))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
@@ -2117,49 +2133,39 @@ impl CompiApp {
                             cx.notify();
                         }))
                         .child(label);
-                    if index == 0 {
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .bottom_0()
-                            .flex()
-                            .items_center()
-                            .child(chip)
-                    } else if index + 1 == count {
-                        div()
-                            .absolute()
-                            .right_0()
-                            .top_0()
-                            .bottom_0()
-                            .flex()
-                            .items_center()
-                            .child(chip)
-                    } else {
-                        div()
-                            .absolute()
-                            .left(gpui::relative(tick_pos))
-                            .top_0()
-                            .bottom_0()
-                            .w_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(chip)
-                    }
+                    let half_step = 0.5 / (count - 1) as f32;
+                    div()
+                        .absolute()
+                        .left(gpui::relative((tick_pos - half_step).max(0.0)))
+                        .right(gpui::relative((1.0 - tick_pos - half_step).max(0.0)))
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(index == 0, |label| {
+                            label.ml(ui_rems(-HEIGHT_COMPACT * 0.5)).justify_start()
+                        })
+                        .when(index + 1 == count, |label| {
+                            label.mr(ui_rems(-HEIGHT_COMPACT * 0.5)).justify_end()
+                        })
+                        .child(chip)
                 });
                 div()
+                    .flex_none()
+                    .h(ui_rems(THINKING_HEIGHT))
                     .px_3()
                     .py_2()
                     .border_t_1()
                     .border_color(border)
                     .flex()
                     .flex_col()
-                    .gap_1p5()
+                    .justify_between()
                     // Compact stacked header: Thinking left, glowing effort readout right.
                     .child(
                         div()
                             .w_full()
+                            .h(ui_rems(UI_SMALL_LINE_HEIGHT))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -2168,6 +2174,8 @@ impl CompiApp {
                                     .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(muted)
+                                    .min_w_0()
+                                    .truncate()
                                     .child(option.name.clone()),
                             )
                             .child(
@@ -2186,7 +2194,12 @@ impl CompiApp {
                                         breath,
                                         dark,
                                     ))
-                                    .child(active_choice.name.clone()),
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(active_choice.name.clone()),
+                                    ),
                             ),
                     )
                     // 100% full-width adaptive glowing track + growing circular Brain thumb.
@@ -2195,7 +2208,7 @@ impl CompiApp {
                             .id("chat-thinking-slider")
                             .relative()
                             .w_full()
-                            .h(px(28.0))
+                            .h(ui_rems(HEIGHT_ROW))
                             .flex()
                             .items_center()
                             .cursor_ew_resize()
@@ -2240,308 +2253,310 @@ impl CompiApp {
                                     }
                                 },
                             ))
-                            // Measure the full-width bar so pointer X maps cleanly to 0.0..=1.0.
-                            .child(
-                                gpui::canvas(
-                                    move |bounds, _, _| {
-                                        bounds_cell.set(Some((
-                                            f32::from(bounds.origin.x),
-                                            f32::from(bounds.size.width),
-                                        )));
-                                    },
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .inset_0(),
-                            )
-                            // Unclipped outer bloom radiating around the filled bar.
-                            .when(!style.glow.is_empty() && pos > 0.005, |slider| {
-                                slider.child(
-                                    div()
-                                        .absolute()
-                                        .left_0()
-                                        .top(px(9.0))
-                                        .h(px(10.0))
-                                        .w(gpui::relative(pos))
-                                        .rounded_full()
-                                        .shadow(style.glow),
-                                )
+                            .when(picker.column == PickerColumn::Thinking, |slider| {
+                                slider.child(controls::keyboard_outline(RADIUS_CONTROL, cx))
                             })
-                            // Clipped 10 px rounded track well + per-level gradient fill.
+                            // Reserve half the largest thumb at each end without shrinking the hit area.
                             .child(
                                 div()
                                     .relative()
-                                    .w_full()
-                                    .h(px(10.0))
-                                    .rounded_full()
-                                    .overflow_hidden()
-                                    .bg(color(crate::color_math::blend_rgb(
-                                        colors.overlay(),
-                                        colors.sunken(),
-                                        0.65,
-                                    )))
-                                    .border_1()
-                                    .border_color(color(colors.line_subtle()))
-                                    .when(pos > 0.005, |track| {
-                                        track.child(
-                                            div()
-                                                .relative()
-                                                .h_full()
-                                                .w(gpui::relative(pos))
-                                                .rounded_full()
-                                                .overflow_hidden()
-                                                .bg(linear_gradient(
-                                                    90.0,
-                                                    linear_color_stop(style.fill_start, 0.0),
-                                                    linear_color_stop(style.fill_end, 1.0),
-                                                ))
-                                                // Subtle traveling light glint along the bar on Max.
-                                                .when_some(shimmer, |fill, t| {
-                                                    let sweep = -0.20 + 1.40 * t;
-                                                    fill.child(
-                                                        div()
-                                                            .absolute()
-                                                            .top_0()
-                                                            .bottom_0()
-                                                            .left(gpui::relative(sweep))
-                                                            .w(gpui::relative(0.24))
-                                                            .bg(linear_gradient(
-                                                                90.0,
-                                                                linear_color_stop(
-                                                                    gpui::hsla(0.0, 0.0, 1.0, 0.0),
-                                                                    0.0,
-                                                                ),
-                                                                linear_color_stop(
-                                                                    gpui::hsla(
-                                                                        0.0,
-                                                                        0.0,
-                                                                        1.0,
-                                                                        if dark {
-                                                                            0.24
-                                                                        } else {
-                                                                            0.34
-                                                                        },
-                                                                    ),
-                                                                    0.5,
-                                                                ),
-                                                            )),
-                                                    )
-                                                })
-                                                // Crisp 1 px top specular catchlight.
-                                                .child(
-                                                    div()
-                                                        .absolute()
-                                                        .top_0()
-                                                        .left_0()
-                                                        .right_0()
-                                                        .h(px(1.0))
-                                                        .bg(gpui::hsla(0.0, 0.0, 1.0, style.sheen)),
-                                                ),
-                                        )
-                                    })
-                                    .children(ticks),
-                            )
-                            // Subtle concentric pulsing aura ring around the Brain circle on XHigh / Max.
-                            .when_some(pulse_ring, |slider, cycle| {
-                                let ring_grow = motion::ease_out_cubic(cycle);
-                                let ring_size = thumb_size
-                                    + 2.0
-                                    + ring_grow * if heat >= 6 { 10.0 } else { 7.0 };
-                                let ring_alpha = (1.0 - ring_grow)
-                                    * if heat >= 6 { 0.55 } else { 0.38 }
-                                    * if dark { 1.0 } else { 0.65 };
-                                slider.child(
-                                    div()
-                                        .absolute()
-                                        .top(px((28.0 - ring_size) * 0.5))
-                                        .left(gpui::relative(pos))
-                                        .ml(px(-thumb_size * pos - (ring_size - thumb_size) * 0.5))
-                                        .w(px(ring_size))
-                                        .h(px(ring_size))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(style.ring_tint.opacity(ring_alpha)),
-                                )
-                            })
-                            // Progressive Brain circle thumb (16 -> 24 px by level + 2 px hover/drag pop).
-                            .child({
-                                let mut thumb_shadows = vec![
-                                    gpui::BoxShadow::new(
-                                        px(0.0),
-                                        px(1.5),
-                                        gpui::hsla(0.0, 0.0, 0.0, if dark { 0.55 } else { 0.18 }),
-                                    )
-                                    .blur_radius(px(5.0)),
-                                ];
-                                if heat >= 3 || (heat > 0 && eased_scale > 0.05) {
-                                    let base_halo = match heat {
-                                        0 => 0.0,
-                                        1..=2 => 0.18,
-                                        3 => 0.28,
-                                        4 => 0.38,
-                                        5 => 0.48,
-                                        _ => 0.60,
-                                    };
-                                    let halo_alpha = (base_halo + 0.22 * eased_scale)
-                                        * (0.78 + 0.22 * breath)
-                                        * if dark { 1.0 } else { 0.60 };
-                                    thumb_shadows.push(
-                                        gpui::BoxShadow::new(
-                                            px(0.0),
-                                            px(0.0),
-                                            style.ring_tint.opacity(halo_alpha),
-                                        )
-                                        .blur_radius(px(
-                                            7.0 + heat as f32 * 1.4 + 4.0 * eased_scale,
-                                        )),
-                                    );
-                                }
-                                let thumb_bg = if heat == 0 {
-                                    color(colors.raised())
-                                } else if heat >= 6 {
-                                    color(crate::color_math::blend_rgb(
-                                        colors.overlay(),
-                                        style.tint_rgb,
-                                        if dark { 0.42 } else { 0.24 },
-                                    ))
-                                } else {
-                                    color(crate::color_math::blend_rgb(
-                                        colors.overlay(),
-                                        style.tint_rgb,
-                                        if dark {
-                                            0.14 + 0.05 * heat as f32
-                                        } else {
-                                            0.08 + 0.03 * heat as f32
-                                        },
-                                    ))
-                                };
-                                let brain_tint = if heat == 0 {
-                                    color(colors.muted)
-                                } else if heat >= 6 && dark {
-                                    gpui::hsla(0.08, 0.25, 0.96, 1.0)
-                                } else {
-                                    style.ring_tint
-                                };
-                                div()
-                                    .absolute()
-                                    .top(px((28.0 - thumb_size) * 0.5))
-                                    .left(gpui::relative(pos))
-                                    .ml(px(-thumb_size * pos))
-                                    .w(px(thumb_size))
-                                    .h(px(thumb_size))
-                                    .rounded_full()
-                                    .bg(thumb_bg)
-                                    .border_1()
-                                    .border_color(if heat == 0 {
-                                        color(colors.line_strong())
-                                    } else {
-                                        style.ring_tint.opacity(0.72 + 0.28 * eased_scale)
-                                    })
-                                    .shadow(thumb_shadows)
+                                    .mx(ui_rems(HEIGHT_COMPACT * 0.5))
+                                    .flex_1()
+                                    .h_full()
                                     .flex()
                                     .items_center()
-                                    .justify_center()
                                     .child(
-                                        svg()
-                                            .path(IconName::Brain.path())
-                                            .size(px(brain_size))
-                                            .text_color(brain_tint),
+                                        gpui::canvas(
+                                            move |bounds, _, _| {
+                                                bounds_cell.set(Some((
+                                                    f32::from(bounds.origin.x),
+                                                    f32::from(bounds.size.width),
+                                                )));
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
                                     )
-                            }),
+                                    // Unclipped outer bloom radiating around the filled bar.
+                                    .when(!style.glow.is_empty() && pos > 0.005, |slider| {
+                                        slider.child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .top(ui_rems((HEIGHT_ROW - TRACK_HEIGHT) * 0.5))
+                                                .h(ui_rems(TRACK_HEIGHT))
+                                                .w(gpui::relative(pos))
+                                                .rounded_full()
+                                                .shadow(style.glow),
+                                        )
+                                    })
+                                    // Clipped track with the effort tier's fill.
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w_full()
+                                            .h(ui_rems(TRACK_HEIGHT))
+                                            .rounded_full()
+                                            .overflow_hidden()
+                                            .bg(color(colors.line_strong()))
+                                            .when(pos > 0.005, |track| {
+                                                track.child(
+                                                    div()
+                                                        .relative()
+                                                        .h_full()
+                                                        .w(gpui::relative(pos))
+                                                        .rounded_full()
+                                                        .overflow_hidden()
+                                                        .bg(linear_gradient(
+                                                            90.0,
+                                                            linear_color_stop(
+                                                                style.fill_start,
+                                                                0.0,
+                                                            ),
+                                                            linear_color_stop(style.fill_end, 1.0),
+                                                        ))
+                                                        // Subtle traveling light glint along the bar on Max.
+                                                        .when_some(shimmer, |fill, t| {
+                                                            let sweep = -0.20 + 1.40 * t;
+                                                            fill.child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .top_0()
+                                                                    .bottom_0()
+                                                                    .left(gpui::relative(sweep))
+                                                                    .w(gpui::relative(0.24))
+                                                                    .bg(linear_gradient(
+                                                                        90.0,
+                                                                        linear_color_stop(
+                                                                            gpui::hsla(
+                                                                                0.0, 0.0, 1.0, 0.0,
+                                                                            ),
+                                                                            0.0,
+                                                                        ),
+                                                                        linear_color_stop(
+                                                                            gpui::hsla(
+                                                                                0.0,
+                                                                                0.0,
+                                                                                1.0,
+                                                                                if dark {
+                                                                                    0.24
+                                                                                } else {
+                                                                                    0.34
+                                                                                },
+                                                                            ),
+                                                                            0.5,
+                                                                        ),
+                                                                    )),
+                                                            )
+                                                        })
+                                                        // Crisp 1 px top specular catchlight.
+                                                        .child(
+                                                            div()
+                                                                .absolute()
+                                                                .top_0()
+                                                                .left_0()
+                                                                .right_0()
+                                                                .h(px(1.0))
+                                                                .bg(gpui::hsla(
+                                                                    0.0,
+                                                                    0.0,
+                                                                    1.0,
+                                                                    style.sheen,
+                                                                )),
+                                                        ),
+                                                )
+                                            })
+                                            .children(ticks),
+                                    )
+                                    // Subtle concentric pulsing aura ring around the Brain circle on XHigh / Max.
+                                    .when_some(pulse_ring, |slider, cycle| {
+                                        let ring_grow = motion::ease_out_cubic(cycle);
+                                        let ring_size = thumb_size
+                                            + 2.0
+                                            + ring_grow * if heat >= 6 { 10.0 } else { 7.0 };
+                                        let ring_alpha = (1.0 - ring_grow)
+                                            * if heat >= 6 { 0.55 } else { 0.38 }
+                                            * if dark { 1.0 } else { 0.65 };
+                                        slider.child(
+                                            div()
+                                                .absolute()
+                                                .top(ui_rems((HEIGHT_ROW - ring_size) * 0.5))
+                                                .left(gpui::relative(pos))
+                                                .ml(ui_rems(-ring_size * 0.5))
+                                                .size(ui_rems(ring_size))
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(style.ring_tint.opacity(ring_alpha)),
+                                        )
+                                    })
+                                    // Progressive Brain circle thumb (16 -> 24 px by level + 2 px hover/drag pop).
+                                    .child({
+                                        let mut thumb_shadows = vec![
+                                            gpui::BoxShadow::new(
+                                                px(0.0),
+                                                px(1.5),
+                                                gpui::hsla(
+                                                    0.0,
+                                                    0.0,
+                                                    0.0,
+                                                    if dark { 0.55 } else { 0.18 },
+                                                ),
+                                            )
+                                            .blur_radius(px(5.0)),
+                                        ];
+                                        if heat >= 3 || (heat > 0 && eased_scale > 0.05) {
+                                            let base_halo = match heat {
+                                                0 => 0.0,
+                                                1..=2 => 0.18,
+                                                3 => 0.28,
+                                                4 => 0.38,
+                                                5 => 0.48,
+                                                _ => 0.60,
+                                            };
+                                            let halo_alpha = (base_halo + 0.22 * eased_scale)
+                                                * (0.78 + 0.22 * breath)
+                                                * if dark { 1.0 } else { 0.60 };
+                                            thumb_shadows.push(
+                                                gpui::BoxShadow::new(
+                                                    px(0.0),
+                                                    px(0.0),
+                                                    style.ring_tint.opacity(halo_alpha),
+                                                )
+                                                .blur_radius(px(7.0
+                                                    + heat as f32 * 1.4
+                                                    + 4.0 * eased_scale)),
+                                            );
+                                        }
+                                        let thumb_bg = if heat == 0 {
+                                            color(colors.raised())
+                                        } else if heat >= 6 {
+                                            color(crate::color_math::blend_rgb(
+                                                colors.overlay(),
+                                                style.tint_rgb,
+                                                if dark { 0.42 } else { 0.24 },
+                                            ))
+                                        } else {
+                                            color(crate::color_math::blend_rgb(
+                                                colors.overlay(),
+                                                style.tint_rgb,
+                                                if dark {
+                                                    0.14 + 0.05 * heat as f32
+                                                } else {
+                                                    0.08 + 0.03 * heat as f32
+                                                },
+                                            ))
+                                        };
+                                        let brain_tint = if heat == 0 {
+                                            color(colors.muted)
+                                        } else if heat >= 6 && dark {
+                                            gpui::hsla(0.08, 0.25, 0.96, 1.0)
+                                        } else {
+                                            style.ring_tint
+                                        };
+                                        div()
+                                            .absolute()
+                                            .top(ui_rems((HEIGHT_ROW - thumb_size) * 0.5))
+                                            .left(gpui::relative(pos))
+                                            .ml(ui_rems(-thumb_size * 0.5))
+                                            .size(ui_rems(thumb_size))
+                                            .rounded_full()
+                                            .bg(thumb_bg)
+                                            .border_1()
+                                            .border_color(if heat == 0 {
+                                                color(colors.line_strong())
+                                            } else {
+                                                style.ring_tint.opacity(0.72 + 0.28 * eased_scale)
+                                            })
+                                            .shadow(thumb_shadows)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                svg()
+                                                    .path(IconName::Brain.path())
+                                                    .size(ui_rems(brain_size))
+                                                    .text_color(brain_tint),
+                                            )
+                                    }),
+                            ),
                     )
                     // Quiet clickable stop labels centered directly under each stop.
                     .child(
                         div()
                             .relative()
-                            .w_full()
-                            .h(ui_rems(16.0))
+                            .mx(ui_rems(HEIGHT_COMPACT * 0.5))
+                            .h(ui_rems(UI_SMALL_LINE_HEIGHT))
                             .children(stop_labels),
                     )
             });
+        let group = |label: SharedString, options: controls::Segmented| {
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .when(geom.compact_strip, |row| row.w_full().justify_between())
+                .child(
+                    div()
+                        .max_w(gpui::relative(0.36))
+                        .truncate()
+                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                        .text_color(muted)
+                        .child(label),
+                )
+                .child(div().min_w_0().child(options))
+        };
         let modes = mode.map(|option| {
             let segments = option.choices.iter().enumerate().map(|(index, choice)| {
                 let (id, setting, value) =
                     (chat.id.clone(), option.id.clone(), choice.value.clone());
-                let current = choice.value == option.current;
-                let highlighted = picker.column == PickerColumn::Mode && picker.mode == index;
-                let segment = div()
-                    .id(("chat-mode-choice", index))
-                    .h(ui_rems(HEIGHT_CONTROL))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .rounded(ui_rems(RADIUS_CONTROL))
-                    .cursor_pointer()
-                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .when(current, |segment| segment.bg(selected))
-                    .child(choice.name.clone())
-                    .when_some(choice.description.clone(), |segment, description| {
-                        segment
-                            .tooltip_show_delay(controls::tooltip_delay())
-                            .tooltip(controls::tooltip(description, None, None))
+                controls::text_button(("chat-mode-choice", index), choice.name.clone())
+                    .tab_stop(false)
+                    .selected(choice.value == option.current)
+                    .keyboard_focus(picker.column == PickerColumn::Mode && picker.mode == index)
+                    .when_some(choice.description.clone(), |button, detail| {
+                        button.detail(detail)
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.set_chat_menu(&id, ChatMenu::Models, false);
                         this.send_chat_option(&id, setting.clone(), value.clone(), window, cx);
                         cx.notify();
-                    }));
-                let rest = modal_text_color(
-                    if current {
-                        colors.foreground
-                    } else {
-                        colors.muted
-                    },
-                    &colors,
-                );
-                controls::hover_fade(("chat-mode-fade", index), move |fade, window, _| {
-                    let lit = colors.foreground;
-                    segment
-                        .when(highlighted && window.last_input_was_keyboard(), |segment| {
-                            segment.border_color(color(colors.accent))
-                        })
-                        .text_color(color(fade.mix(rest, lit, lit)))
-                })
+                    }))
             });
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                        .text_color(muted)
-                        .child(option.name.clone()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .rounded(ui_rems(RADIUS_CONTROL))
-                        .p(ui_rems(2.0))
-                        .border_1()
-                        .border_color(border)
-                        .children(segments),
-                )
+            group(
+                option.name.clone().into(),
+                controls::segmented("chat-mode-options", segments),
+            )
         });
         let footer = div()
+            .flex_none()
+            .h(ui_rems(geom.footer_height))
             .flex()
             .items_center()
             .gap_2()
             .px_3()
-            .py_2()
             .border_t_1()
             .border_color(border)
             .when(!geom.compact_strip, |footer| {
                 footer.child(picker_footnote(picker_keys(), muted))
             })
-            .when(geom.compact_strip, |footer| footer.justify_between())
+            .when(geom.compact_strip, |footer| {
+                footer.flex_col().justify_center()
+            })
             .children(modes)
             // An agent that never asks (Pi) offers no permissions.
             .when(chat.harness.asks_approval(), |footer| {
-                footer.child(self.render_picker_approval(chat, model, picker, cx))
+                footer.child(
+                    group(
+                        "Permissions".into(),
+                        self.render_picker_approval(chat, model, picker, cx),
+                    )
+                    .flex_none(),
+                )
             });
         div()
+            .id("chat-model-picker")
             .rounded(ui_rems(RADIUS_CARD))
             .bg(color(colors.overlay()))
             .border_1()
@@ -2549,18 +2564,23 @@ impl CompiApp {
             .shadow(controls::overlay_shadow(colors.is_dark()))
             .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
             .w(px(geom.width))
-            .overflow_hidden()
+            .h(px(geom.height))
+            .overflow_x_hidden()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .h(px(geom.body_height))
-                    .children(strip)
-                    .children(list),
-            )
+            .when_some(list, |panel, list| {
+                panel.child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h(ui_rems(MIN_BODY_HEIGHT))
+                        .children(strip)
+                        .child(list),
+                )
+            })
             .children(thinking_slider)
-            .child(footer)
+            .when(geom.footer_height > 0.0, |panel| panel.child(footer))
             .into_any_element()
     }
 
@@ -2573,92 +2593,50 @@ impl CompiApp {
         model: &ChatModel,
         picker: &ModelPicker,
         cx: &Context<Self>,
-    ) -> AnyElement {
-        let colors = *self.colors();
-        let muted = color(modal_text_color(colors.muted, &colors));
-        let foreground = color(modal_text_color(colors.foreground, &colors));
-        let border = color(colors.border);
+    ) -> controls::Segmented {
         let current = model.approval(self.config.chat_approval);
         let running = model
             .state
             .as_ref()
             .and_then(|state| state.approval_mode.as_deref());
-        let refusal = model.approval_refusal(chat);
+        let refusal = model.approval_refusal(chat).map(SharedString::from);
         let segments =
             crate::config::CHAT_APPROVALS
                 .into_iter()
                 .enumerate()
                 .map(|(index, approval)| {
                     let (icon, name) = approval_face(approval, chat.harness);
-                    let lit = approval == current;
-                    let highlighted =
-                        picker.column == PickerColumn::Approval && picker.approval == index;
-                    let mut detail = match approval {
+                    let segment =
+                        controls::icon_button(("chat-approval-choice", index), icon, name)
+                            .tab_stop(false)
+                            .selected(approval == current)
+                            .keyboard_focus(
+                                picker.column == PickerColumn::Approval && picker.approval == index,
+                            );
+                    if refusal.is_some() {
+                        return segment.disabled_because(refusal.clone());
+                    }
+                    let detail: SharedString = match approval {
                         ChatApproval::Harness => {
-                            format!("{}'s own approval setting", chat.harness.name())
+                            let mut detail =
+                                format!("{}'s own approval setting", chat.harness.name());
+                            if let Some(mode) = running {
+                                detail.push_str("; now ");
+                                detail.push_str(approval_mode_face(chat.harness, mode).1);
+                            }
+                            detail.into()
                         }
-                        approval => {
-                            super::super::settings::chat_approval_detail(approval).to_owned()
-                        }
+                        approval => super::super::settings::chat_approval_detail(approval).into(),
                     };
-                    if approval == ChatApproval::Harness
-                        && let Some(mode) = running
-                    {
-                        detail =
-                            format!("{detail}; now {}", approval_mode_face(chat.harness, mode).1);
-                    }
-                    if let Some(refusal) = &refusal {
-                        detail = refusal.clone();
-                    }
                     let id = chat.id.clone();
-                    div()
-                        .id(("chat-approval-choice", index))
-                        .h(ui_rems(HEIGHT_CONTROL))
-                        .px_1p5()
-                        .flex()
-                        .items_center()
-                        .rounded(ui_rems(RADIUS_CONTROL))
-                        .border_1()
-                        .border_color(gpui::transparent_black())
-                        .when(highlighted, |segment| {
-                            segment
-                                .relative()
-                                .child(controls::keyboard_outline(RADIUS_CONTROL, cx))
-                        })
-                        .when(lit, |segment| segment.bg(color(colors.selected)))
-                        .child(controls::glyph(icon, if lit { foreground } else { muted }))
-                        .tooltip_show_delay(controls::tooltip_delay())
-                        .tooltip(controls::tooltip(name, Some(detail.into()), None))
-                        .when(refusal.is_none(), |segment| {
-                            segment.cursor_pointer().on_click(cx.listener(
-                                move |this, _: &ClickEvent, window, cx| {
-                                    this.pick_chat_approval(&id, approval, window, cx);
-                                    cx.notify();
-                                },
-                            ))
-                        })
+                    segment.detail(detail).on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| {
+                            this.pick_chat_approval(&id, approval, window, cx);
+                            cx.notify();
+                        },
+                    ))
                 });
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                    .text_color(muted)
-                    .child("Permissions"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .rounded(ui_rems(RADIUS_CONTROL))
-                    .p(ui_rems(2.0))
-                    .border_1()
-                    .border_color(border)
-                    .when(refusal.is_some(), |group| group.opacity(OPACITY_DISABLED))
-                    .children(segments),
-            )
-            .into_any_element()
+        controls::segmented("chat-approval-options", segments)
     }
 
     /// The search over the model list, and the list: `owner`'s models of `harness`;
@@ -3166,6 +3144,8 @@ impl CompiApp {
                                         "Add to favorites"
                                     },
                                 )
+                                .inline()
+                                .tab_stop(false)
                                 .on_click(cx.listener(
                                     move |this, _: &ClickEvent, _, cx| {
                                         this.toggle_favorite(&star_owner, star_index, cx);
@@ -3179,7 +3159,9 @@ impl CompiApp {
                                         .h(ui_rems(HEIGHT_ROW))
                                         .gap_x_2()
                                         .child(mark(model_mark(choice, harness), ICON_MARK, muted))
-                                        .child(div().flex_none().child(choice.name.clone()))
+                                        .child(
+                                            div().min_w_0().truncate().child(choice.name.clone()),
+                                        )
                                         .when(choice.value == current, |row| {
                                             row.child(controls::glyph(IconName::Check, muted))
                                         })
@@ -3187,6 +3169,7 @@ impl CompiApp {
                                             row.child(
                                                 div()
                                                     .min_w_0()
+                                                    .flex_shrink(8.0)
                                                     .truncate()
                                                     .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
                                                     .text_color(muted)
@@ -3424,6 +3407,7 @@ impl CompiApp {
         };
         let mut button = text_button("project-model", label)
             .header()
+            .shrink()
             .menu_open(open)
             .tooltip(format!("{}'s model for new threads", harness.name()))
             .detail(match &choice {
@@ -4363,10 +4347,11 @@ mod tests {
             Some((120.0, 860.0, 560.0, 96.0)),
             true,
             true,
+            2,
         );
         assert_eq!(above.side, PickerSide::Above);
         assert_eq!(above.left, 120.0);
-        assert!((above.top + above.body_height + 122.0 - (860.0 - 8.0)).abs() < 1.0);
+        assert!((above.top + above.height - (860.0 - 8.0)).abs() < 1.0);
         assert!(above.top >= CHROME_HEIGHT + 8.0);
 
         // Draft composer sitting high in the window with more room below than above: drops below.
@@ -4377,10 +4362,11 @@ mod tests {
             Some((120.0, 260.0, 560.0, 96.0)),
             true,
             true,
+            2,
         );
         assert_eq!(below.side, PickerSide::Below);
         assert!((below.top - (260.0 + 96.0 + 8.0)).abs() < 1.0);
-        assert!(below.top + below.body_height + 88.0 <= 760.0 - 8.0);
+        assert!(below.top + below.height <= 760.0 - 8.0);
 
         // Narrow window: clamps horizontally inside window and switches to compact strip.
         let narrow = place_picker_beside_composer(
@@ -4390,11 +4376,14 @@ mod tests {
             Some((40.0, 380.0, 340.0, 96.0)),
             true,
             true,
+            2,
         );
         assert!(narrow.left >= 8.0);
         assert!(narrow.left + narrow.width <= 420.0 - 8.0);
         assert!(narrow.compact_strip);
         assert!(narrow.top >= CHROME_HEIGHT + 8.0);
+        assert!(narrow.top + narrow.height <= 380.0 - 8.0);
+        assert!(narrow.footer_height >= 2.0 * HEIGHT_SEGMENTED);
     }
 
     #[test]

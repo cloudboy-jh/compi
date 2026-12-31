@@ -1,11 +1,85 @@
 //! A thread as Markdown, to read or keep outside Compi: its title, agent, folder and
 //! dates, then each prompt and reply in full, every run of tool calls folded into one
 //! list with a line per call. The model's reasoning and the tools' output stay out.
-use compi_protocol::chat::{ChatContent, ChatEntry, ChatTool, ChatToolStatus};
+use compi_protocol::chat::{
+    ChatContent, ChatEntry, ChatTool, ChatToolStatus, SessionExportSource, ThreadExport,
+};
 use std::time::{Duration, UNIX_EPOCH};
 
 /// The longest tool line, in characters.
 const TOOL_LINE_CHARS: usize = 200;
+
+/// Only a tool's label and outcome belong in an exported transcript.
+pub(super) fn tool(name: &str, title: &str, failed: bool) -> ChatEntry {
+    ChatEntry::Tool(Box::new(ChatTool {
+        id: String::new(),
+        name: (name != title).then(|| name.to_owned()),
+        title: title.to_owned(),
+        kind: String::new(),
+        status: if failed {
+            ChatToolStatus::Failed
+        } else {
+            ChatToolStatus::Completed
+        },
+        input: None,
+        output: None,
+        diffs: Vec::new(),
+        locations: Vec::new(),
+        started_ms: 0,
+        ended_ms: None,
+        agents: Vec::new(),
+        waits_on_agents: false,
+    }))
+}
+
+pub(super) fn session(
+    chat: &ChatContent,
+    source: SessionExportSource,
+    entries: &[ChatEntry],
+) -> Result<ThreadExport, String> {
+    if !entries.iter().any(|entry| match entry {
+        ChatEntry::User {
+            text,
+            files,
+            images,
+            ..
+        } => !text.trim().is_empty() || !files.is_empty() || !images.is_empty(),
+        ChatEntry::Agent { text } => !text.trim().is_empty(),
+        _ => false,
+    }) {
+        return Err(format!(
+            "{} has no readable messages for this session",
+            chat.harness.name()
+        ));
+    }
+    let updated = source
+        .updated_ms
+        .filter(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(*ms)).is_some());
+    let times = updated.map(|end| {
+        let start = entries.iter().find_map(|entry| match entry {
+            ChatEntry::User { sent_ms, .. } => *sent_ms,
+            _ => None,
+        });
+        (start.unwrap_or(end).min(end), end)
+    });
+    let export = ThreadExport {
+        markdown: render(
+            Some(&source.title),
+            chat.harness.name(),
+            source.folder.as_deref().unwrap_or("Unknown folder"),
+            times,
+            entries,
+        ),
+        title: Some(source.title),
+        updated_ms: updated.unwrap_or_else(super::now_ms),
+    };
+    if export.markdown.len() > super::HISTORY_BYTES / 6
+        && super::json_bytes(&export) > super::HISTORY_BYTES
+    {
+        return Err("The Markdown exceeds Compi's 8 MiB transfer limit".into());
+    }
+    Ok(export)
+}
 
 /// What a heading last introduced.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,11 +96,20 @@ pub(super) fn markdown(
     times: Option<(u64, u64)>,
     entries: &[ChatEntry],
 ) -> String {
-    let agent = chat.harness.name();
+    render(title, chat.harness.name(), &chat.folder, times, entries)
+}
+
+fn render(
+    title: Option<&str>,
+    agent: &str,
+    folder: &str,
+    times: Option<(u64, u64)>,
+    entries: &[ChatEntry],
+) -> String {
     let mut out = String::new();
     out.push_str("# ");
     out.push_str(&one_line(title.unwrap_or("Untitled thread")));
-    let mut about = format!("{agent} · {}", code_span(&chat.folder));
+    let mut about = format!("{agent} · {}", code_span(folder));
     if let Some((created_ms, updated_ms)) = times {
         let (created, updated) = (date(created_ms), date(updated_ms));
         about.push_str(" · ");
@@ -252,6 +335,25 @@ mod tests {
             sent_ms: None,
             ended_ms: None,
         }
+    }
+
+    #[test]
+    fn external_export_uses_the_selected_folder_and_never_saves_an_empty_preview() {
+        let source = SessionExportSource {
+            id: "external".into(),
+            title: "Removed worktree".into(),
+            folder: Some("/old/worktree".into()),
+            updated_ms: Some(1_765_300_000_000),
+        };
+        assert!(session(&chat(), source.clone(), &[]).is_err());
+        let export = session(&chat(), source, &[user("Original prompt")]).unwrap();
+        assert!(
+            export
+                .markdown
+                .starts_with("# Removed worktree\n\nClaude Code · `/old/worktree` · 2025-12-09")
+        );
+        assert!(export.markdown.contains("## You\n\nOriginal prompt"));
+        assert!(!export.markdown.contains(&chat().folder));
     }
 
     #[test]

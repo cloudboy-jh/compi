@@ -194,6 +194,7 @@ mod tests {
     #[test]
     fn threads_read_by_title_and_status() {
         let mut thread = ThreadInfo {
+            checkout: None,
             chat: new_chat(
                 ChatHarness::Omp,
                 ContentEnvironment::Host,
