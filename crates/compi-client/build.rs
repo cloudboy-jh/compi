@@ -587,7 +587,8 @@ fn main() {
     generate_font_catalog();
     generate_lucide_icons();
     println!("cargo:rerun-if-env-changed=COMPI_DEV_RUNNER");
-    let icon = if std::env::var_os("COMPI_DEV_RUNNER").is_some() {
+    let dev = std::env::var_os("COMPI_DEV_RUNNER").is_some();
+    let icon = if dev {
         "../../assets/Compi-dev.ico"
     } else {
         "../../assets/Compi-desktopappicon-v4.ico"
@@ -597,6 +598,18 @@ fn main() {
 
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        if dev {
+            // Explorer caches the taskbar group's icon by path. `cargo dev` replaces
+            // compi.exe in place, so give each revision of the artwork its own path.
+            use std::hash::{DefaultHasher, Hasher};
+            let bytes = fs::read(icon).expect("read dev icon");
+            let mut hash = DefaultHasher::new();
+            hash.write(&bytes);
+            let path = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"))
+                .join(format!("Compi-dev-{:016x}.ico", hash.finish()));
+            fs::write(&path, bytes).expect("stage dev taskbar icon");
+            println!("cargo:rustc-env=COMPI_DEV_TASKBAR_ICON={}", path.display());
+        }
         let mut resource = winresource::WindowsResource::new();
         resource.set_icon(icon);
         resource.set("ProductName", "Compi");

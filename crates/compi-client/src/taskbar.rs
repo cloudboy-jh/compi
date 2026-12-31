@@ -41,12 +41,12 @@ const AUMID_PREFIX: &str = "Compi.Compi";
 const AUMID_LIMIT: usize = 128;
 /// The root launcher's file name, which is also the client's.
 const LAUNCHER: &str = "compi.exe";
-/// The properties a window carries, cleared together when it is destroyed.
+/// Set the relaunch properties before the ID makes Explorer group the window.
 const WINDOW_KEYS: [PROPERTYKEY; 4] = [
-    PKEY_AppUserModel_ID,
     PKEY_AppUserModel_RelaunchCommand,
     PKEY_AppUserModel_RelaunchDisplayNameResource,
     PKEY_AppUserModel_RelaunchIconResource,
+    PKEY_AppUserModel_ID,
 ];
 
 /// The instance's AppUserModelID (`instance` None or "" = default).
@@ -112,12 +112,15 @@ pub struct WindowIdentity {
 impl WindowIdentity {
     pub fn new(target: &ConnectionTarget) -> Self {
         let program = relaunch_program();
+        let icon = option_env!("COMPI_DEV_TASKBAR_ICON")
+            .map(Path::new)
+            .unwrap_or(&program);
         let instance = target.state_instance();
         Self {
             id: app_user_model_id(instance.as_deref()),
             command: relaunch_command(&program, target),
             name: display_name(instance.as_deref()),
-            icon: format!("{},0", program.display()),
+            icon: format!("{},0", icon.display()),
         }
     }
 
@@ -141,7 +144,7 @@ impl WindowIdentity {
             for (key, value) in
                 WINDOW_KEYS
                     .iter()
-                    .zip([&self.id, &self.command, &self.name, &self.icon])
+                    .zip([&self.command, &self.name, &self.icon, &self.id])
             {
                 // SAFETY: `key` and the value outlive the call; the store copies the value.
                 unsafe { store.SetValue(key, &string_value(value)?)? };
