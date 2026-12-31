@@ -7120,67 +7120,7 @@ impl CompiApp {
             if let Some(element) = self.render_floated_tab_placeholder(cx) {
                 return element;
             }
-            let hidden = !self.state.hidden_tabs.is_empty();
-            let mark_tint = color(colors.muted);
-            let action = |id, label, command| self.command_button(id, label, command, cx).soft();
-            let actions = div()
-                .flex()
-                .flex_wrap()
-                .justify_center()
-                .gap_2()
-                .child(action("empty-new-terminal", "New tab", Command::NewTab))
-                .child(action(
-                    "empty-new-workspace",
-                    "New workspace",
-                    Command::CreateWorkspace,
-                ))
-                .when(hidden, |actions| {
-                    actions.child(action(
-                        "empty-restore",
-                        "Restore hidden tab",
-                        Command::RestoreHiddenTab,
-                    ))
-                });
-            let actions = actions
-                .child(action("empty-settings", "Settings", Command::OpenSettings))
-                .child(action("empty-monitor", "Monitor", Command::OpenMonitor));
-            return self.render_empty_island(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(680.0))
-                            .px_4()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap_3()
-                            .text_center()
-                            .child(
-                                canvas(
-                                    |_, _, _| (),
-                                    move |bounds, _, window, _| {
-                                        brand::paint(bounds, mark_tint, window)
-                                    },
-                                )
-                                .size(px(36.0)),
-                            )
-                            .child(div().text_size(px(UI_TITLE_TEXT_SIZE)).child("No open tabs"))
-                            .child(div().w_full().text_color(color(colors.muted)).child(
-                                if hidden {
-                                    "Start a shell, or bring back a hidden tab. Hidden tabs keep running."
-                                } else {
-                                    "Start a shell to get going."
-                                },
-                            ))
-                            .child(actions),
-                    ),
-            );
+            return self.render_empty_workspace(cx);
         };
         let comfy = self.comfy();
         let leaving = self.leaving_rects();
@@ -8038,6 +7978,110 @@ impl CompiApp {
         (
             title,
             (!selected && !label.is_empty()).then(|| label.to_owned()),
+        )
+    }
+
+    fn render_empty_workspace(&self, cx: &Context<Self>) -> AnyElement {
+        use controls::IconName;
+
+        let hidden = !self.state.hidden_tabs.is_empty();
+        let hint = if hidden {
+            "Hidden tabs keep running. Restore one or open a new tab."
+        } else if self.state.selected_session.is_none() {
+            "Create a workspace to open your first tab."
+        } else {
+            match self.config.new_tab.unwrap_or_default() {
+                crate::config::NewTab::Chat => "Start a chat or create a workspace.",
+                crate::config::NewTab::Terminal => "Open a terminal or create a workspace.",
+            }
+        };
+        let action = |id, label, command, icon: IconName| {
+            self.command_button(id, label, command, cx)
+                .soft()
+                .icon(icon)
+        };
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .gap_2()
+            .child(action(
+                "empty-new-terminal",
+                "New tab",
+                Command::NewTab,
+                IconName::Plus,
+            ))
+            .child(action(
+                "empty-new-workspace",
+                "New workspace",
+                Command::CreateWorkspace,
+                IconName::LayoutDashboard,
+            ))
+            .when(hidden, |actions| {
+                actions.child(action(
+                    "empty-restore",
+                    "Restore hidden tab",
+                    Command::RestoreHiddenTab,
+                    IconName::Eye,
+                ))
+            })
+            .child(action(
+                "empty-settings",
+                "Settings",
+                Command::OpenSettings,
+                IconName::Settings,
+            ))
+            .child(action(
+                "empty-monitor",
+                "Monitor",
+                Command::OpenMonitor,
+                IconName::Monitor,
+            ));
+        let content = div()
+            .w_full()
+            .max_w(ui_rems(680.0))
+            .px_4()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_4()
+            .text_center()
+            .child(brand::mark(&self.theme, EMPTY_WORKSPACE_MARK))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(ui_rems(UI_TITLE_TEXT_SIZE))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("No open tabs"),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_rems(UI_BODY_TEXT_SIZE))
+                            .line_height(ui_rems(UI_BODY_LINE_HEIGHT))
+                            .text_color(color(self.colors().muted))
+                            .child(hint),
+                    ),
+            )
+            .child(actions);
+        self.render_empty_island(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(motion::reveal(
+                    "empty-workspace",
+                    true,
+                    motion::PANEL,
+                    content,
+                    |content, frame| content.opacity(frame.progress).into_any_element(),
+                )),
         )
     }
 

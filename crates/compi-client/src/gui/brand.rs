@@ -120,7 +120,7 @@ fn eye(accent: Option<u32>, side: f32, hover: f32) -> impl IntoElement {
     .size(ui_rems(side))
 }
 
-// Monochrome artwork for the installer and large empty state.
+// Monochrome artwork for the installer.
 const PUPIL: &[(f32, f32)] = &[
     (368., 225.),
     (441., 225.),

@@ -34,6 +34,34 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+pub(super) fn toast_surface(colors: &ThemeColors) -> Div {
+    div()
+        .relative()
+        .flex()
+        .rounded(ui_rems(RADIUS_CARD))
+        .border_1()
+        .border_color(color(colors.line()))
+        .bg(color(colors.raised()))
+        .shadow(controls::overlay_shadow(colors.is_dark()))
+        .text_color(color(colors.foreground))
+}
+
+pub(super) fn toast_motion(card: Stateful<Div>, frame: motion::RevealFrame) -> AnyElement {
+    card.left(px(14.0 * (1.0 - frame.progress)))
+        .opacity(frame.progress)
+        .into_any_element()
+}
+
+pub(super) fn toast_close() -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .size(ui_rems(HEIGHT_INLINE))
+        .flex()
+        .items_center()
+        .justify_center()
+}
+
 /// How long a toast stays; what still needs the user stays on its tab and pane glyphs.
 const TOAST_LIFETIME: Duration = Duration::from_secs(6);
 /// The most toasts a window shows at once; older ones go first.
@@ -1377,8 +1405,8 @@ impl CompiApp {
         )
     }
 
-    /// One toast in its room: the room opens and closes over [`motion::layout()`] while
-    /// the toast slides in from the right and fades in, or fades out as it leaves.
+    /// One toast in its room. The stack settles over `motion::layout()` while the
+    /// card makes a shorter slide and fade.
     fn render_toast(&self, toast: &Toast, cx: &Context<Self>) -> AnyElement {
         let colors = *self.colors();
         let id = toast.id;
@@ -1395,25 +1423,17 @@ impl CompiApp {
         let target = notice.target.clone();
         let file = notice.file.clone();
         let measured = toast.height.clone();
-        let card = div()
+        let clickable = (target.is_some() || file.is_some()) && !leaving;
+        let card = self
+            .toast_card(
+                icon,
+                color(tint),
+                notice.title.clone().into(),
+                notice.message.clone().into(),
+                notice.place.clone().into(),
+                clickable,
+            )
             .id(("notification-toast", id as usize))
-            .relative()
-            .flex_none()
-            .w(ui_rems(300.0))
-            .max_w_full()
-            .text_size(ui_rems(UI_BODY_TEXT_SIZE))
-            .p_3()
-            .flex()
-            .items_start()
-            .gap_2()
-            .rounded(ui_rems(RADIUS_CARD))
-            .border_1()
-            .border_color(color(colors.border))
-            .bg(color(colors.surface))
-            .shadow_lg()
-            .when((target.is_some() || file.is_some()) && !leaving, |toast| {
-                toast.cursor_pointer()
-            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when(!leaving, |toast| {
                 toast.on_click(cx.listener(move |this, _, window, cx| {
@@ -1433,63 +1453,20 @@ impl CompiApp {
                 }))
             })
             .child(
-                div()
-                    .flex_none()
-                    .h(ui_rems(UI_BODY_LINE_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .child(
-                        gpui_component::Icon::new(icon)
-                            .size(ui_rems(ICON_MARK))
-                            .text_color(color(tint)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .line_height(ui_rems(UI_BODY_LINE_HEIGHT))
-                            .font_weight(FontWeight::MEDIUM)
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(notice.title.clone()),
-                    )
-                    .when(!notice.message.is_empty(), |text| {
-                        text.child(
-                            div()
-                                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                                .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
-                                .text_color(color(muted))
-                                .child(notice.message.clone()),
-                        )
-                    })
-                    .when(!notice.place.is_empty(), |text| {
-                        text.child(
-                            div()
-                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                                .text_color(color(muted))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(notice.place.clone()),
-                        )
-                    }),
-            )
-            .child(
-                div()
+                toast_close()
                     .id(("dismiss-notification", id as usize))
-                    .flex_none()
-                    .h(ui_rems(UI_BODY_LINE_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .px_1()
                     .when(!leaving, |close| {
                         close
                             .cursor_pointer()
+                            .child(
+                                controls::hover_fill(
+                                    "hover",
+                                    controls::CLEAR,
+                                    colors.selected,
+                                    colors.pressed,
+                                )
+                                .rounded(ui_rems(RADIUS_CONTROL)),
+                            )
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 // Only the toast goes: the status stays on its tab and pane.
@@ -1503,21 +1480,14 @@ impl CompiApp {
                                 cx.notify();
                             }))
                     })
-                    .child(chrome_icon(ChromeIcon::Close, color(colors.muted))),
+                    .child(chrome_icon(ChromeIcon::Close, color(muted))),
             );
         let card = motion::reveal(
             ("toast-card", id as usize),
             !leaving,
             motion::TOAST,
             card,
-            |card, frame| {
-                // It comes in a card's width from the right and only fades going.
-                let slide = match (frame.closing, frame.size) {
-                    (false, Some(size)) => size.width * (1.0 - frame.progress),
-                    _ => px(0.0),
-                };
-                card.left(slide).opacity(frame.progress).into_any_element()
-            },
+            toast_motion,
         );
         // The toast under the gap above it, measured so its room can open and close
         // with both.
@@ -1547,6 +1517,86 @@ impl CompiApp {
             },
         )
         .into_any_element()
+    }
+
+    /// The live notification and Settings preview share the same layout.
+    pub(super) fn toast_card(
+        &self,
+        icon: IconName,
+        tint: Hsla,
+        title: SharedString,
+        message: SharedString,
+        place: SharedString,
+        clickable: bool,
+    ) -> Div {
+        let colors = self.colors();
+        let muted = modal_text_color(colors.muted, colors);
+        toast_surface(colors)
+            .flex_none()
+            .w(ui_rems(320.0))
+            .max_w_full()
+            .text_size(ui_rems(UI_BODY_TEXT_SIZE))
+            .p_3()
+            .items_start()
+            .gap_2p5()
+            .when(clickable, |toast| {
+                toast.cursor_pointer().child(
+                    controls::hover_fill(
+                        "hover",
+                        controls::CLEAR,
+                        colors.surface_hover,
+                        colors.pressed,
+                    )
+                    .rounded(ui_rems(RADIUS_CARD)),
+                )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .h(ui_rems(UI_BODY_LINE_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .child(
+                        gpui_component::Icon::new(icon)
+                            .size(ui_rems(ICON_MARK))
+                            .text_color(tint),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .line_height(ui_rems(UI_BODY_LINE_HEIGHT))
+                            .font_weight(FontWeight::MEDIUM)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(title),
+                    )
+                    .when(!message.is_empty(), |text| {
+                        text.child(
+                            div()
+                                .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
+                                .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
+                                .text_color(color(motion::fade_rgb(colors.foreground, muted, 0.35)))
+                                .child(message),
+                        )
+                    })
+                    .when(!place.is_empty(), |text| {
+                        text.child(
+                            div()
+                                .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
+                                .text_color(color(muted))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(place),
+                        )
+                    }),
+            )
     }
 
     /// Settings' line about system notifications.

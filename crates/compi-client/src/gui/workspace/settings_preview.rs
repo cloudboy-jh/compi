@@ -21,8 +21,8 @@ const PREVIEW_GAP: f32 = 4.0;
 const PANE_HEIGHT: f32 = 118.0;
 /// The side of a drawn message's avatar.
 const AVATAR_SIZE: f32 = 20.0;
-/// The width of a drawn alert, as `render_toasts` draws a toast.
-const ALERT_WIDTH: f32 = 300.0;
+/// The width of a drawn system alert.
+const SYSTEM_ALERT_WIDTH: f32 = 300.0;
 /// The folder the drawn terminals and threads are in.
 const WINDOWS_FOLDER: &str = r"C:\Users\you\project";
 const UNIX_FOLDER: &str = "~/project";
@@ -761,58 +761,15 @@ impl CompiApp {
     ) -> Div {
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
-        div()
-            .w(ui_rems(ALERT_WIDTH))
-            .max_w_full()
-            .p_3()
-            .flex()
-            .items_start()
-            .gap_2()
-            .rounded(ui_rems(RADIUS_CARD))
-            .border_1()
-            .border_color(color(colors.border))
-            .bg(color(colors.surface))
-            .shadow_lg()
-            .text_color(color(colors.foreground))
-            .child(
-                gpui_component::Icon::new(icon)
-                    .size(ui_rems(ICON_MARK))
-                    .text_color(tint),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(ui_rems(2.0))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(ui_rems(UI_SMALL_TEXT_SIZE))
-                            .line_height(ui_rems(UI_SMALL_LINE_HEIGHT))
-                            .text_color(muted)
-                            .child(message),
-                    )
-                    .child(
-                        div()
-                            .text_size(ui_rems(UI_MICRO_TEXT_SIZE))
-                            .text_color(muted)
-                            .child("npm test"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .px_1()
-                    .child(chrome_icon(ChromeIcon::Close, color(colors.muted))),
-            )
+        self.toast_card(
+            icon,
+            tint,
+            title.into(),
+            message.into(),
+            "npm test".into(),
+            false,
+        )
+        .child(notifications::toast_close().child(chrome_icon(ChromeIcon::Close, muted)))
     }
 
     /// The system's notification of the same event: Compi's name above the title, the
@@ -821,7 +778,7 @@ impl CompiApp {
         let colors = *self.colors();
         let muted = color(modal_text_color(colors.muted, &colors));
         div()
-            .w(ui_rems(ALERT_WIDTH))
+            .w(ui_rems(SYSTEM_ALERT_WIDTH))
             .max_w_full()
             .p_3()
             .flex()

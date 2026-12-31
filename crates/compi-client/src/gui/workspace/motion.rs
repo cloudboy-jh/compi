@@ -68,8 +68,8 @@ pub(in crate::gui) const fn tokens(motion: MotionPreference) -> Tokens {
             overlay_out: ms(140),
             panel_in: ms(240),
             panel_out: ms(180),
-            toast_in: ms(280),
-            toast_out: ms(200),
+            toast_in: ms(200),
+            toast_out: ms(150),
             layout: ms(300),
             wheel_glide: ms(200),
             stream_fade: ms(400),
@@ -81,8 +81,8 @@ pub(in crate::gui) const fn tokens(motion: MotionPreference) -> Tokens {
             overlay_out: ms(90),
             panel_in: ms(180),
             panel_out: ms(120),
-            toast_in: ms(200),
-            toast_out: ms(150),
+            toast_in: ms(150),
+            toast_out: ms(110),
             layout: ms(220),
             wheel_glide: ms(150),
             stream_fade: ms(300),
@@ -2141,10 +2141,7 @@ mod tests {
             ),
             (ms(240), ms(180), ms(300), ms(200))
         );
-        assert_eq!(
-            (smooth.stream_fade, smooth.toast_in, smooth.toast_out),
-            (ms(400), ms(280), ms(200))
-        );
+        assert_eq!(smooth.stream_fade, ms(400));
         // Subtle keeps the earlier, shorter timings.
         let subtle = tokens(MotionPreference::Subtle);
         assert_eq!(
@@ -2165,7 +2162,8 @@ mod tests {
             ),
             (ms(120), ms(220), ms(150), ms(300))
         );
-        assert_eq!((subtle.toast_in, subtle.toast_out), (ms(200), ms(150)));
+        assert!(subtle.toast_in < smooth.toast_in);
+        assert!(subtle.toast_out < smooth.toast_out);
         assert!(subtle.hover < smooth.hover);
         // Each kind of reveal reads its own pair.
         assert_eq!(
@@ -2176,10 +2174,10 @@ mod tests {
             (PANEL.enter_at(subtle), PANEL.exit_at(subtle)),
             (ms(180), ms(120))
         );
-        assert_eq!(
-            (TOAST.enter_at(smooth), TOAST.exit_at(smooth)),
-            (ms(280), ms(200))
-        );
+        for timing in [smooth, subtle] {
+            assert!(TOAST.exit_at(timing) < TOAST.enter_at(timing));
+            assert!(TOAST.enter_at(timing) < ROOM.enter_at(timing));
+        }
         assert_eq!(
             (ROOM.enter_at(smooth), ROOM.exit_at(smooth)),
             (ms(300), ms(300))

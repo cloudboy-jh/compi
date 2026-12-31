@@ -55,6 +55,8 @@ pub(crate) const ICON_GLYPH: f32 = 12.0;
 pub(crate) const ICON_MARK: f32 = 16.0;
 /// Desktop artwork in the titlebar's leading slot.
 pub(crate) const TITLEBAR_MARK: f32 = 22.0;
+/// Desktop artwork in an empty workspace.
+pub(crate) const EMPTY_WORKSPACE_MARK: f32 = 48.0;
 /// Status dots.
 pub(crate) const DOT: f32 = 6.0;
 
