@@ -6,6 +6,8 @@ Latest public release: [0.12.1](https://github.com/cloudboy-jh/compi/releases/ta
 
 [Release checks](https://github.com/cloudboy-jh/compi/actions/runs/52867863810) passed. Read back all 12 assets, nine checksums, both signed updates and the signed repair installer. The 0.12.0 Windows client discovered 0.12.1 and displayed its signed summary without downloading it.
 
+Agent-era build order (Dec 2026): [Work priorities](PRIORITIES.md).
+
 ## Next
 
 **Build the [Decision Inbox](DECISION_INBOX.md) first.** One place across workspaces for decisions, progress and results. This replaces the Review-first order proposed in [PR #1](https://github.com/cloudboy-jh/compi/pull/1). Activity is the list, Review and PR work are details opened from it.
