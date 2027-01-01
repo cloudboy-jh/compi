@@ -1,0 +1,55 @@
+name: Release cache warm
+
+# Maintains windows-release and macos-release caches for tag packaging. Runs on
+# every main push (not cancelled by Core CI concurrency) and on the nightly
+# schedule previously tied to Core CI's cache jobs.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "**/*.md"]
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-cache-warm
+  cancel-in-progress: false
+
+jobs:
+  windows-release-cache:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
+          workspaces: . -> target/installer/product
+      - name: Prepare pinned Microsoft ConPTY runtime
+        shell: pwsh
+        run: .\tools\prepare-conpty.ps1
+      - name: Build the release binaries and Setup
+        run: cargo build --locked --release -p compi-client -p compi-daemon -p compi-update -p compi-setup --bins --target-dir target/installer/product
+      - name: Build package smoke diagnostics
+        run: cargo build --locked --release -p compi-client -p compi-daemon -p compi-update --bins --example compi-probe --example compi-update-smoke --target-dir target/installer/product
+
+  macos-release-cache:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-release
+          workspaces: . -> target/macos-release/product
+      - name: Build the release binaries and the bundle check's probe
+        run: cargo build --locked --release --target aarch64-apple-darwin --target-dir target/macos-release/product -p compi-client -p compi-daemon -p compi-update --bins --example compi-probe
