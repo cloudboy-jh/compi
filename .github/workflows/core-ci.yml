@@ -2,7 +2,7 @@ name: Core CI
 
 # Tiers (docs/dev/testcmds.md): every push to main and every PR runs the fast Linux
 # gate; PRs, the nightly run, manual runs and releases (workflow_call) run the full
-# three-OS suite. Nightly runs on main also warm the release caches.
+# three-OS suite. Release caches are warmed by release-cache-warm.yml.
 on:
   push:
     branches: [main]
@@ -38,9 +38,9 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-python@v6
         with:
           python-version: "3.x"
@@ -79,9 +79,9 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-python@v6
         with:
           python-version: "3.x"
@@ -129,6 +129,7 @@ jobs:
         run: cargo test --locked -p compi-daemon --test unix_daemon_integration
       - name: Run Windows daemon regressions
         if: runner.os == 'Windows'
+        timeout-minutes: 5
         env:
           COMPI_TERMINAL_TRACE_DIR: ${{ runner.temp }}/compi-terminal-traces
         shell: pwsh
@@ -147,44 +148,6 @@ jobs:
           path: ${{ runner.temp }}/compi-terminal-traces
           if-no-files-found: ignore
 
-  # Builds what the release's Windows job builds, with its cache key, so a tag starts warm:
-  # caches a tag saves are invisible to later tags, so only main's count.
-  windows-release-cache:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.ref))
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: windows-release
-          workspaces: . -> target/installer/product
-      - name: Prepare pinned Microsoft ConPTY runtime
-        shell: pwsh
-        run: .\tools\prepare-conpty.ps1
-      - name: Build the release binaries and Setup
-        run: cargo build --locked --release -p compi-client -p compi-daemon -p compi-update -p compi-setup --bins --target-dir target/installer/product
-      - name: Build package smoke diagnostics
-        run: cargo build --locked --release -p compi-client -p compi-daemon -p compi-update --bins --example compi-probe --example compi-update-smoke --target-dir target/installer/product
-
-  # The macOS release job's build, with its cache key; see windows-release-cache.
-  macos-release-cache:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.ref))
-    runs-on: macos-15
-    timeout-minutes: 60
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "14.0"
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: macos-release
-          workspaces: . -> target/macos-release/product
-      - name: Build the release binaries and the bundle check's probe
-        run: cargo build --locked --release --target aarch64-apple-darwin --target-dir target/macos-release/product -p compi-client -p compi-daemon -p compi-update --bins --example compi-probe
-
   mac-client:
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: macos-15
@@ -195,5 +158,7 @@ jobs:
           ref: ${{ inputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the native Mac client and sibling daemon
         run: cargo build --locked -p compi-client -p compi-daemon --bins

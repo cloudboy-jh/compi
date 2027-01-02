@@ -58,10 +58,13 @@ jobs:
       - name: Prepare pinned Microsoft ConPTY runtime
         shell: pwsh
         run: .\tools\prepare-conpty.ps1
+      - name: Build installed-update disposable fixtures
+        shell: pwsh
+        run: .\tools\build-windows-installed-update-fixtures.ps1
       - name: Verify installed Setup migration, service repair and in-app update
         timeout-minutes: 60
         shell: pwsh
-        run: .\tools\smoke-windows-installed-update.ps1 -DistributionDirectory target/distribution
+        run: .\tools\smoke-windows-installed-update.ps1 -DistributionDirectory target/distribution -FixturesDirectory target/installed-update-fixtures
       - name: Preserve installed-update qualification evidence
         if: always()
         timeout-minutes: 3

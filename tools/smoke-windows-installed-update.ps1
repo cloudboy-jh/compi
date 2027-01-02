@@ -1,5 +1,9 @@
 [CmdletBinding()]
-param([string]$DistributionDirectory = 'target/distribution')
+param(
+    [string]$DistributionDirectory = 'target/distribution',
+  # Pre-built disposable-key generations from build-windows-installed-update-fixtures.ps1
+    [string]$FixturesDirectory
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -200,42 +204,71 @@ function Build-Generation([string]$Generation, [string[]]$Targets, [string]$Labe
     } finally { Pop-Location }
 }
 
-try {
-    if (-not $env:GPUI_FXC_PATH) {
-        $sdkRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
-        $fxc = Get-ChildItem -Path $sdkRoot -Filter fxc.exe -File -Recurse |
-            Where-Object { $_.FullName -match '\\x64\\fxc\.exe$' } |
-            Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
-            Select-Object -First 1
-        if (-not $fxc) { throw "fxc.exe was not found below $sdkRoot" }
-        $env:GPUI_FXC_PATH = $fxc.FullName
+$products = @('-p', 'compi-client', '-p', 'compi-daemon', '-p', 'compi-update', '--bins')
+$usingPrebuiltFixtures = [bool]$FixturesDirectory
+$fixtureRoot = $null
+if ($usingPrebuiltFixtures) {
+    $fixtureRoot = (Resolve-Path -LiteralPath $FixturesDirectory).Path
+    $fixtureManifestPath = Join-Path $fixtureRoot 'manifest.json'
+    if (-not (Test-Path -LiteralPath $fixtureManifestPath)) { throw "Missing fixture manifest: $fixtureManifestPath" }
+    $fixtureManifest = Get-Content -LiteralPath $fixtureManifestPath -Raw | ConvertFrom-Json
+    if ($fixtureManifest.workspace_version -ne $version) {
+        throw "Fixture workspace version $($fixtureManifest.workspace_version) does not match checkout $version"
     }
-    # Copy only source inputs, including compile-time release notes and pinned runtime.
-    foreach ($name in @('Cargo.toml', 'Cargo.lock', 'LICENSE', 'crates', 'vendor', 'assets', 'docs', '.cargo')) {
-        Copy-Item -LiteralPath (Join-Path $projectRoot $name) -Destination $source -Recurse
+    $futureVersion = $fixtureManifest.future_version
+    $publicKey = $fixtureManifest.fixture_public_key
+    $protocol = $fixtureManifest.daemon_protocol
+    $privateKey = Join-Path $fixtureRoot 'disposable-ed25519.key'
+    foreach ($required in @($privateKey, (Join-Path $fixtureRoot 'baseline-daemon.exe'), (Join-Path $fixtureRoot 'release'))) {
+        if (-not (Test-Path -LiteralPath $required)) { throw "Missing fixture input: $required" }
     }
-    New-Item -ItemType Directory -Path (Join-Path $source 'tools'), (Join-Path $source 'installer'), (Join-Path $source 'target\conpty-runtime') -Force | Out-Null
-    Copy-Item -LiteralPath (Join-Path $projectRoot 'tools\compi-dev') -Destination (Join-Path $source 'tools') -Recurse
-    # A workspace member: cargo loads every member's manifest before building any package.
-    Copy-Item -LiteralPath (Join-Path $projectRoot 'installer\bootstrapper') -Destination (Join-Path $source 'installer') -Recurse
-    Copy-Item -LiteralPath (Join-Path $projectRoot 'target\conpty-runtime\x64') -Destination (Join-Path $source 'target\conpty-runtime') -Recurse
-    $env:CARGO_TARGET_DIR = $build
-    Push-Location $source
-    try {
-        Invoke-Cargo -Arguments @('build', '--release', '--locked', '-p', 'compi-update', '--bin', 'compi-release-metadata') -Label 'build-keygen'
-        $signer = Join-Path $build 'release\compi-release-metadata.exe'
-        $publicKey = (& $signer keygen --private-key $privateKey | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0 -or [Convert]::FromBase64String($publicKey).Length -ne 32) { throw 'Disposable key generation failed' }
-        $env:COMPI_UPDATE_PUBLIC_KEY = $publicKey
-        $products = @('-p', 'compi-client', '-p', 'compi-daemon', '-p', 'compi-update', '--bins')
-        Invoke-Cargo -Arguments (@('build', '--release', '--locked') + $products + @('--example', 'compi-probe', '--example', 'compi-update-smoke')) -Label 'build-fixture-baseline'
-    } finally { Pop-Location }
+    $releaseFixture = Join-Path $fixtureRoot 'release'
     $bin = Join-Path $build 'release'
+    New-Item -ItemType Directory -Path $bin -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $releaseFixture '*') -Destination $bin -Recurse -Force
+    $env:COMPI_UPDATE_PUBLIC_KEY = $publicKey
+}
+
+try {
+    if (-not $usingPrebuiltFixtures) {
+        if (-not $env:GPUI_FXC_PATH) {
+            $sdkRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+            $fxc = Get-ChildItem -Path $sdkRoot -Filter fxc.exe -File -Recurse |
+                Where-Object { $_.FullName -match '\\x64\\fxc\.exe$' } |
+                Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
+                Select-Object -First 1
+            if (-not $fxc) { throw "fxc.exe was not found below $sdkRoot" }
+            $env:GPUI_FXC_PATH = $fxc.FullName
+        }
+        # Copy only source inputs, including compile-time release notes and pinned runtime.
+        foreach ($name in @('Cargo.toml', 'Cargo.lock', 'LICENSE', 'crates', 'vendor', 'assets', 'docs', '.cargo')) {
+            Copy-Item -LiteralPath (Join-Path $projectRoot $name) -Destination $source -Recurse
+        }
+        New-Item -ItemType Directory -Path (Join-Path $source 'tools'), (Join-Path $source 'installer'), (Join-Path $source 'target\conpty-runtime') -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $projectRoot 'tools\compi-dev') -Destination (Join-Path $source 'tools') -Recurse
+        # A workspace member: cargo loads every member's manifest before building any package.
+        Copy-Item -LiteralPath (Join-Path $projectRoot 'installer\bootstrapper') -Destination (Join-Path $source 'installer') -Recurse
+        Copy-Item -LiteralPath (Join-Path $projectRoot 'target\conpty-runtime\x64') -Destination (Join-Path $source 'target\conpty-runtime') -Recurse
+        $env:CARGO_TARGET_DIR = $build
+        Push-Location $source
+        try {
+            Invoke-Cargo -Arguments @('build', '--release', '--locked', '-p', 'compi-update', '--bin', 'compi-release-metadata') -Label 'build-keygen'
+            $signer = Join-Path $build 'release\compi-release-metadata.exe'
+            $publicKey = (& $signer keygen --private-key $privateKey | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or [Convert]::FromBase64String($publicKey).Length -ne 32) { throw 'Disposable key generation failed' }
+            $env:COMPI_UPDATE_PUBLIC_KEY = $publicKey
+            Invoke-Cargo -Arguments (@('build', '--release', '--locked') + $products + @('--example', 'compi-probe', '--example', 'compi-update-smoke')) -Label 'build-fixture-baseline'
+        } finally { Pop-Location }
+        $bin = Join-Path $build 'release'
+        $protocol = & python (Join-Path $PSScriptRoot 'release_protocol.py') (Join-Path $bin 'compi-daemon.exe')
+        if ($LASTEXITCODE -ne 0) { throw 'Fixture baseline daemon protocol verification failed' }
+    }
+    $signer = Join-Path $bin 'compi-release-metadata.exe'
     $probe = Join-Path $bin 'examples\compi-probe.exe'
     $driver = Join-Path $run 'compi-update-smoke.exe'
-    Copy-Item -LiteralPath (Join-Path $bin 'examples\compi-update-smoke.exe') -Destination $driver
-    $protocol = & python (Join-Path $PSScriptRoot 'release_protocol.py') (Join-Path $bin 'compi-daemon.exe')
-    if ($LASTEXITCODE -ne 0) { throw 'Fixture baseline daemon protocol verification failed' }
+    if (-not (Test-Path -LiteralPath $driver)) {
+        Copy-Item -LiteralPath (Join-Path $bin 'examples\compi-update-smoke.exe') -Destination $driver
+    }
     # Authenticate the historical release with its published Ed25519 Setup envelope,
     # then require exact version, URL, byte length, and SHA before executing anything.
     $baselineMetadata = Join-Path $run 'official-0.3.0-setup-metadata.json'
@@ -296,13 +329,19 @@ print(json.dumps(m['setup']))
     # fixture daemon. Never run the historical, incompatible 0.3.0 daemon here.
     $staleVersion = '0.0.0'
     $stale = Join-Path $root "versions\$staleVersion"
-    $baselineDaemon = Join-Path $scaffold 'compi-daemon.exe'
-    Copy-Item -LiteralPath (Join-Path $bin 'compi-daemon.exe') -Destination $baselineDaemon
-    Build-Generation $staleVersion @('-p', 'compi-daemon', '--bin', 'compi-daemon') 'build-stale-service'
+    if ($usingPrebuiltFixtures) {
+        $baselineDaemon = Join-Path $fixtureRoot 'baseline-daemon.exe'
+        $staleGeneration = Join-Path $fixtureRoot 'stale-generation'
+    } else {
+        $baselineDaemon = Join-Path $scaffold 'compi-daemon.exe'
+        Copy-Item -LiteralPath (Join-Path $bin 'compi-daemon.exe') -Destination $baselineDaemon
+        Build-Generation $staleVersion @('-p', 'compi-daemon', '--bin', 'compi-daemon') 'build-stale-service'
+    }
     Assert-Owned
     New-Item -ItemType Directory -Path $stale | Out-Null
+    $staleSource = if ($usingPrebuiltFixtures) { $staleGeneration } else { $bin }
     foreach ($name in @('compi-daemon.exe', 'conpty.dll', 'OpenConsole.exe', 'ConPTY-LICENSE.txt')) {
-        Copy-Item -LiteralPath (Join-Path $bin $name) -Destination $stale
+        Copy-Item -LiteralPath (Join-Path $staleSource $name) -Destination $stale
     }
     Invoke-SmokeProcess (Join-Path $stale 'compi-daemon.exe') @('--install-task') $run 'register-stale' -Seconds 30
     Write-Json (Join-Path $root 'selection.json') @{schema = 1; version = $version; task_version = $staleVersion}
@@ -329,11 +368,13 @@ print(json.dumps(m['setup']))
     }
     Copy-Item -LiteralPath (Join-Path $bin 'compi-update-worker.exe') -Destination (Join-Path $root 'compi-update-worker.exe') -Force
     $fixtureHelperHash = Hash (Join-Path $root 'compi-update-worker.exe')
-    # Build a genuinely newer generation from the same repaired source; only the
-    # copied workspace version changes. Lockfile resolution remains offline.
-    Build-Generation $futureVersion $products 'build-fixture-future'
-    $futureProtocol = & python (Join-Path $PSScriptRoot 'release_protocol.py') (Join-Path $bin 'compi-daemon.exe')
-    if ($LASTEXITCODE -ne 0 -or $futureProtocol -ne $protocol) { throw 'Incompatible candidate daemon protocol' }
+    if (-not $usingPrebuiltFixtures) {
+        # Build a genuinely newer generation from the same repaired source; only the
+        # copied workspace version changes. Lockfile resolution remains offline.
+        Build-Generation $futureVersion $products 'build-fixture-future'
+        $futureProtocol = & python (Join-Path $PSScriptRoot 'release_protocol.py') (Join-Path $bin 'compi-daemon.exe')
+        if ($LASTEXITCODE -ne 0 -or $futureProtocol -ne $protocol) { throw 'Incompatible candidate daemon protocol' }
+    }
     $candidateDirectory = Join-Path $run 'future-payload'
     New-Item -ItemType Directory -Path $candidateDirectory | Out-Null
     foreach ($name in @('compi.exe', 'compi-daemon.exe', 'compi-update-worker.exe', 'conpty.dll', 'OpenConsole.exe', 'ConPTY-LICENSE.txt')) {

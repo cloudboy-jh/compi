@@ -25,8 +25,33 @@ jobs:
     with:
       ref: ${{ inputs.release_tag || github.ref }}
 
+  windows-update-fixtures:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
+          workspaces: . -> target/installer/product
+          save-if: false
+      - name: Prepare pinned Microsoft ConPTY runtime
+        shell: pwsh
+        run: .\tools\prepare-conpty.ps1
+      - name: Build installed-update disposable fixtures
+        shell: pwsh
+        run: .\tools\build-windows-installed-update-fixtures.ps1
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows-installed-update-fixtures
+          retention-days: 1
+          path: target/installed-update-fixtures/*
+          if-no-files-found: error
+
   windows:
-    needs: tests
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
@@ -128,10 +153,45 @@ jobs:
           name: distribution-Windows-x64
           path: target/distribution/*
           if-no-files-found: error
+      - name: Remove imported publisher certificate
+        if: always() && env.COMPI_SIGNING_THUMBPRINT != ''
+        timeout-minutes: 1
+        shell: pwsh
+        run: Remove-Item -LiteralPath "Cert:\CurrentUser\My\$env:COMPI_SIGNING_THUMBPRINT" -Force -ErrorAction Stop
+
+  windows-installed-update:
+    needs: [windows, windows-update-fixtures]
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+      - uses: actions/download-artifact@v7
+        with:
+          name: distribution-Windows-x64
+          path: target/distribution
+      - uses: actions/download-artifact@v7
+        with:
+          name: windows-installed-update-fixtures
+          path: target/installed-update-fixtures
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+      - name: Provision default WSL2 distribution
+        uses: Vampire/setup-wsl@d1da7f2c0322a5ee4f24975344f67fc0f5baf364 # v7
+        with:
+          distribution: Ubuntu-24.04
+          set-as-default: 'true'
+          wsl-version: '2'
+      - name: Prepare pinned Microsoft ConPTY runtime
+        shell: pwsh
+        run: .\tools\prepare-conpty.ps1
       - name: Verify installed Setup migration, service repair and in-app update
         timeout-minutes: 30
         shell: pwsh
-        run: .\tools\smoke-windows-installed-update.ps1 -DistributionDirectory target/distribution
+        run: .\tools\smoke-windows-installed-update.ps1 -DistributionDirectory target/distribution -FixturesDirectory target/installed-update-fixtures
       - name: Preserve installed-update qualification evidence
         if: always()
         timeout-minutes: 3
@@ -144,14 +204,8 @@ jobs:
             target/distribution-smoke/installed-*/**/*.xml
             target/distribution-smoke/installed-*/**/*.png
           if-no-files-found: ignore
-      - name: Remove imported publisher certificate
-        if: always() && env.COMPI_SIGNING_THUMBPRINT != ''
-        timeout-minutes: 1
-        shell: pwsh
-        run: Remove-Item -LiteralPath "Cert:\CurrentUser\My\$env:COMPI_SIGNING_THUMBPRINT" -Force -ErrorAction Stop
 
   macos:
-    needs: tests
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -243,7 +297,7 @@ jobs:
 
   publish:
     if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
-    needs: [windows, macos]
+    needs: [tests, windows, macos, windows-installed-update]
     # Pinned: ubuntu-latest moved to Ubuntu 26 on 2026-10-19 and this job has not run there.
     runs-on: ubuntu-24.04
     permissions:
